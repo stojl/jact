@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 0.1.18
+
+- Construct models directly with `jact.Model(states=..., transitions=...)`.
+  The transition assignments and optional intensity groups define the topology,
+  which is available as `model.state_space`.
+- Refactor the JAX solver to make same-step transfers, cashflow contributions,
+  and duration-grid setup easier to follow.
+- Update the quickstart and notebooks to show direct model construction, and
+  add a solver guide with a worked example and a convergence check.
+
 ## 0.1.17
 
 - Reduce scatter updates in the JAX solver loop by accumulating same-step
