@@ -31,7 +31,6 @@ if str(REPO_ROOT) not in sys.path:
 import jact  # noqa: E402,I001
 
 
-MAX_BATCH_SIZE = 1_000
 DEFAULT_BATCH_SIZE = 1_000
 DEFAULT_HORIZON = 30
 DEFAULT_STEPS_PER_UNIT = 12
@@ -181,18 +180,8 @@ def _parse_args() -> BenchmarkConfig:
     )
     args = parser.parse_args()
 
-    if args.batch_size <= 0 or args.batch_size > MAX_BATCH_SIZE:
-        raise SystemExit(
-            f"batch_size must be in 1..{MAX_BATCH_SIZE}, got {args.batch_size}."
-        )
-    if (
-        args.correctness_batch_size <= 0
-        or args.correctness_batch_size > MAX_BATCH_SIZE
-    ):
-        raise SystemExit(
-            "correctness_batch_size must be in "
-            f"1..{MAX_BATCH_SIZE}, got {args.correctness_batch_size}."
-        )
+    if args.batch_size <= 0 or args.correctness_batch_size <= 0:
+        raise SystemExit("Batch sizes must be positive.")
     if args.state_count < 2:
         raise SystemExit("state_count must be at least 2.")
     if args.intensity_profile == "involved" and args.state_count != 3:
@@ -906,20 +895,18 @@ def _warmup(fn: Callable[[], Any], warmup_runs: int) -> None:
         _block_until_ready(result)
 
 
-def _print_timing_summary(
-    current_stats: TimingStats,
-    current_no_probability_stats: TimingStats,
-    topology: str,
-) -> None:
-    print(f"timings: benchmark=e2e topology={topology}")
-    for stats in (current_stats, current_no_probability_stats):
-        print(
-            f"{stats.name}: "
-            f"median={stats.median_ms:.3f} ms, "
-            f"min={stats.min_ms:.3f} ms, "
-            f"p95={stats.p95_ms:.3f} ms"
-        )
-    print()
+def _print_timing(stats: TimingStats, batch_size: int | None) -> None:
+    # With neither probabilities nor cashflows XLA can eliminate the scan.
+    # This control measures dispatch overhead and has no solve throughput.
+    rate = (
+        f", individuals/s={1000 * batch_size / stats.median_ms:,.0f}"
+        if batch_size is not None
+        else ""
+    )
+    print(
+        f"{stats.name}: median={stats.median_ms:.3f} ms, "
+        f"min={stats.min_ms:.3f} ms, p95={stats.p95_ms:.3f} ms{rate}"
+    )
 
 
 def _all_finite(tree: Any) -> bool:
@@ -929,20 +916,6 @@ def _all_finite(tree: Any) -> bool:
 
 def _cashflow_shapes(tree: Any) -> Any:
     return jax.tree_util.tree_map(lambda leaf: leaf.shape, tree)
-
-
-def _print_cashflow_timing_summary(
-    stats: TimingStats,
-    topology: str,
-    scenario: str,
-) -> None:
-    print(f"timings: benchmark=cashflow topology={topology} scenario={scenario}")
-    print(
-        f"current: median={stats.median_ms:.3f} ms, "
-        f"min={stats.min_ms:.3f} ms, "
-        f"p95={stats.p95_ms:.3f} ms"
-    )
-    print()
 
 
 def _benchmark_e2e(
@@ -983,11 +956,10 @@ def _benchmark_e2e(
         run_current_no_probability,
         config.timed_runs,
     )
-    _print_timing_summary(
-        current_stats,
-        current_no_probability_stats,
-        topology.name,
-    )
+    print(f"timings: benchmark=e2e topology={topology.name}")
+    _print_timing(current_stats, config.batch_size)
+    _print_timing(current_no_probability_stats, None)
+    print()
 
 
 def _benchmark_cashflows(
@@ -1065,7 +1037,9 @@ def _benchmark_cashflows(
         run_current,
         config.timed_runs,
     )
-    _print_cashflow_timing_summary(stats, topology.name, scenario.name)
+    print(f"timings: benchmark=cashflow topology={topology.name} scenario={scenario.name}")
+    _print_timing(stats, config.batch_size)
+    print()
 
 
 def main() -> None:

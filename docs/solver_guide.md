@@ -25,7 +25,7 @@ Initial probability is stored separately as point masses. An initial point
 mass at duration $d_0$ follows $d_0+t$ while it remains in its original
 state, preserving any off-grid starting duration. Its outgoing probability
 joins the destination’s continuous mass. Total occupancy adds both parts.
-[Grid construction and initial carries](../src/jact/solver.py#L2258) ·
+[Grid construction and initial carries](../src/jact/solver.py#L2289) ·
 [State probability reducer](../src/jact/probability.py#L280)
 
 In the continuous model, let $p_i(t,d)$ be the density away from point masses
@@ -64,7 +64,7 @@ Survival and all outgoing transfers sum to the starting mass. Surviving grid
 mass advances one slot, and a surviving point mass proceeds along its own
 duration path. The code evaluates the transfer numerator with `expm1` to
 retain accuracy for small hazards.
-[Midpoint hazard and duration advancement](../src/jact/solver.py#L404)
+[Midpoint hazard and duration advancement](../src/jact/solver.py#L409)
 
 ### Account for a second transition within the step
 
@@ -82,7 +82,7 @@ at $(t+h/2,h/2)$. The surviving entrants go equally into slots 0 and 1,
 preserving their total mass and giving them mean representative duration
 $h/2$. Probability that makes the second transition joins its new
 destination at duration zero. This gives the step its two-transition
-correction. [Same-step transfers](../src/jact/solver.py#L733)
+correction. [Same-step transfers](../src/jact/solver.py#L740)
 
 ### Value cashflows from the same step
 
@@ -90,11 +90,11 @@ correction. [Same-step transfers](../src/jact/solver.py#L733)
   payment rate at the midpoint. It also credits surviving new entrants with
   a half-step payment. The integration weight is in clock time because the
   duration slots already hold probability mass.
-  [State-rate contribution](../src/jact/solver.py#L891)
+  [State-rate contribution](../src/jact/solver.py#L898)
 - A `TransitionLump` multiplies the mass transferred on its edge by the
   payment amount. The death benefit in this example includes people who
   entered Disabled and died in the same step.
-  [Transition-lump contribution](../src/jact/solver.py#L949)
+  [Transition-lump contribution](../src/jact/solver.py#L956)
 - `ScheduledEvent` and `DurationEvent` read probability at event snapshots
   using their grid rules. Interval payments use midpoint view weights, and
   events use weights at their effective event time.
@@ -229,38 +229,38 @@ fig.savefig("docs/solver_convergence.png", dpi=160)
 
 ## Read `solver.py` in execution order
 
-Start at [`step_scan`](../src/jact/solver.py#L2004), inside `_midpoint_solver`.
+Start at [`step_scan`](../src/jact/solver.py#L2029), inside `_midpoint_solver`.
 For the worked example, follow one individual on one device with `Density()`
 as the probability output and all duration limits omitted. That output asks
 the solver to retain the duration grids, so the arrays correspond directly to
 the numerical steps above.
 
-1. [`_solver_step_dynamics`](../src/jact/solver.py#L640) reads the state at the
+1. [`_solver_step_dynamics`](../src/jact/solver.py#L647) reads the state at the
    start of the step. Its `_RowHazards` entries are indexed by source state,
    with each outgoing hazard paired with its destination index. It passes
-   these rows to [`_compute_same_step_transfers`](../src/jact/solver.py#L733).
-2. Read [`_SameStepTransfers`](../src/jact/solver.py#L268) alongside that
+   these rows to [`_compute_same_step_transfers`](../src/jact/solver.py#L740).
+2. Read [`_SameStepTransfers`](../src/jact/solver.py#L273) alongside that
    function. `survived_inflow[j]` is the new mass that stays in destination
    `j` and can earn a state-rate payment. `chained_by_source[j]` holds the
    exits by outgoing edge from `j` and feeds transition payments.
    `next_inflow_zero` and `next_inflow_one` collect the mass to deposit in
    those two duration slots for each destination.
 3. Follow the same `dynamics` tuple into
-   [`_state_rate_contribution`](../src/jact/solver.py#L891) and
-   [`_transition_lump_contribution`](../src/jact/solver.py#L949) to see the two
+   [`_state_rate_contribution`](../src/jact/solver.py#L898) and
+   [`_transition_lump_contribution`](../src/jact/solver.py#L956) to see the two
    payment formulas. Then follow it into
-   [`_advance_solver_step_from_dynamics`](../src/jact/solver.py#L809), which
+   [`_advance_solver_step_from_dynamics`](../src/jact/solver.py#L816), which
    produces the probability carry for the next step. The formulas can be read
-   directly in those helpers. [`_compute_cashflow_step`](../src/jact/solver.py#L1004)
+   directly in those helpers. [`_compute_cashflow_step`](../src/jact/solver.py#L1011)
    handles dispatch, shared cores, events, and aggregation around them.
-4. Return to `block_scan` and read the [recording code](../src/jact/solver.py#L2080).
+4. Return to `block_scan` and read the [recording code](../src/jact/solver.py#L2105).
    Probability is a snapshot after the block. Streamed cashflows
    sum payments within the block, while terminal totals carry forward across
    blocks.
 
-For the full call path, start at the [`solve` implementation](../src/jact/solver.py#L2930)
+For the full call path, start at the [`solve` implementation](../src/jact/solver.py#L2968)
 below the overloads. It validates the inputs, reduces the model, builds the
-initial carries and grids, and binds cashflow views. [`_run_midpoint_solver`](../src/jact/solver.py#L2591)
+initial carries and grids, and binds cashflow views. [`_run_midpoint_solver`](../src/jact/solver.py#L2629)
 chooses single-device or sharded execution before reaching the kernel.
 
 ## Where the solver saves work
@@ -272,17 +272,23 @@ outputs are emitted. Each inner step still advances probability and values
 interval cashflows, and terminal views accumulate without storing a time
 series. During reverse-mode differentiation, the solver can recompute one
 recording block at a time to avoid retaining every inner step.
-[Solve setup](../src/jact/solver.py#L3005) ·
-[Nested scans](../src/jact/solver.py#L1994)
+[Solve setup](../src/jact/solver.py#L3045) ·
+[Nested scans](../src/jact/solver.py#L2019)
 
 | Optimization | Work saved and when it applies | Where to read |
 | --- | --- | --- |
 | Reachable-state reduction | Drops states and transitions outside the subgraph reachable from the declared initial states. | [Reduction contract](api_spec.md#reduction), [closed-form comparison](../tests/test_solver.py#L773) |
-| Empty duration grids | With eligible outputs, a state without incoming transitions needs no evolving continuous grid. Its initial point mass still evolves and earns payments. | [Grid planning](../src/jact/solver.py#L2437), [full-grid comparison](../tests/test_empty_density_states.py#L18) |
-| Duration marginals | Tracks a continuous total for eligible absorbing states and for states whose relevant intensities and payments broadcast over duration. Duration-resolved output and duration events can require the grid. Shape checks happen during JIT tracing. | [Uniformity planner](../src/jact/solver.py#L1620), [absorbing-state comparison](../tests/test_absorbing_states.py#L34), [uniform-state comparison](../tests/test_uniform_duration_states.py#L45) |
+| Empty duration grids | With eligible outputs, a state without incoming transitions needs no evolving continuous grid. Its initial point mass still evolves and earns payments. | [Grid planning](../src/jact/solver.py#L2475), [full-grid comparison](../tests/test_empty_density_states.py#L18) |
+| Duration marginals | Tracks a continuous total for eligible absorbing states and for states whose relevant intensities and payments broadcast over duration. Duration-resolved output and duration events can require the grid. JIT tracing checks output shapes and explicit broadcasts. | [Uniformity planner](../src/jact/solver.py#L1655), [absorbing-state comparison](../tests/test_absorbing_states.py#L34), [uniform-state comparison](../tests/test_uniform_duration_states.py#L45) |
 | Derived-field reuse | Shares field values across consumers in the same evaluation context and hoists reusable duration-only work on fixed grids. Point-mass durations still change with time. | [Derived-field notebook](derived_fields_notebook.ipynb), [hoisting test](../tests/test_derived.py#L423) |
 | Named payment cores | Integrates a declared payment core once for compatible uses, then applies each use’s duration-independent weight. | [Sharing rules](api_spec.md#named-payment-cores), [comparison with unfactored payments](../tests/test_scaled_cashflows.py#L91) |
-| Per-destination transfers | Accumulates transfers directly by destination and advances point masses per state. This reduces scatter and packing work in the compiled step. | [Transfer code](../src/jact/solver.py#L733), [release history](../CHANGELOG.md#0117) |
+| Per-destination transfers | Accumulates transfers directly by destination and advances point masses per state. This reduces scatter and packing work in the compiled step. | [Transfer code](../src/jact/solver.py#L740), [release history](../CHANGELOG.md#0117) |
+
+For rates and payments that are constant across duration, return a scalar
+or a column of shape `(batch, 1)` when possible. The solver also recognizes
+a final broadcast over duration, such as `jnp.full((batch, D), rate)`, when
+JAX exposes that operation during tracing. The callback still receives the
+original grid. If the solver cannot establish uniformity, it keeps the grid.
 
 Duration limits are a separate modelling choice. Intensity and payment
 limits cap the duration seen by their callables. Probability compression
@@ -294,7 +300,13 @@ intend to use against an unlimited solve at the same step size.
 ## Read the performance evidence
 
 The end-to-end benchmark measures warmed solves and synchronizes the result
-before stopping the timer. For a new comparison, record the backend and
+before stopping the timer. It reports individuals per second from the median
+solve time. Increase `--batch-size` until throughput levels off or memory
+becomes limiting. Use `--state-count 3 --intensity-profile involved` to
+exercise duration-dependent rates. The `current_probability_none` control
+has no outputs, so JAX can eliminate the solver loop.
+
+For a new comparison, record the backend and
 device, dtype, batch size, horizon, step size, probability output and
 cashflow views. If first-call cost matters, measure it separately.
 [End-to-end benchmark](../benchmarks/benchmark_solver_kernel.py)

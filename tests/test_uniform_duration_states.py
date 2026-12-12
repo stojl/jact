@@ -174,3 +174,80 @@ def test_uniform_mass_retains_small_losses_over_many_steps():
         -1e-8
     )
     np.testing.assert_allclose(evolve(initial), [expected], rtol=0.0, atol=3e-8)
+
+
+def test_explicit_duration_broadcasts_share_compact_path(monkeypatch):
+    selected = []
+    plan = solver._plan_uniform_densities
+
+    def record(*args, **kwargs):
+        states, evaluate = plan(*args, **kwargs)
+        selected.append(states)
+        return states, evaluate
+
+    monkeypatch.setattr(solver, "_plan_uniform_densities", record)
+
+    def rate(t, d, **kwargs):
+        rates = kwargs["rates"]
+        # Even a uniform output can depend on the complete input grid.
+        values = rates[:, None] * (1 + t + d.mean())
+        return jnp.broadcast_to(values, (rates.size, d.shape[-1]))
+
+    def varying(t, d, **kwargs):
+        rates = kwargs["rates"]
+        return jnp.broadcast_to(0.1 + d, (rates.size, d.shape[-1]))
+
+    model = jact.Model(
+        states=["a", "b", "c"],
+        transitions={("a", "b"): rate, ("b", "c"): varying, ("c", "a"): rate},
+    )
+
+    def amount(t, d, **kwargs):
+        rates = kwargs["rates"]
+        return jnp.full((rates.size, d.shape[-1]), 1.0 + t)
+
+    cashflows = model.state_space.cashflows({"pay": cf.StateRate({"a": amount})})
+
+    def solve(rates, probability):
+        return model.solve(
+            "a", 2, 4, rates=rates, probability=probability, cashflows=cashflows
+        )
+
+    rates = jnp.array([0.1, 0.3])
+    actual = solve(rates, pr.DensityProbability())
+    expected = solve(rates, pr.Full())
+    assert {actual.states[i] for i in selected[0]} == {"a", "c"}
+    np.testing.assert_allclose(
+        actual.probability, _continuous(expected.probability), atol=2e-6
+    )
+    for left, right in zip(
+        jax.tree.leaves(actual.cashflows),
+        jax.tree.leaves(expected.cashflows),
+        strict=True,
+    ):
+        np.testing.assert_allclose(left, right, atol=2e-6)
+
+    def loss(rates, probability):
+        output = solve(rates, probability).probability
+        if isinstance(probability, pr.Full):
+            output = _continuous(output)
+        return output[-1, :, 1].sum()
+
+    np.testing.assert_allclose(
+        jax.grad(loss)(rates, pr.DensityProbability()),
+        jax.grad(loss)(rates, pr.Full()),
+        rtol=4e-6,
+        atol=2e-6,
+    )
+
+
+def test_explicit_broadcast_must_still_match_grid_width():
+    def invalid(t, d, **kwargs):
+        return jnp.full((1, d.shape[-1] + 1), 0.1)
+
+    model = jact.Model(
+        states=["a", "b"],
+        transitions={("a", "b"): lambda t, d, **kw: 0.2, ("b", "a"): invalid},
+    )
+    with pytest.raises(ValueError, match="cannot broadcast"):
+        model.solve("a", 2, 4)

@@ -224,10 +224,15 @@ def _evaluate_grid(
     uniform: bool = False,
 ) -> jnp.ndarray:
     values, width = _grid_callable_output(fn, t, d, kwargs, layout, phase, limit)
-    values = _broadcast_grid_output(
-        values, (batch_size, 1 if uniform else width), label
-    )
-    if uniform or layout is None:
+    if uniform:
+        # Validate explicit broadcasts against the original width before
+        # selecting a column. Keep implicit broadcasts narrow throughout.
+        shape = jnp.shape(values)
+        if shape and shape[-1] != 1:
+            return _broadcast_grid_output(values, (batch_size, width), label)[:, :1]
+        return _broadcast_grid_output(values, (batch_size, 1), label)
+    values = _broadcast_grid_output(values, (batch_size, width), label)
+    if layout is None:
         return values
     return values[:, jnp.asarray(layout.gather, dtype=jnp.int32)]
 
@@ -479,27 +484,29 @@ def _advance_density(
     inflow_zero: jnp.ndarray,
     inflow_one: jnp.ndarray,
 ) -> jnp.ndarray:
-    def survive(values: jnp.ndarray, hazard: jnp.ndarray) -> jnp.ndarray:
-        survived = values + values * jnp.expm1(-hazard)
-        # At zero mass, retain the derivative from the nonnegative side.
-        # maximum's averaged derivative would halve it on every empty cell.
-        return jnp.where(survived >= 0, survived, jnp.zeros_like(values))
-
+    survived = density + density * jnp.expm1(-total_hazard)
+    # Retain the derivative from the nonnegative side at zero mass.
+    survived = jnp.where(survived >= 0, survived, jnp.zeros_like(density))
     if density.shape[-1] == 1:
-        survived = survive(density[..., 0], total_hazard[..., 0])
-        return density.at[..., 0].set(survived + inflow_zero + inflow_one)
+        return (survived + inflow_zero[:, None] + inflow_one[:, None]).astype(
+            density.dtype
+        )
 
-    next_density = jnp.zeros_like(density)
-    next_density = next_density.at[..., 1:-1].set(
-        survive(density[..., :-2], total_hazard[..., :-2])
+    # The final cell retains its own survivors and receives the preceding
+    # cell. On a two-cell grid it also receives the second inflow.
+    last = (survived[:, -1:] + survived[:, -2:-1]).astype(density.dtype)
+    if density.shape[-1] == 2:
+        return jnp.concatenate((inflow_zero[:, None], last + inflow_one[:, None]), -1)
+    shifted = survived[:, :-2].astype(density.dtype)
+    return jnp.concatenate(
+        (
+            inflow_zero[:, None],
+            shifted[:, :1] + inflow_one[:, None],
+            shifted[:, 1:],
+            last,
+        ),
+        axis=-1,
     )
-    next_density = next_density.at[..., -1].set(
-        survive(density[..., -1], total_hazard[..., -1])
-        + survive(density[..., -2], total_hazard[..., -2])
-    )
-    next_density = next_density.at[..., 0].set(inflow_zero)
-    next_density = next_density.at[..., 1].add(inflow_one)
-    return next_density
 
 
 def _split_midpoint_inflow(
@@ -1617,6 +1624,34 @@ def _add_selected_view_values(
     )
 
 
+def _uniform_grid_outputs(
+    samples: Any, time_shape: jax.ShapeDtypeStruct
+) -> tuple[bool, ...]:
+    """Recognize implicit and explicit broadcasts along the duration axis."""
+    if not hasattr(samples, "trace"):
+        # Older JAX releases only expose the output shapes.
+        shapes = jax.eval_shape(samples, time_shape)
+        return tuple(not v.shape or v.shape[-1] == 1 for v in shapes)
+
+    # Inspect only the final producer. A broadcast over batch can still
+    # vary by duration. In broadcast_in_dim the mapped axes are increasing,
+    # so a mapped final output axis corresponds to the final input axis.
+    program = samples.trace(time_shape).jaxpr.jaxpr
+    broadcasts: set[int] = set()
+    for eqn in program.eqns:
+        if eqn.primitive is not jax.lax.broadcast_in_dim_p:
+            continue
+        out = eqn.outvars[0]
+        axes = eqn.params["broadcast_dimensions"]
+        duration_axis = len(out.aval.shape) - 1
+        if duration_axis not in axes or eqn.invars[0].aval.shape[-1] == 1:
+            broadcasts.add(id(out))
+    return tuple(
+        not v.aval.shape or v.aval.shape[-1] == 1 or id(v) in broadcasts
+        for v in program.outvars
+    )
+
+
 def _plan_uniform_densities(
     solver_matrix: Sequence[Sequence[Intensity | None]],
     cashflow_components: CashflowComponentSpecs,
@@ -1626,11 +1661,10 @@ def _plan_uniform_densities(
     payment_left_grid: _GridContext,
     new_fields: Callable[[], FieldRuntime],
     step_size: float,
-    batch_size: int,
 ) -> tuple[
     frozenset[int], Callable[[jnp.ndarray], Mapping[object, jnp.ndarray]] | None
 ]:
-    """Prove duration uniformity from the callables' unbroadcast grid shapes."""
+    """Prove duration uniformity from the traced grid callables."""
     candidates = set(range(len(solver_matrix)))
     candidates.difference_update(config.empty_density_states, config.marginal_states)
     for component in cashflow_components:
@@ -1689,18 +1723,10 @@ def _plan_uniform_densities(
         return tuple(result)
 
     time_shape = jax.ShapeDtypeStruct((), intensity_grid.durations.dtype)
-    shapes = cast(
-        tuple[jax.ShapeDtypeStruct, ...],
-        jax.eval_shape(samples, time_shape),
-    )
-    shapes_by_key = dict(zip(grid_calls, shapes, strict=True))
+    flags = _uniform_grid_outputs(samples, time_shape)
+    uniform = dict(zip(grid_calls, flags, strict=True))
     for state_index, key in state_calls:
-        shape = cast(tuple[int, ...], shapes_by_key[key].shape)
-        if (
-            len(shape) > 2
-            or (shape and shape[-1] != 1)
-            or (len(shape) == 2 and shape[0] not in (1, batch_size))
-        ):
+        if not uniform[key]:
             candidates.discard(state_index)
 
     def evaluate(t: jnp.ndarray) -> Mapping[object, jnp.ndarray]:
@@ -1965,7 +1991,6 @@ def _midpoint_solver(
             ),
             new_fields,
             step_size,
-            value_template.shape[0],
         )
         config = config._replace(
             uniform_states=uniform_states,
@@ -2099,10 +2124,15 @@ def _midpoint_solver(
     block_starts = jnp.arange(n_records, dtype=duration_mid.dtype) * (
         record_every * step_size
     )
+    # Pair cheap marginal-only steps to amortize loop and kernel launches.
+    # Keep one copy of the body for wide grids and nested recording intervals.
+    compact = len(config.marginal_states | config.empty_density_states) == len(state_0)
+    pair_steps = compact and record_every == 1 and n_records % 2 == 0
     (_final_state, final_terminal_totals), scan_output = jax.lax.scan(
         block_scan,
         (state_0, initial_terminal_totals),
         block_starts,
+        unroll=2 if pair_steps else 1,
     )
     probability, cashflow_streams = scan_output
 
@@ -2255,6 +2285,7 @@ def _seed_point_mass(
     )
 
 
+@partial(jax.jit, static_argnums=(0, 1, 2, 3))
 def _build_duration_grids(
     horizon: int,
     solver_steps: int,
@@ -2279,6 +2310,9 @@ def _build_initial_carries(
     config: _DurationConfig,
 ) -> tuple[StateCarry, ...]:
     declared_index = {state: index for index, state in enumerate(canonical.states)}
+    # All initial continuous densities are zero. Share their immutable buffers
+    # across states of the same width, including grids elided during tracing.
+    zeros: dict[int, jnp.ndarray] = {}
     state_0: list[StateCarry] = []
     for state_index, state_name in enumerate(reachable_states):
         if state_index in config.empty_density_states:
@@ -2288,7 +2322,11 @@ def _build_initial_carries(
             density_width = _MARGINAL_MASS_WIDTH
         else:
             density_width = config.width
-        density = jnp.zeros((batch_size, density_width), dtype=value_dtype)
+        if density_width not in zeros:
+            zeros[density_width] = jnp.zeros(
+                (batch_size, density_width), dtype=value_dtype
+            )
+        density = zeros[density_width]
         point_mass = None
         if state_name in declared_index:
             initial_index = declared_index[state_name]
@@ -3012,8 +3050,9 @@ def solve(
     reduced = model.reduce(canonical.states)
     solver_matrix = reduced.solver_matrix
     width = _duration_width(probability_duration_limit, steps_per_unit, solver_steps)
-    duration_left, duration_mid = _build_duration_grids(
-        horizon, solver_steps, width, probability_duration_limit
+    duration_left, duration_mid = cast(
+        tuple[jnp.ndarray, jnp.ndarray],
+        _build_duration_grids(horizon, solver_steps, width, probability_duration_limit),
     )
     step_size = 1 / steps_per_unit
     prob_callback = resolve_callback(probability, reduced.reachable_states)

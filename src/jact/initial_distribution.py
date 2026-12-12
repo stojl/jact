@@ -50,6 +50,11 @@ def _shapes_are_broadcast_compatible(
 
 
 def _validate_non_negative_if_concrete(name: str, value: ArrayLike) -> None:
+    # Python scalars need no device transfer or synchronization.
+    if isinstance(value, (int, float)):
+        if value < 0:
+            raise ValueError(f"{name} must be non-negative.")
+        return
     try:
         arr = jnp.asarray(value)
         if bool(jnp.any(arr < 0)):
@@ -217,7 +222,7 @@ class InitialDistribution:
         declared one-state structure.
         """
         return cls(
-            components={state: {"mass": jnp.asarray(1.0), "duration": duration}},
+            components={state: {"mass": 1.0, "duration": duration}},
             normalise=False,
         )
 
