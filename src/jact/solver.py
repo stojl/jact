@@ -62,7 +62,7 @@ from .cashflows import (
     validate_cashflow_views,
 )
 from .initial_distribution import InitialDistribution, _CanonicalDistribution
-from .model import Model
+from .model import Model, ReducedModel
 from .probability import (
     CallbackFn,
     ComponentsResult,
@@ -113,6 +113,53 @@ class _DurationConfig(NamedTuple):
     empty_density_states: frozenset[int] = frozenset()
     allow_uniform_states: bool = False
     uniform_states: frozenset[int] = frozenset()
+    pair_steps: bool = False
+    progressive: bool = False
+
+
+class SolverPlan(NamedTuple):
+    """Static decisions shared by the reference and experimental engines."""
+
+    reduced: ReducedModel
+    step_size: float
+    record_every: int
+    probability: CallbackFn
+    snapshots: bool
+    probability_disabled: bool
+    has_cashflows: bool
+    components: CashflowComponentSpecs
+    views: PreparedCashflowViews
+    config: _DurationConfig
+    fields: FieldGraph
+    devices: tuple[Any, ...]
+
+    def scan_variant(
+        self, inputs: _SolveInputs, *, pair: bool, grow: bool
+    ) -> ModelResult[Any]:
+        """Isolate experimental scan tradeoffs from the default execution policy."""
+        config = self.config
+        if grow and (
+            not (self.snapshots or self.probability_disabled)
+            or config.intensity_limit is not None
+            or config.payment_limit is not None
+            or config.probability_limit is not None
+            or any(
+                isinstance(c, (DurationEventSpec, ScheduledEventSpec))
+                for c in self.components
+            )
+        ):
+            raise ValueError("Requires marginal output without limits or events.")
+        trial = self._replace(config=config._replace(pair_steps=pair, progressive=grow))
+        return _format_result(trial, _run_jax(trial, inputs))
+
+
+class _SolveInputs(NamedTuple):
+    initial: _CanonicalDistribution
+    batch_size: int
+    dtype: _DType
+    duration_mid: jnp.ndarray
+    duration_left: jnp.ndarray
+    covariates: dict[str, Any]
 
 
 class _EvaluationLayout(NamedTuple):
@@ -484,9 +531,7 @@ def _advance_density(
     inflow_zero: jnp.ndarray,
     inflow_one: jnp.ndarray,
 ) -> jnp.ndarray:
-    survived = density + density * jnp.expm1(-total_hazard)
-    # Retain the derivative from the nonnegative side at zero mass.
-    survived = jnp.where(survived >= 0, survived, jnp.zeros_like(density))
+    survived = _survive_density(density, total_hazard)
     if density.shape[-1] == 1:
         return (survived + inflow_zero[:, None] + inflow_one[:, None]).astype(
             density.dtype
@@ -516,29 +561,42 @@ def _split_midpoint_inflow(
     return half, inflow - half
 
 
+def _survive_density(density: jnp.ndarray, hazard: jnp.ndarray) -> jnp.ndarray:
+    survived = density + density * jnp.expm1(-hazard)
+    # Retain the derivative from the nonnegative side at zero mass.
+    return jnp.where(survived >= 0, survived, jnp.zeros_like(density))
+
+
+def _add_inflow(
+    total: jnp.ndarray, residual: jnp.ndarray, inflow: jnp.ndarray
+) -> tuple[jnp.ndarray, jnp.ndarray]:
+    # Retain the rounding residual so small inflows survive long float32 runs.
+    corrected = inflow + residual
+    next_total = total + corrected
+    return next_total, corrected - (next_total - total)
+
+
 def _accumulate_marginal_mass(
     mass: jnp.ndarray, inflow: jnp.ndarray
 ) -> jnp.ndarray:
-    # Retain the rounding residual so small inflows survive long float32 runs.
-    total = mass[:, 0]
-    corrected = inflow + mass[:, 1]
-    next_total = total + corrected
-    residual = corrected - (next_total - total)
-    return jnp.stack((next_total, residual), axis=-1)
+    return jnp.stack(_add_inflow(mass[:, 0], mass[:, 1], inflow), axis=-1)
 
 
-def _survive_uniform_mass(mass: jnp.ndarray, hazard: jnp.ndarray) -> jnp.ndarray:
-    total = mass[:, 0]
-    decay = jnp.expm1(-hazard[:, 0])
+def _survive_marginal(
+    total: jnp.ndarray, residual: jnp.ndarray, hazard: jnp.ndarray
+) -> tuple[jnp.ndarray, jnp.ndarray]:
+    decay = jnp.expm1(-hazard)
     loss = total * decay
     survived = total + loss
     # Retain rounding error from subtracting the loss and advance the
     # existing residual with the same hazard as the rest of the mass.
-    residual = (loss - (survived - total)) + (mass[:, 1] + mass[:, 1] * decay)
-    return jnp.where(
-        survived[:, None] >= 0,
-        jnp.stack((survived, residual), axis=-1),
-        jnp.zeros_like(mass),
+    error = (loss - (survived - total)) + (residual + residual * decay)
+    return jnp.where(survived >= 0, survived, 0.), jnp.where(survived >= 0, error, 0.)
+
+
+def _survive_uniform_mass(mass: jnp.ndarray, hazard: jnp.ndarray) -> jnp.ndarray:
+    return jnp.stack(
+        _survive_marginal(mass[:, 0], mass[:, 1], hazard[:, 0]), axis=-1
     )
 
 
@@ -691,6 +749,8 @@ def _solver_step_dynamics(
                 config.intensity_limit,
                 uniform=uniform,
             )
+            if config.progressive and track_density:
+                density_hazard = density_hazard[:, :density.shape[-1]]
             if track_density:
                 density_total = density_total + density_hazard
             density_hazards.append((target_index, density_hazard))
@@ -913,6 +973,8 @@ def _state_rate_contribution(
         duration_limit=step.config.payment_limit,
         uniform=state_index in step.config.uniform_states,
     )
+    if step.config.progressive:
+        payment = payment[:, :density.shape[-1]]
     contribution = jnp.zeros_like(step.template)
     if state_index not in step.config.empty_density_states:
         density_midpoint = density * hazards.density_midpoint_factor
@@ -972,6 +1034,8 @@ def _transition_lump_contribution(
         duration_limit=step.config.payment_limit,
         uniform=source_index in step.config.uniform_states,
     )
+    if step.config.progressive:
+        payment = payment[:, :density.shape[-1]]
     contribution = jnp.zeros_like(step.template)
     if source_index not in step.config.empty_density_states:
         _, density_hazard = hazards.density_hazards[hazard_slot]
@@ -2107,6 +2171,7 @@ def _midpoint_solver(
             step_scan,
             (interval_state, initial_interval_totals, terminal_totals),
             offsets,
+            unroll=2 if config.pair_steps and record_every % 2 == 0 else 1,
         )
         stream_output = tuple(
             None if view.terminal else values
@@ -2127,14 +2192,40 @@ def _midpoint_solver(
     # Pair cheap marginal-only steps to amortize loop and kernel launches.
     # Keep one copy of the body for wide grids and nested recording intervals.
     compact = len(config.marginal_states | config.empty_density_states) == len(state_0)
-    pair_steps = compact and record_every == 1 and n_records % 2 == 0
-    (_final_state, final_terminal_totals), scan_output = jax.lax.scan(
-        block_scan,
-        (state_0, initial_terminal_totals),
-        block_starts,
-        unroll=2 if pair_steps else 1,
+    pair_steps = (compact or config.pair_steps) and record_every == 1
+    # Benchmark-only progressive scans. Keep the logical grid (including
+    # grid-dependent fields) intact, slicing only after callback evaluation.
+    ends = [n_records]
+    if config.progressive and not compact and n_records >= 3:
+        ends = [n_records // 3, 2 * n_records // 3, n_records]
+    start = 0
+    state, final_terminal_totals = state_0, initial_terminal_totals
+    stages: list[tuple[Any, CashflowStreamValues]] = []
+    for end in ends:
+        if len(ends) > 1:
+            width = min(n_steps, end * record_every + 1)
+
+            def resize(i: int, carry: StateCarry) -> StateCarry:
+                if i in config.marginal_states or i in config.empty_density_states:
+                    return carry
+                density = carry.density[:, :width]
+                if density.shape[-1] < width:
+                    density = jnp.pad(density, ((0, 0), (0, width - density.shape[-1])))
+                return carry._replace(density=density)
+
+            state = tuple(resize(i, carry) for i, carry in enumerate(state))
+        (state, final_terminal_totals), outputs = jax.lax.scan(
+            block_scan,
+            (state, final_terminal_totals),
+            block_starts[start:end],
+            unroll=2 if pair_steps and (end - start) % 2 == 0 else 1,
+        )
+        stages.append(outputs)
+        start = end
+    probability, cashflow_streams = (
+        stages[0] if len(stages) == 1
+        else jax.tree_util.tree_map(lambda *xs: jnp.concatenate(xs), *stages)
     )
-    probability, cashflow_streams = scan_output
 
     def prepend_initial(arr: Any, init: Any) -> Any:
         if init is None:
@@ -2990,6 +3081,44 @@ def solve(
     compression retains a regular grid and a fixed-duration continuous tail;
     initial point masses remain separate. See ``docs/api_spec.md`` for details.
     """
+    plan, inputs = _prepare_solve(
+        model,
+        initial,
+        horizon,
+        steps_per_unit,
+        initial_duration,
+        probability,
+        cashflows,
+        cashflow_views,
+        record_every,
+        devices,
+        intensity_duration_limit=intensity_duration_limit,
+        payment_duration_limit=payment_duration_limit,
+        probability_duration_limit=probability_duration_limit,
+        derived=derived,
+        **kwargs,
+    )
+    return _format_result(plan, _run_jax(plan, inputs))
+
+
+def _prepare_solve(
+    model: Model,
+    initial: str | ArrayLike | InitialDistribution,
+    horizon: int,
+    steps_per_unit: int,
+    initial_duration: ArrayLike = 0.0,
+    probability: None | ProbabilityOutput | CallbackFn = StateProbability(),
+    cashflows: CashflowDeclaration | None = None,
+    cashflow_views: Mapping[str, CashflowView] | None = None,
+    record_every: int = 1,
+    devices: int | Sequence[Any] | None = None,
+    *,
+    intensity_duration_limit: float | None = None,
+    payment_duration_limit: float | None = None,
+    probability_duration_limit: float | None = None,
+    derived: Derived | None = None,
+    **kwargs: Any,
+) -> tuple[SolverPlan, _SolveInputs]:
     if "freeze_initial" in kwargs:
         raise TypeError("solve() got an unexpected keyword argument 'freeze_initial'")
     if "callback" in kwargs:
@@ -3104,35 +3233,62 @@ def solve(
         batch_size = 1
     value_dtype = _solver_value_dtype(canonical, intensity_kwargs)
 
-    initial_state = _build_initial_carries(
-        canonical, reduced.reachable_states, batch_size, value_dtype, duration_config
-    )
-    selected_devices = _resolve_devices(devices)
-    result = _run_midpoint_solver(
-        initial_state,
-        duration_mid,
-        duration_left,
+    plan = SolverPlan(
+        reduced,
         step_size,
-        solver_matrix,
-        intensity_kwargs,
-        prob_callback,
         record_every,
+        prob_callback,
+        isinstance(probability, StateProbability),
+        probability_disabled,
+        cashflows is not None,
         prepared_cashflow_components,
         prepared_cashflow_views,
-        selected_devices,
         duration_config,
         field_graph,
+        _resolve_devices(devices),
     )
-    probability_out = None if probability_disabled else result.probability
-    cashflows_out = None
-    if cashflows is not None:
-        cashflows_out = _format_cashflow_view_values(
-            result,
-            prepared_cashflow_views,
-        )
+    return plan, _SolveInputs(
+        canonical,
+        batch_size,
+        value_dtype,
+        duration_mid,
+        duration_left,
+        intensity_kwargs,
+    )
 
+
+def _run_jax(plan: SolverPlan, inputs: _SolveInputs) -> _SolverResult:
+    initial_state = _build_initial_carries(
+        inputs.initial,
+        plan.reduced.reachable_states,
+        inputs.batch_size,
+        inputs.dtype,
+        plan.config,
+    )
+    return _run_midpoint_solver(
+        initial_state,
+        inputs.duration_mid,
+        inputs.duration_left,
+        plan.step_size,
+        plan.reduced.solver_matrix,
+        inputs.covariates,
+        plan.probability,
+        plan.record_every,
+        plan.components,
+        plan.views,
+        plan.devices,
+        plan.config,
+        plan.fields,
+    )
+
+
+def _format_result(plan: SolverPlan, result: _SolverResult) -> ModelResult[Any]:
     return ModelResult(
-        states=reduced.reachable_states,
-        probability=probability_out,
-        cashflows=cashflows_out,
+        states=plan.reduced.reachable_states,
+        probability=None if plan.probability_disabled else result.probability,
+        cashflows=(
+            _format_cashflow_view_values(result, plan.views)
+            if plan.has_cashflows
+            else None
+        ),
     )

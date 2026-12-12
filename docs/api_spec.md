@@ -31,6 +31,7 @@ helpers live under public submodules:
 - `jact.typing` — callable protocols (`Intensity`, `GroupedIntensity`,
   `Payment`, `When`, `DurationAt`, `Weight`), the `Derived` mapping alias,
   and JAX's `ArrayLike` type.
+- `jact.experimental` — [pointwise GPU execution](#experimental-pointwise-gpu-solver).
 - `jact.wrappers` — fitted-model intensity helpers (`bind_intensity`,
   `bind_grouped_intensity`, `bind_exit_intensity`).
 
@@ -900,6 +901,91 @@ Validation and defaults:
 - `devices=None` uses the single-device JIT path; `devices=1` also stays on
   that path; selecting two or more local devices splits the batch axis across
   devices and restores the documented output shapes.
+
+### Experimental pointwise GPU solver
+
+`jact.experimental.pointwise_solver(model, *, engine="auto")` returns a
+reusable `PointwiseSolver`. Its `solve` method takes the same arguments
+and returns the same `ModelResult` as `model.solve`. Engine selection is
+separate so `engine` and `backend` remain valid covariate names.
+
+**Calling the factory promises locality.** Each intensity, payment, weight
+and derived field must give the same answer for a policy and duration cell
+regardless of the batch, duration grid, padding or ordering. It can use the
+clock, that duration, shared parameters, and that policy's inputs. Reducing
+a policy's feature axes is fine. Normalizing across policies, broadcasting
+`d.mean()`, looking up neighboring cells or branching on grid size violates
+this promise even if the returned shapes are correct. Compute population
+statistics before the solve and supply them as scalars when appropriate.
+Shape checks cannot establish independence. Use ordinary `model.solve` for
+callbacks that need the full grid or batch.
+
+```python
+import jax.numpy as jnp
+import jact
+
+def recovery(t, d, *, age):
+    return 0.8 * jnp.exp(-0.9 * d) / (1 + 0.01 * age[:, None])
+
+model = jact.Model(
+    states=("active", "disabled", "dead"),
+    transitions={
+        ("active", "disabled"): lambda t, d, **kw: 0.04 * jnp.exp(-0.1 * d),
+        ("active", "dead"): lambda t, d, **kw: 0.01,
+        ("disabled", "active"): recovery,
+        ("disabled", "dead"): lambda t, d, **kw: 0.02,
+    },
+)
+initial = model.state_space.initial_distribution({
+    "active": {"mass": 0.9, "duration": 0.0},
+    "disabled": {"mass": 0.1, "duration": 1.5},
+})
+inputs = dict(initial=initial, horizon=30, steps_per_unit=12,
+              age=jnp.linspace(35, 75, 8192, dtype=jnp.float32))
+solver = jact.experimental.pointwise_solver(model, engine="pallas")
+decision = solver.explain(**inputs)
+result = solver.solve(**inputs)
+reference = model.solve(**inputs)
+```
+
+`explain` takes the same solve arguments and returns a `Decision` with
+`engine` and `reason` before numerical execution. It can trace callbacks.
+Invalid requests and kernel failures propagate to the caller.
+
+- `"jax"` always uses the ordinary solver.
+- `"pallas"` requests a forward solve on one visible NVIDIA CUDA 12 GPU
+  with float32 and x64 disabled. JAX, jaxlib, `jax-cuda12-plugin` and
+  `jax-cuda12-pjrt` must all be 0.4.38 or all be 0.7.2. See the
+  [tested configurations](../notes/reflections/gpu_portability.md).
+  Unsupported requests raise `ValueError`. Keep the CPU platform available
+  for JAX validation callbacks when using traced initial indices.
+- `"auto"` uses JAX for the entire solve outside the measured GPU workload
+  or under JAX transformations, including `jit`. The current GPU selection
+  covers eager JAX 0.4.38 RTX A4000 calls with 8,192 policies, 360 monthly steps,
+  a recurrent pair with competing exits to one absorbing state, two initial
+  states, one float32 policy vector and bounded scalar callback work.
+  Probability-only solves record each step. Payment solves record annually
+  with one state rate, two exit lumps and a terminal total. See
+  [GPU measurements](../notes/reflections/generated_gpu_solver.md).
+  Hardware and workload thresholds are experimental.
+
+The Pallas path supports `StateProbability()` and `probability=None` with
+at least one output. Cashflow declarations may use `StateRate`,
+`TransitionLump`, shared cores and `Scaled` with one or more weighted
+`Total(terminal=True)` views. All normal recording divisors work.
+Duration limits, events, streamed views, other probability reducers and
+device sharding require JAX. Pallas supports forward `jit`. Use
+`model.solve` for derivatives and `vmap`.
+
+Callbacks see singleton policy and duration axes. Scalars stay scalar and
+feature axes are preserved. Ordinary broadcasting rules apply. The
+experimental compiler supports a subset of JAX including scalar arithmetic,
+elementwise exponentials, boolean selections, static slices, stacking and
+small feature sums. Per-cell arrays are limited to 64 elements with
+float32, int32 or boolean values. General matrix operations require JAX.
+The current explicit solver accepts nonempty batches, up to 8 reachable
+states and up to 4,095 steps. These bounds do not guarantee that a given
+program fits the GPU's resources.
 
 ### Duration-limit approximations
 

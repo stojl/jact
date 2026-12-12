@@ -1,5 +1,8 @@
 # Jact execution plan for multicore CPUs and GPUs
 
+See the [execution architecture and feature parity roadmap](execution_roadmap.md)
+for the remaining work after the first GPU implementation.
+
 **Goal** — Run the same `jact.Model` efficiently on a CPU workstation, a
 multicore server or an NVIDIA GPU. Share the numerical method, model
 planning and result format. Use policy sharding and cache-sized blocks on

@@ -226,6 +226,25 @@ For fitted models that emit several hazards at once, use
 outputs to non-negative hazards and normalize grouped output axes. Raw fitted
 model outputs only need to be broadcastable to the solver shape.
 
+## Experimental GPU execution
+
+If every callback is local to one policy and duration cell, opt in with
+the same model and solve arguments.
+
+```python
+solver = jact.experimental.pointwise_solver(model, engine="auto")
+print(solver.explain(**inputs))
+result = solver.solve(**inputs)
+```
+
+Use `engine="pallas"` for explicit forward execution on a supported CUDA GPU.
+The [tested CUDA 12 stacks](notes/reflections/gpu_portability.md) use JAX
+0.4.38 or 0.7.2. Automatic acceleration is limited to the measured 0.4.38
+workloads on the RTX A4000.
+Ordinary `model.solve` remains available for full-grid callbacks and gradients.
+See the [contract and complete example](docs/api_spec.md#experimental-pointwise-gpu-solver)
+and [RTX A4000 measurements](notes/reflections/generated_gpu_solver.md).
+
 ## Key features
 
 - **Plug in any model**: Gompertz, GLM, neural network — anything that's JIT-compatible.
@@ -296,6 +315,7 @@ The top-level `jact` namespace exposes the core types: `jact.StateSpace`,
   `Full`).
 - `jact.typing` for callable protocols (`Intensity`, `GroupedIntensity`,
   `Payment`, `When`, `DurationAt`, `Weight`).
+- `jact.experimental` for the opt-in pointwise solver.
 - `jact.wrappers` for fitted-model intensity helpers (`bind_intensity`,
   `bind_grouped_intensity`, `bind_exit_intensity`).
 

@@ -201,3 +201,13 @@ def _check_backward_compatibility(array: jax.Array) -> None:
         jact.ModelResult[dict[str, tuple[jax.Array, list[jax.Array]]]],
     )
     _ = empty, bare
+
+
+def _check_experimental(model: jact.Model) -> None:
+    solver = jact.experimental.pointwise_solver(model, engine="pallas")
+    assert_type(solver.explain("healthy", 1, 12), jact.experimental.Decision)
+    assert_type(solver.solve("healthy", 1, 12), jact.ModelResult[jax.Array])
+    assert_type(
+        solver.solve("healthy", 1, 12, probability=None),
+        jact.ModelResult[None],
+    )

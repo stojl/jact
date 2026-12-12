@@ -19,7 +19,10 @@ Example
 ('healthy', 'dead')
 """
 
+from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
+from types import ModuleType
+from typing import TYPE_CHECKING
 
 from . import cashflows, probability, typing, wrappers
 from .initial_distribution import InitialDistribution
@@ -27,6 +30,16 @@ from .model import Model
 from .result import ModelResult
 from .solver import solve
 from .state_space import StateSpace
+
+if TYPE_CHECKING:
+    from . import experimental
+
+
+def __getattr__(name: str) -> ModuleType:
+    if name == "experimental":
+        return import_module(".experimental", __name__)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 try:
     __version__ = version("jact")
@@ -41,6 +54,7 @@ __all__ = [
     "ModelResult",
     "solve",
     "cashflows",
+    "experimental",
     "probability",
     "typing",
     "wrappers",
