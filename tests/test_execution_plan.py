@@ -9,7 +9,8 @@ import pytest
 
 import jact
 from jact import cashflows as cf
-from jact.solver import _prepare_solve
+from jact._planning import prepare_solve
+from jact.solver import scan_variant
 
 
 def _tiles(fn, size):
@@ -62,8 +63,8 @@ def test_scan_variants_keep_logical_grid(pair, grow):
         cashflow_views={"total": cf.Total(terminal=True), "raw": cf.Raw()},
     )
     expected = model.solve(**kwargs)
-    plan, inputs = _prepare_solve(model, **kwargs)
-    actual = plan.scan_variant(inputs, pair=pair, grow=grow)
+    plan, inputs, placement = prepare_solve(model, **kwargs)
+    actual = scan_variant(plan, inputs, placement, pair=pair, grow=grow)
     assert jax.tree.structure(actual) == jax.tree.structure(expected)
     for a, b in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
         np.testing.assert_allclose(a, b, atol=1e-6, rtol=3e-5)
@@ -76,9 +77,11 @@ def test_progressive_scans_reject_duration_outputs():
             ("a", "b"): lambda t, d, **kw: 0.1,
         },
     )
-    plan, inputs = _prepare_solve(model, "a", 1, 4, probability=jact.probability.Full())
+    plan, inputs, placement = prepare_solve(
+        model, "a", 1, 4, probability=jact.probability.Full()
+    )
     with pytest.raises(ValueError, match="marginal"):
-        plan.scan_variant(inputs, pair=False, grow=True)
+        scan_variant(plan, inputs, placement, pair=False, grow=True)
 
 
 def _example():
@@ -97,23 +100,11 @@ def test_dispatch_with_covariate_names_and_unsupported_reducers():
     explicit = jact.experimental.pointwise_solver(model, engine="pallas")
     with pytest.raises(ValueError, match="engine"):
         jact.experimental.pointwise_solver(model, engine=cast(Any, "missing"))
-    for extra, message in [
-        ({"probability": lambda state: state[0].density}, "StateProbability"),
-        ({"payment_duration_limit": 1.0}, "duration limits"),
-        (
-            {
-                "cashflows": model.state_space.cashflows(
-                    {"benefit": cf.StateRate({"live": lambda t, d, **kw: 1.0})}
-                )
-            },
-            "terminal Total",
-        ),
-    ]:
-        kwargs: dict[str, Any] = {**options, **extra}
-        assert auto.explain(**kwargs).engine == "jax"
-        with pytest.raises(ValueError, match=message):
-            explicit.solve(**kwargs)
-        _check_result(auto.solve(**kwargs), model.solve(**kwargs))
+    kwargs = dict(options, probability=lambda state: state[0].density)
+    assert auto.explain(**kwargs).engine == "jax"
+    with pytest.raises(ValueError, match="Custom probability"):
+        explicit.solve(**kwargs)
+    _check_result(auto.solve(**kwargs), model.solve(**kwargs))
     with pytest.raises(ValueError, match="record_every"):
         auto.solve(**options, record_every=2)
     if jax.config.x64_enabled or jax.default_backend() == "cpu":
@@ -211,3 +202,97 @@ def test_invalid_recording_rejected_before_dispatch(engine):
     for fn in (project, jax.jit(project)):
         with pytest.raises(ValueError, match="record_every"):
             fn(jnp.ones(3))
+
+
+def test_storage_and_recording_are_shared_across_placements():
+    def hazard(t, d, **kw):
+        return d * 0.1
+
+    model = jact.Model(
+        states=("start", "unused", "live", "out"),
+        transitions={("start", "live"): hazard, ("live", "out"): hazard},
+    )
+    args: dict[str, Any] = dict(
+        initial="start",
+        horizon=2,
+        steps_per_unit=36,
+        record_every=12,
+        initial_duration=jnp.array([0.0, 0.25]),
+        cashflows=model.state_space.cashflows(
+            {
+                "lump": cf.TransitionLump({("live", "out"): hazard}),
+                "wait": cf.DurationEvent(
+                    at_durations={"live": 1.0}, payments={"live": hazard}
+                ),
+            }
+        ),
+        cashflow_views={"raw": cf.Raw(), "total": cf.Total(terminal=True)},
+    )
+    plan, _, default = prepare_solve(model, **args)
+    placed, _, single = prepare_solve(model, devices=1, **args)
+    assert plan == placed and hash(plan) == hash(placed)
+    assert default.devices == () and single.devices == (jax.local_devices()[0],)
+    assert plan.rows[0].point_index == 0
+    assert plan.rows[1].incoming == ((0, 0),)
+    assert plan.rows[1].targets == (2,)
+    assert plan.rows[1].payment_tasks == (0,)
+    assert plan.rows[1].duration_targets == (1,)
+    assert plan.rows[2].payment_tasks == ()
+    for engine in ("jax", "auto"):
+        solver = jact.experimental.pointwise_solver(model, engine=engine)
+        for output in (
+            None,
+            jact.probability.StateProbability(),
+            jact.probability.Full(),
+        ):
+            kwargs = dict(args, probability=output, probability_duration_limit=0.25)
+            decision = solver.explain(**kwargs)
+            assert decision.engine == "jax"
+            assert decision.devices == single.devices
+            assert decision.storage == (
+                ("grid+tail",) * 3
+                if isinstance(output, jact.probability.Full)
+                else ("empty", "grid+tail", "marginal")
+            )
+            result = solver.solve(**kwargs)
+            assert decision.output_bytes == sum(
+                x.nbytes for x in jax.tree.leaves(result)
+            )
+        decision = solver.explain(**args, probability=lambda state: state[0].density)
+        assert decision.output_bytes is None and decision.storage == ("grid",) * 3
+
+
+@pytest.mark.parametrize("record", [0, -1, True, 2.0])
+def test_record_every_is_a_positive_integer(record):
+    with pytest.raises(ValueError, match="record_every"):
+        jact.experimental.pointwise_solver(_example()).explain(
+            "live", 1, 4, record_every=record
+        )
+
+
+def test_trace_boundaries_with_captured_parameters():
+    traces = []
+
+    def project(x, scale, initial, record):
+        traces.append((x.shape, x.dtype, initial.declared_initial_states, record))
+
+        def hazard(t, d, **kw):
+            return scale * kw["x"][:, None] * (1.0 + d)
+
+        model = jact.Model(states=("a", "b"), transitions={("a", "b"): hazard})
+        return model.solve(initial, 1, 4, x=x, record_every=record).probability
+
+    f = jax.jit(project, static_argnums=(3,))
+    initial = jact.InitialDistribution.at("a")
+    x = jnp.ones(2, dtype=jnp.float32)
+    a = f(x, 0.1, initial, 1)
+    b = f(x, 0.2, initial, 1)
+    assert len(traces) == 1
+    assert not np.allclose(a, b)
+    f(x.astype(jnp.int32), 0.2, initial, 1)
+    f(jnp.ones(3, dtype=x.dtype), 0.2, initial, 1)
+    f(x, 0.2, initial, 2)
+    f(x, 0.2, jact.InitialDistribution.at("b"), 1)
+    assert len(traces) == 5
+    with jax.checking_leaks():
+        jax.jit(project, static_argnums=(3,))(x, 0.4, initial, 4).block_until_ready()

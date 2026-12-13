@@ -10,6 +10,7 @@ import jax.numpy as jnp
 
 import jact
 from jact._cashflow_ir import PreparedCashflowView
+from jact._planning import _canonicalize_initial
 from jact.cashflows import Scalar, Total, _normalised_view
 from jact.initial_distribution import _CanonicalDistribution, _component_payload
 from jact.model import ReducedModel, SolverMatrix, _make_slice_wrapper
@@ -23,7 +24,6 @@ from jact.probability import (
     _state_probability_callback,
 )
 from jact.solver import (
-    _canonicalize_initial,
     _format_cashflow_view_values,
     _shard_batch_tree,
     _SolverResult,

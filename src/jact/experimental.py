@@ -2,20 +2,19 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from math import prod
 from typing import TYPE_CHECKING, Any, Literal
 
 import jax
 import jax.numpy as jnp
 
-from ._cashflow_ir import StateRateSpec, TotalSource, TransitionLumpSpec
+from ._physical import Placement, scan_config, state_storage
+from ._planning import SolverPlan, _SolveInputs, prepare_solve
 from .model import Model
 from .solver import (
-    SolverPlan,
     _format_result,
-    _prepare_solve,
     _run_jax,
-    _SolveInputs,
 )
 
 __all__ = ["pointwise_solver", "PointwiseSolver", "Decision"]
@@ -29,37 +28,19 @@ class Decision:
 
     engine: Literal["jax", "pallas"]
     reason: str
+    devices: tuple[Any, ...] = ()
+    storage: tuple[str, ...] = ()
+    stage_widths: tuple[int, ...] = ()
+    output_bytes: int | None = None
+    checkpoint_bytes: int = 0
 
 
-def _unsupported(plan: SolverPlan, inputs: _SolveInputs) -> str | None:
+def _unsupported(
+    plan: SolverPlan, inputs: _SolveInputs, placement: Placement
+) -> str | None:
     config = plan.config
-    if not (plan.snapshots or plan.probability_disabled):
-        return "Pallas requires StateProbability() or probability=None."
-    if any(
-        limit is not None
-        for limit in (
-            config.intensity_limit,
-            config.payment_limit,
-            config.probability_limit,
-        )
-    ):
-        return "Pallas does not support duration limits."
-    if any(
-        not isinstance(c, (StateRateSpec, TransitionLumpSpec)) for c in plan.components
-    ):
-        return "Pallas supports only StateRate and TransitionLump."
-    if plan.has_cashflows and (
-        not plan.views
-        or any(
-            not view.terminal
-            or len(view.sources) != 1
-            or not isinstance(view.sources[0], TotalSource)
-            for view in plan.views
-        )
-    ):
-        return "Pallas requires terminal Total views."
-    if plan.probability_disabled and not plan.views:
-        return "Pallas requires at least one output."
+    if plan.probability_leaves() is None:
+        return "Custom probability reducers require JAX."
     if (
         jax.config.x64_enabled
         or inputs.dtype != jnp.float32
@@ -69,7 +50,7 @@ def _unsupported(plan: SolverPlan, inputs: _SolveInputs) -> str | None:
     if not inputs.batch_size or config.n_steps > 4095 or plan.reduced.n_states > 8:
         return "Pallas requires a nonempty batch, at most 4095 steps and 8 states."
     devices = jax.local_devices()
-    if len(devices) != 1 or (plan.devices and plan.devices != tuple(devices)):
+    if len(devices) != 1 or (placement.devices and placement.devices != tuple(devices)):
         return "Pallas requires a single local device without sharding."
     device = devices[0]
     if device.platform != "gpu":
@@ -90,29 +71,72 @@ class PointwiseSolver:
         self.model = model
         self.engine = engine
 
-    def _select(self, plan, inputs, *, explain=False) -> Decision:
+    def _select(self, plan, inputs, placement) -> Decision:
         if self.engine == "jax":
             return Decision("jax", "Explicit JAX request.")
-        reason = _unsupported(plan, inputs)
+        reason = _unsupported(plan, inputs, placement)
         if reason is None:
             from . import _pallas
 
             if self.engine == "auto":
                 reason = _pallas.auto_exclusion(plan, inputs)
-            if reason is None and (explain or self.engine == "auto"):
+            if reason is None:
                 try:
-                    _pallas.check(plan, inputs, self.engine == "auto")
+                    layout = _pallas.check(plan, inputs, self.engine == "auto")
+                    return Decision(
+                        "pallas",
+                        "Eligible single-device forward solve.",
+                        storage=layout.storage,
+                        stage_widths=tuple(stage.width for stage in layout.stages),
+                    )
                 except _pallas.callbacks.Unsupported as exc:
                     reason = str(exc)
-        if reason is None:
-            return Decision("pallas", "Eligible single-device forward solve.")
         if self.engine == "pallas":
             raise ValueError(f"{reason} Use model.solve for this request.")
         return Decision("jax", reason)
 
     def explain(self, *args: Any, **kwargs: Any) -> Decision:
         """Validate solve arguments and report dispatch without running a kernel."""
-        return self._select(*_prepare_solve(self.model, *args, **kwargs), explain=True)
+        plan, inputs, placement = prepare_solve(self.model, *args, **kwargs)
+        decision = self._select(plan, inputs, placement)
+        storage = decision.storage
+        if decision.engine == "jax":
+            config = scan_config(plan, placement)
+            storage = state_storage(
+                plan, config.empty_density_states, config.marginal_states
+            )
+
+        probability = plan.probability_leaves()
+        cashflows = plan.cashflow_leaves()
+        n = inputs.batch_size
+        itemsize = inputs.dtype.itemsize
+        output_bytes = (
+            None
+            if probability is None
+            else itemsize
+            * sum(prod(leaf.shape(plan.records, n)) for leaf in probability + cashflows)
+        )
+        # Largest single checkpoint between stages. Excludes compiler temporaries.
+        checkpoint_bytes = 0
+        if len(decision.stage_widths) > 1:
+            width = decision.stage_widths[-2]
+            checkpoint_bytes = (
+                itemsize
+                * n
+                * (
+                    width * (storage.count("grid") + storage.count("grid+tail"))
+                    + 2 * storage.count("marginal")
+                    + len(plan.reduced.initial_states)
+                    + len(cashflows)
+                )
+            )
+        return replace(
+            decision,
+            devices=placement.devices or (jax.local_devices()[0],),
+            storage=storage,
+            output_bytes=output_bytes,
+            checkpoint_bytes=checkpoint_bytes,
+        )
 
     @property
     def solve(self):
@@ -122,10 +146,10 @@ class PointwiseSolver:
         return self._solve
 
     def _solve(self, *args: Any, **kwargs: Any):
-        plan, inputs = _prepare_solve(self.model, *args, **kwargs)
-        decision = self._select(plan, inputs)
+        plan, inputs, placement = prepare_solve(self.model, *args, **kwargs)
+        decision = self._select(plan, inputs, placement)
         if decision.engine == "jax":
-            result = _run_jax(plan, inputs)
+            result = _run_jax(plan, inputs, placement)
         else:
             from . import _pallas
 

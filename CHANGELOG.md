@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Extend experimental single-GPU forward solves to streamed and terminal
+  cashflows, attribution, events, built-in probability reducers and duration
+  limits. Keep automatic selection on the measured workloads.
+- Share solve preparation and grouped evaluations. Report storage, devices
+  and memory estimates from `PointwiseSolver.explain`.
+- Keep traced model parameters out of the eager solver cache and reject
+  non-integer recording intervals before dispatch.
+
 ## 0.1.18
 
 - Construct models directly with `jact.Model(states=..., transitions=...)`.

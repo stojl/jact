@@ -156,7 +156,7 @@ FormattedCashflows: TypeAlias = CashflowResult
 
 
 class StepAggregation(NamedTuple):
-    """Per-step totals and the event subtotals valued at the left edge."""
+    """Separate midpoint and left-edge contributions before view weighting."""
 
     by_component: CashflowLeaves
     by_state: CashflowLeaves

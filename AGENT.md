@@ -56,7 +56,7 @@ specification in the repo.
   sets `result.cashflows` to `None`.
 - The `probability` kwarg accepts a `jact.probability.*` output type
   (`StateProbability`, `DensityProbability`, `Density`, `PointMass`,
-  `MarginalComponents`, `Full`), a custom callable
+  `MarginalComponents`, `Tail`, `Full`), a custom callable
   `(state) -> PyTree`, or `None`. Strings are rejected.
 - Public types live under four submodules: `jact.cashflows` (declarations
   and views), `jact.probability` (output reducers), `jact.typing` (callable
@@ -67,7 +67,8 @@ specification in the repo.
   solver defaults to `{"raw": jact.cashflows.Raw()}`. `cashflow_views={}`
   is allowed and returns an empty mapping.
 - Cashflow view weights are plain user-supplied scalars or callables evaluated
-  at each inner-step midpoint. Discount construction belongs in caller code.
+  at the inner-step midpoint for rates and lumps and the left endpoint for
+  scheduled and duration events. Discount construction belongs in caller code.
 - Reserved covariate names `initial` and `initial_duration` are rejected, as
   are legacy kwargs `callback` and `freeze_initial`.
 - `jact.probability.StateProbability()` is the default probability reducer

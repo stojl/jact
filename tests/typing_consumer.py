@@ -211,3 +211,25 @@ def _check_experimental(model: jact.Model) -> None:
         solver.solve("healthy", 1, 12, probability=None),
         jact.ModelResult[None],
     )
+    decision = solver.explain("healthy", 1, 12)
+    assert_type(decision.storage, tuple[str, ...])
+    assert_type(decision.output_bytes, int | None)
+    for output in (jact.probability.Density(), jact.probability.DensityProbability()):
+        assert_type(solver.solve("healthy", 1, 12, probability=output).probability,
+                    jax.Array)
+    for components in (jact.probability.Full(), jact.probability.MarginalComponents()):
+        assert_type(solver.solve("healthy", 1, 12, probability=components).probability,
+                    jact.probability.ComponentsResult)
+    assert_type(
+        solver.solve("healthy", 1, 12, probability=jact.probability.PointMass()),
+        jact.ModelResult[jact.probability.PointMassResult],
+    )
+    assert_type(
+        solver.solve("healthy", 1, 12, probability=jact.probability.Tail()),
+        jact.ModelResult[jact.probability.TailResult],
+    )
+    auto = jact.experimental.pointwise_solver(model)
+    assert_type(
+        auto.solve("healthy", 1, 12, probability=_custom_probability),
+        jact.ModelResult[dict[str, tuple[jax.Array, list[jax.Array]]]],
+    )

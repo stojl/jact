@@ -3,13 +3,13 @@
 import argparse
 import json
 
-import jax
-import jax.numpy as jnp
-
 import benchmark_persistent as prototype
-import jact
-from jact.solver import _prepare_solve
+import jax.numpy as jnp
 from compare_solvers import compare, environment
+
+import jact
+from jact._planning import prepare_solve
+from jact.solver import scan_variant
 
 
 def workload(profile, scenario):
@@ -64,6 +64,47 @@ def workload(profile, scenario):
                 terminal=True, weight=lambda t, **kw: case.discount(t)
             )
         }
+    if scenario == "raw":
+        del kwargs["cashflow_views"]
+        return model, kwargs, None
+    if scenario in ("events", "compressed"):
+        cf = jact.cashflows
+
+        def weight(t, **kw):
+            return jnp.exp(-0.02 * t)
+
+        kwargs.update(
+            cashflows=space.cashflows(
+                {
+                    "benefit": cf.StateRate({"disabled": benefit}),
+                    "death": cf.TransitionLump({edges[1]: benefit, edges[3]: benefit}),
+                    "bonus": cf.ScheduledEvent(
+                        when=lambda **kw: 80.0 - kw["age"],
+                        payments={"active": benefit, "disabled": benefit},
+                    ),
+                    "wait": cf.DurationEvent(
+                        at_durations={"disabled": 1.0},
+                        payments={"disabled": benefit},
+                    ),
+                }
+            ),
+            cashflow_views=dict(
+                raw=cf.Raw(weight=weight),
+                benefits=cf.Group(["benefit", "bonus"], weight=weight),
+                states=cf.ByState(weight=weight),
+                kinds=cf.ByKind(weight=weight),
+                total=cf.Total(weight=weight),
+                pv=cf.Total(weight=weight, terminal=True),
+            ),
+        )
+        if scenario == "compressed":
+            kwargs.update(
+                probability=jact.probability.Full(),
+                intensity_duration_limit=1.5,
+                payment_duration_limit=2.5,
+                probability_duration_limit=2.0,
+            )
+        return model, kwargs, None
     if scenario == "terminal":
         kwargs["probability"] = None
     return model, kwargs, case
@@ -77,10 +118,12 @@ def variants(profile, scenario):
         ("growing", False, True),
         ("both", True, True),
     ]:
+        if grow and scenario in ("events", "compressed"):
+            continue
 
         def variant(age, pair=pair, grow=grow):
-            plan, inputs = _prepare_solve(model, age=age, **kwargs)
-            return plan.scan_variant(inputs, pair=pair, grow=grow)
+            plan, inputs, placement = prepare_solve(model, age=age, **kwargs)
+            return scan_variant(plan, inputs, placement, pair=pair, grow=grow)
 
         functions[name] = variant
     solver = jact.experimental.pointwise_solver(model, engine="pallas")
@@ -97,6 +140,24 @@ def variants(profile, scenario):
 
     functions["prototype"] = handwritten
     return functions
+
+
+def approximation_error(profile, ages):
+    """Separate the effect of all three limits from cross-engine error."""
+    model, base, _ = workload(profile, "events")
+    _, limited, _ = workload(profile, "compressed")
+    limits = {k: v for k, v in limited.items() if k.endswith("_duration_limit")}
+    exact = model.solve(age=ages, **base)
+    approx = model.solve(age=ages, **base, **limits)
+    return {
+        "limits": limits,
+        "max_abs_occupancy": float(
+            jnp.max(jnp.abs(exact.probability - approx.probability))
+        ),
+        "max_abs_pv": float(
+            jnp.max(jnp.abs(exact.cashflows["pv"] - approx.cashflows["pv"]))
+        ),
+    }
 
 
 def main():
@@ -133,6 +194,12 @@ def main():
                     decision = auto.explain(age=ages, **kwargs)
                     assert decision.engine == "pallas", decision
                     functions["auto"] = lambda age: auto.solve(age=age, **kwargs)
+                if scenario in ("raw", "events", "compressed"):
+                    model, kwargs, _ = workload(profile, scenario)
+                    decision = jact.experimental.pointwise_solver(model).explain(
+                        age=ages, **kwargs
+                    )
+                    assert decision.engine == "jax", decision
                 row = compare(
                     functions,
                     (ages,),
@@ -142,6 +209,8 @@ def main():
                     eager=("auto",),
                     transfers=options.transfers,
                 )
+                if scenario == "compressed":
+                    row["approximation"] = approximation_error(profile, ages)
                 print(
                     json.dumps(dict(profile=profile, scenario=scenario, **row)),
                     flush=True,

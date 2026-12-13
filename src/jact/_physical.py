@@ -1,0 +1,150 @@
+"""Device selection and loop scheduling, independent of model binding."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
+
+import jax
+
+from ._cashflow_ir import DurationEventSpec, ScheduledEventSpec
+from .probability import (
+    Density,
+    DensityProbability,
+    Full,
+    MarginalComponents,
+    PointMass,
+    StateProbability,
+)
+
+if TYPE_CHECKING:
+    from ._planning import SolverPlan
+
+
+class Placement(NamedTuple):
+    devices: tuple[Any, ...]
+    pair: bool = False
+    grow: bool = False
+
+
+class Stage(NamedTuple):
+    start: int
+    end: int
+    width: int
+    records: int
+    warps: int
+
+
+def state_storage(
+    plan: SolverPlan, empty: frozenset[int], marginal: frozenset[int]
+) -> tuple[str, ...]:
+    grid = "grid+tail" if plan.config.probability_limit is not None else "grid"
+    return tuple(
+        "empty" if i in empty else "marginal" if i in marginal else grid
+        for i in range(len(plan.rows))
+    )
+
+
+def gpu_stages(plan: SolverPlan, moving: bool) -> tuple[Stage, ...]:
+    steps, record = plan.config.n_steps, plan.record_every
+    # A ring holds retained cells and one tail / final overflow slot.
+    # Grid outputs write all cells (including future zeros) in each snapshot.
+    if moving and (plan.config.width < steps or plan.output in (Density, Full)):
+        width = max(64, 1 << plan.config.width.bit_length())
+        return (Stage(0, steps, width, plan.records, min(8, max(1, width // 512))),)
+    stages = []
+    start, width = 0, 64
+    while start < steps:
+        end = min(width - 1, steps) if moving else steps
+        count = end // record - start // record
+        stages.append(Stage(start, end, width, count, min(8, max(1, width // 512))))
+        start = end
+        width *= 2
+    return tuple(stages)
+
+
+def _local_devices() -> tuple[Any, ...]:
+    return tuple(cast(Sequence[Any], jax.local_devices()))
+
+
+def _resolve_devices(
+    devices: int | Sequence[Any] | None,
+) -> tuple[Any, ...]:
+    if devices is None:
+        return ()
+    if isinstance(devices, bool):
+        raise ValueError("devices must be an integer or a sequence of jax.Device.")
+    local_devices = _local_devices()
+    if isinstance(devices, int):
+        device_count = int(devices)
+        if device_count <= 0:
+            raise ValueError("devices must select at least one device.")
+        if device_count > len(local_devices):
+            raise ValueError(
+                f"devices={device_count} requested, but only "
+                f"{len(local_devices)} local devices are available."
+            )
+        return local_devices[:device_count]
+    selected = tuple(devices)
+    if not selected:
+        raise ValueError("devices must select at least one device.")
+    return selected
+
+
+class _DurationConfig(NamedTuple):
+    """JAX scan configuration after selecting storage and scheduling."""
+
+    n_steps: int
+    width: int
+    intensity_limit: float | None
+    payment_limit: float | None
+    probability_limit: float | None
+    marginal_states: frozenset[int] = frozenset()
+    empty_density_states: frozenset[int] = frozenset()
+    allow_uniform_states: bool = False
+    uniform_states: frozenset[int] = frozenset()
+    pair_steps: bool = False
+    progressive: bool = False
+
+
+def storage(plan: SolverPlan) -> _DurationConfig:
+    grid = plan.config
+    compact = plan.output in (
+        None,
+        StateProbability,
+        DensityProbability,
+        MarginalComponents,
+        PointMass,
+    )
+    empty, marginal = set[int](), set[int]()
+    if compact:
+        for i, row in enumerate(plan.rows):
+            if not row.incoming:
+                empty.add(i)
+            elif not (row.targets or row.payment_tasks or row.duration_targets):
+                marginal.add(i)
+    return _DurationConfig(
+        *grid,
+        marginal_states=frozenset(marginal),
+        empty_density_states=frozenset(empty),
+        allow_uniform_states=compact,
+    )
+
+
+def scan_config(plan: SolverPlan, placement: Placement) -> _DurationConfig:
+    config = storage(plan)
+    if placement.grow and (
+        not (plan.snapshots or plan.probability_disabled)
+        or config.intensity_limit is not None
+        or config.payment_limit is not None
+        or config.probability_limit is not None
+        or any(
+            isinstance(c, (DurationEventSpec, ScheduledEventSpec))
+            for c in plan.components
+        )
+    ):
+        raise ValueError("Requires marginal output without limits or events.")
+    # The reference scan uses two cells for a compensated marginal.
+    if config.width <= 2:
+        config = _DurationConfig(*plan.config)
+    return config._replace(pair_steps=placement.pair, progressive=placement.grow)

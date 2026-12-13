@@ -1,0 +1,691 @@
+# pyright: strict, reportMissingImports=false, reportUnknownMemberType=false, reportUntypedFunctionDecorator=false, reportPrivateUsage=false
+"""Bind solve arguments to immutable numerical decisions and runtime operands."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from functools import partial
+from numbers import Integral
+from typing import Any, NamedTuple, TypeAlias, cast
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from ._cashflow_ir import (
+    CashflowComponentSpecs,
+    ComponentSource,
+    ComponentSumSource,
+    DurationEventSpec,
+    DurationTargetPayment,
+    IdentityCallable,
+    KindSource,
+    PreparedCashflowView,
+    PreparedCashflowViews,
+    ScheduledEventSpec,
+    StatePayment,
+    StateRateSpec,
+    StateSource,
+    TotalSource,
+    TransitionLumpSpec,
+    TransitionPayment,
+)
+from ._derived import FieldGraph
+from ._field_values import as_field_value
+from ._physical import Placement, _resolve_devices
+from .cashflows import (
+    ByKind,
+    ByState,
+    CashflowDeclaration,
+    CashflowView,
+    DurationEvent,
+    Group,
+    Raw,
+    Scalar,
+    Scaled,
+    ScheduledEvent,
+    StateRate,
+    Total,
+    TransitionLump,
+    _normalise_weight,
+    validate_cashflow_views,
+)
+from .initial_distribution import InitialDistribution, _CanonicalDistribution
+from .model import Model, ReducedModel
+from .probability import (
+    CallbackFn,
+    Density,
+    DensityProbability,
+    Full,
+    MarginalComponents,
+    PointMass,
+    ProbabilityOutput,
+    StateProbability,
+    Tail,
+    _PointMass,
+    resolve_callback,
+)
+from .typing import ArrayLike, Derived, Intensity, Payment, Weight
+
+_DType: TypeAlias = np.dtype[np.generic]
+
+
+class DurationGrid(NamedTuple):
+    """Logical duration grid and independent function cutoffs."""
+
+    n_steps: int
+    width: int
+    intensity_limit: float | None
+    payment_limit: float | None
+    probability_limit: float | None
+
+
+class StateRow(NamedTuple):
+    """Outgoing targets are ordered by hazard slot. Incoming pairs are source, slot."""
+
+    targets: tuple[int, ...]
+    incoming: tuple[tuple[int, int], ...]
+    point_index: int | None
+    payment_tasks: tuple[int, ...]
+    duration_targets: tuple[int, ...]
+
+
+def _state_rows(
+    reduced: ReducedModel,
+    points: tuple[str, ...],
+    components: CashflowComponentSpecs,
+) -> tuple[StateRow, ...]:
+    targets = tuple(
+        tuple(j for j, fn in enumerate(row) if fn is not None)
+        for row in reduced.solver_matrix
+    )
+    incoming: list[list[tuple[int, int]]] = [[] for _ in targets]
+    tasks: list[list[int]] = [[] for _ in targets]
+    events: list[list[int]] = [[] for _ in targets]
+    for i, outgoing in enumerate(targets):
+        for slot, target in enumerate(outgoing):
+            incoming[target].append((i, slot))
+    for component in components:
+        if isinstance(component, DurationEventSpec):
+            for target_payment in component.targets:
+                events[target_payment.state_index].append(target_payment.task_id)
+        else:
+            for payment in component.payments:
+                source = (
+                    payment.source_index
+                    if isinstance(payment, TransitionPayment)
+                    else payment.state_index
+                )
+                tasks[source].append(payment.task_id)
+    return tuple(
+        StateRow(
+            targets[i],
+            tuple(incoming[i]),
+            points.index(name) if name in points else None,
+            tuple(dict.fromkeys(tasks[i])),
+            tuple(dict.fromkeys(events[i])),
+        )
+        for i, name in enumerate(reduced.reachable_states)
+    )
+
+
+class OutputLeaf(NamedTuple):
+    """Output axes after batch. Snapshots prepend time zero, streams sum intervals."""
+
+    path: tuple[str, ...]
+    emission: str
+    dimensions: tuple[int, ...] = ()
+
+    def shape(self, records: int, batch: int) -> tuple[int, ...]:
+        if self.emission == "terminal":
+            return (batch,)
+        return (records + int(self.emission == "snapshot"), batch, *self.dimensions)
+
+
+class SolverPlan(NamedTuple):
+    """Static decisions shared by the reference and experimental engines."""
+
+    reduced: ReducedModel
+    step_size: float
+    record_every: int
+    probability: CallbackFn
+    output: type[Any] | None
+    has_cashflows: bool
+    components: CashflowComponentSpecs
+    views: PreparedCashflowViews
+    config: DurationGrid
+    fields: FieldGraph
+    rows: tuple[StateRow, ...]
+
+    @property
+    def snapshots(self) -> bool:
+        return self.output is StateProbability
+
+    @property
+    def probability_disabled(self) -> bool:
+        return self.output is None
+
+    @property
+    def records(self) -> int:
+        return self.config.n_steps // self.record_every
+
+    def probability_leaves(self) -> tuple[OutputLeaf, ...] | None:
+        """A custom reducer determines its own PyTree at trace time."""
+        vector = (len(self.rows),)
+        if self.output is None:
+            return ()
+        if self.output in (StateProbability, DensityProbability):
+            return (OutputLeaf((), "snapshot", vector),)
+        if self.output is Density:
+            return (OutputLeaf((), "snapshot", (*vector, self.config.width)),)
+        if self.output not in (Full, MarginalComponents, PointMass, Tail):
+            return None
+        leaves: list[OutputLeaf] = []
+        if self.output in (Full, MarginalComponents):
+            axes = (*vector, self.config.width) if self.output is Full else vector
+            leaves.append(OutputLeaf(("density",), "snapshot", axes))
+        if self.output is not Tail:
+            prefix = () if self.output is PointMass else ("point_mass",)
+            leaves.extend(
+                OutputLeaf((*prefix, name), "snapshot")
+                for name, row in zip(self.reduced.reachable_states, self.rows)
+                if row.point_index is not None
+            )
+        if self.output is Tail or (
+            self.output is Full and self.config.probability_limit is not None
+        ):
+            prefix = () if self.output is Tail else ("tail",)
+            leaves.extend(
+                OutputLeaf((*prefix, name), "snapshot", vector)
+                for name in ("mass", "duration")
+            )
+        return tuple(leaves)
+
+    def cashflow_leaves(self) -> tuple[OutputLeaf, ...]:
+        return tuple(
+            OutputLeaf(
+                (view.name, key) if view.output == "mapping" else (view.name,),
+                "terminal" if view.terminal else "interval",
+            )
+            for view in self.views
+            for key in view.leaf_names
+        )
+
+
+class _SolveInputs(NamedTuple):
+    initial: _CanonicalDistribution
+    batch_size: int
+    dtype: _DType
+    duration_mid: jnp.ndarray
+    duration_left: jnp.ndarray
+    covariates: dict[str, Any]
+
+
+def _get_covariate_batch_size(kwargs: Mapping[str, Any]) -> int | None:
+    batch_size = None
+    for name, value in kwargs.items():
+        paths = cast(
+            list[tuple[tuple[Any, ...], Any]],
+            jax.tree_util.tree_flatten_with_path(value)[0],
+        )
+        for path, leaf in paths:
+            shape = jnp.shape(leaf)
+            if len(shape) == 0:
+                continue
+            if batch_size is None:
+                batch_size = shape[0]
+            elif batch_size != shape[0]:
+                location = f"{name}{jax.tree_util.keystr(path)}"
+                raise ValueError(
+                    f"Covariate batch dimensions must match: {location} "
+                    f"has size {shape[0]}, expected {batch_size}."
+                )
+    return batch_size
+
+
+def _solver_value_dtype(
+    canonical: _CanonicalDistribution,
+    kwargs: Mapping[str, Any],
+) -> _DType:
+    leaves = [
+        jnp.asarray(value)
+        for value in (
+            *canonical.masses,
+            *canonical.durations,
+            *jax.tree_util.tree_leaves(kwargs),
+        )
+    ]
+    float_leaves = [leaf for leaf in leaves if jnp.issubdtype(leaf.dtype, jnp.inexact)]
+    if not float_leaves:
+        return cast(_DType, jnp.asarray(0.0).dtype)
+    return cast(_DType, jnp.result_type(*float_leaves))
+
+
+def _broadcast_batch(value: ArrayLike, batch_size: int) -> jnp.ndarray:
+    arr = jnp.asarray(value)
+    if arr.ndim == 0:
+        return jnp.broadcast_to(arr, (batch_size,))
+    if arr.ndim == 1 and arr.shape[0] == batch_size:
+        return arr
+    raise ValueError("Expected a scalar or (batch,) array.")
+
+
+def _validate_positive_integer(name: str, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, Integral):
+        raise ValueError(f"{name} must be a positive integer.")
+    value = int(value)
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer.")
+    return value
+
+
+def _validate_duration_limit(name: str, value: object) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite nonnegative Python scalar or None.")
+    try:
+        result = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be finite.") from exc
+    if not math.isfinite(result) or result < 0:
+        raise ValueError(f"{name} must be finite and nonnegative.")
+    return result
+
+
+def _duration_width(limit: float | None, steps_per_unit: int, n_steps: int) -> int:
+    if limit is None or limit >= n_steps / steps_per_unit:
+        return n_steps
+    scaled = limit * steps_per_unit
+    nearest = round(scaled)
+    if math.isclose(scaled, nearest, rel_tol=0.0, abs_tol=1e-10):
+        scaled = float(nearest)
+    return min(n_steps, math.floor(scaled) + 1)
+
+
+def _canonicalize_initial(
+    initial: str | ArrayLike | InitialDistribution,
+    initial_duration: ArrayLike,
+) -> InitialDistribution:
+    if isinstance(initial, InitialDistribution):
+        try:
+            has_nonzero_duration = bool(jnp.any(jnp.asarray(initial_duration) != 0.0))
+        except Exception:
+            has_nonzero_duration = initial_duration != 0.0
+        if has_nonzero_duration:
+            raise ValueError(
+                "initial_duration is invalid when initial is an InitialDistribution."
+            )
+        return initial
+    if isinstance(initial, str):
+        return InitialDistribution.at(initial, duration=initial_duration)
+    return InitialDistribution.per_individual(
+        states=initial,
+        duration=initial_duration,
+        initial_states=None,
+    )
+
+
+def seed_point_mass(
+    mass: ArrayLike,
+    duration: ArrayLike,
+    batch_size: int,
+    dtype: _DType,
+) -> _PointMass:
+    return _PointMass(
+        value=_broadcast_batch(mass, batch_size).astype(dtype),
+        d_0=_broadcast_batch(duration, batch_size).astype(dtype),
+    )
+
+
+@partial(jax.jit, static_argnums=(0, 1, 2, 3))
+def _build_duration_grids(
+    horizon: int,
+    solver_steps: int,
+    width: int,
+    probability_duration_limit: float | None,
+) -> tuple[jnp.ndarray, jnp.ndarray]:
+    grid = jnp.linspace(0, horizon, solver_steps + 1, endpoint=True)[None, :]
+    duration_left = grid[:, :width]
+    duration_mid = 0.5 * (duration_left + grid[:, 1 : width + 1])
+    if probability_duration_limit is not None:
+        tail_grid = jnp.full((1, 1), probability_duration_limit, dtype=grid.dtype)
+        duration_left = jnp.concatenate((duration_left, tail_grid), axis=-1)
+        duration_mid = jnp.concatenate((duration_mid, tail_grid), axis=-1)
+    return duration_left, duration_mid
+
+
+def _prepare_cashflow_components(
+    declaration: CashflowDeclaration | None,
+    reachable_states: tuple[str, ...],
+    solver_matrix: Sequence[Sequence[Intensity | None]],
+) -> CashflowComponentSpecs:
+    if declaration is None:
+        return ()
+
+    state_index = {state: i for i, state in enumerate(reachable_states)}
+    transition_slot = {}
+    for source_index, row in enumerate(solver_matrix):
+        slot = 0
+        for target_index, fn in enumerate(row):
+            if fn is not None:
+                transition_slot[(source_index, target_index)] = slot
+                slot += 1
+
+    # Names select shared computations within this declaration. Callable identity
+    # remains in the static records solely to keep JIT cache entries correct.
+    task_ids: dict[object, int] = {}
+
+    def bind(
+        value: Payment | Scaled,
+        context: tuple[object, ...],
+        label: str,
+    ) -> tuple[Payment, int, Weight | Scalar | None, str]:
+        if isinstance(value, Scaled):
+            key = (value.core, context)
+            core = declaration.cores[value.core]
+            weight = _normalise_weight(value.weight)
+            if callable(weight):
+                weight = IdentityCallable(weight)
+            elif weight == 1:
+                weight = None
+        else:
+            key = object()  # Ordinary attachments do not implicitly share.
+            core = value
+            weight = None
+        task_id = task_ids.setdefault(key, len(task_ids))
+        return IdentityCallable(core), task_id, weight, label
+
+    prepared: list[
+        StateRateSpec | TransitionLumpSpec | ScheduledEventSpec | DurationEventSpec
+    ] = []
+    for name, component in declaration.components:
+        if isinstance(component, StateRate):
+            payments = tuple(
+                StatePayment(
+                    state_index[state],
+                    *bind(fn, ("state_rate", state), f"StateRate({name!r})[{state!r}]"),
+                )
+                for state, fn in component.payments.items()
+                if state in state_index
+            )
+            prepared.append(StateRateSpec(payments=payments))
+        elif isinstance(component, TransitionLump):
+            payments = tuple(
+                TransitionPayment(
+                    state_index[source],
+                    transition_slot[(state_index[source], state_index[target])],
+                    *bind(
+                        fn,
+                        ("transition_lump", source, target),
+                        f"TransitionLump({name!r})[{(source, target)!r}]",
+                    ),
+                )
+                for (source, target), fn in component.payments.items()
+                if source in state_index and target in state_index
+            )
+            prepared.append(TransitionLumpSpec(payments=payments))
+        elif isinstance(component, ScheduledEvent):
+            when = IdentityCallable(component.when)
+            payments = tuple(
+                StatePayment(
+                    state_index[state],
+                    *bind(
+                        fn,
+                        ("scheduled_event", state, when),
+                        f"ScheduledEvent({name!r})[{state!r}]",
+                    ),
+                )
+                for state, fn in component.payments.items()
+                if state in state_index
+            )
+            prepared.append(ScheduledEventSpec(when=when, payments=payments))
+        elif isinstance(component, DurationEvent):  # pyright: ignore[reportUnnecessaryIsInstance]
+            targets: list[DurationTargetPayment] = []
+            for state, fn in component.payments.items():
+                if state not in state_index:
+                    continue
+                at = component.at_durations[state]
+                target = IdentityCallable(at) if callable(at) else cast(Scalar, at)
+                targets.append(
+                    DurationTargetPayment(
+                        state_index[state],
+                        target,
+                        *bind(
+                            fn,
+                            ("duration_event", state, target),
+                            f"DurationEvent({name!r})[{state!r}]",
+                        ),
+                    )
+                )
+            prepared.append(DurationEventSpec(targets=tuple(targets)))
+    return tuple(prepared)
+
+
+def prepare_cashflow_views(
+    declaration: CashflowDeclaration,
+    views: Mapping[str, CashflowView] | None,
+    reachable_states: tuple[str, ...],
+) -> PreparedCashflowViews:
+    frozen_views = validate_cashflow_views(declaration, views)
+    return _bind_views(declaration, frozen_views, reachable_states)
+
+
+def _bind_views(
+    declaration: CashflowDeclaration,
+    frozen_views: tuple[tuple[str, CashflowView], ...],
+    reachable_states: tuple[str, ...],
+) -> PreparedCashflowViews:
+    component_index = {
+        name: i for i, (name, _component) in enumerate(declaration.components)
+    }
+    prepared: list[PreparedCashflowView] = []
+    for view_name, view in frozen_views:
+        # validate_cashflow_views normalizes scalar arrays and rejects all
+        # remaining non-callable ArrayLike weights.
+        weight = cast(Weight | Scalar | None, view.weight)
+        if isinstance(view, Raw):
+            if view.name is None:
+                leaf_names = declaration.names
+                sources = tuple(
+                    ComponentSource(component_index[name]) for name in leaf_names
+                )
+                output = "mapping"
+            else:
+                leaf_names = (view.name,)
+                sources = (ComponentSource(component_index[view.name]),)
+                output = "single"
+        elif isinstance(view, Group):
+            leaf_names = (view_name,)
+            sources = (
+                ComponentSumSource(
+                    tuple(component_index[member] for member in view.members)
+                ),
+            )
+            output = "single"
+        elif isinstance(view, Total):
+            leaf_names = (view_name,)
+            sources = (TotalSource(),)
+            output = "single"
+        elif isinstance(view, ByState):
+            leaf_names = reachable_states
+            sources = tuple(
+                StateSource(index) for index, _state in enumerate(reachable_states)
+            )
+            output = "mapping"
+        elif isinstance(view, ByKind):  # pyright: ignore[reportUnnecessaryIsInstance]
+            leaf_names = (
+                "state_rate",
+                "transition_lump",
+                "scheduled_event",
+                "duration_event",
+            )
+            sources = tuple(KindSource(index) for index in range(4))
+            output = "mapping"
+        else:  # pragma: no cover - validated by validate_cashflow_views
+            raise TypeError(f"Unsupported cashflow view: {type(view)}.")
+        prepared.append(
+            PreparedCashflowView(
+                name=view_name,
+                terminal=view.terminal,
+                weight=weight,
+                sources=sources,
+                leaf_names=tuple(leaf_names),
+                output=output,
+            )
+        )
+    return tuple(prepared)
+
+
+def prepare_solve(
+    model: Model,
+    initial: str | ArrayLike | InitialDistribution,
+    horizon: int,
+    steps_per_unit: int,
+    initial_duration: ArrayLike = 0.0,
+    probability: None | ProbabilityOutput | CallbackFn = StateProbability(),
+    cashflows: CashflowDeclaration | None = None,
+    cashflow_views: Mapping[str, CashflowView] | None = None,
+    record_every: int = 1,
+    devices: int | Sequence[Any] | None = None,
+    *,
+    intensity_duration_limit: float | None = None,
+    payment_duration_limit: float | None = None,
+    probability_duration_limit: float | None = None,
+    derived: Derived | None = None,
+    **kwargs: Any,
+) -> tuple[SolverPlan, _SolveInputs, Placement]:
+    if "freeze_initial" in kwargs:
+        raise TypeError("solve() got an unexpected keyword argument 'freeze_initial'")
+    if "callback" in kwargs:
+        raise TypeError("solve() got an unexpected keyword argument 'callback'")
+
+    reserved = {"initial", "initial_duration"}
+    overlap = reserved.intersection(kwargs)
+    if overlap:
+        names = ", ".join(sorted(overlap))
+        raise ValueError(f"Reserved covariate names are not allowed: {names}")
+
+    intensity_duration_limit = _validate_duration_limit(
+        "intensity_duration_limit",
+        intensity_duration_limit,
+    )
+    payment_duration_limit = _validate_duration_limit(
+        "payment_duration_limit",
+        payment_duration_limit,
+    )
+    probability_duration_limit = _validate_duration_limit(
+        "probability_duration_limit",
+        probability_duration_limit,
+    )
+    horizon = _validate_positive_integer("horizon", horizon)
+    steps_per_unit = _validate_positive_integer("steps_per_unit", steps_per_unit)
+    solver_steps = steps_per_unit * horizon
+    record_every = _validate_positive_integer("record_every", record_every)
+    if solver_steps % record_every != 0:
+        raise ValueError(
+            "record_every must be a positive integer dividing horizon * steps_per_unit."
+        )
+
+    if cashflow_views is not None and cashflows is None:
+        raise ValueError("cashflow_views requires cashflows.")
+    if cashflows is not None and not isinstance(  # pyright: ignore[reportUnnecessaryIsInstance]
+        cashflows, CashflowDeclaration
+    ):
+        raise TypeError("cashflows must be a CashflowDeclaration or None.")
+    if cashflows is not None and cashflows.state_space is not model.state_space:
+        raise ValueError("cashflows must be declared from model.state_space.")
+    if cashflows is not None:
+        # Report invalid views before evaluating fields or reducing the model.
+        # ByState sources are bound to reachable-state indices after reduction.
+        frozen_views = validate_cashflow_views(cashflows, cashflow_views)
+    else:
+        frozen_views = ()
+
+    field_graph = FieldGraph.build(
+        model.derived,
+        cashflows.derived if cashflows is not None else None,
+        derived,
+        kwargs,
+    )
+
+    initial_distribution = _canonicalize_initial(initial, initial_duration)
+    model_states = model.state_space.states
+    initial_distribution.validate_for_model(model_states)
+    canonical = initial_distribution.canonicalize(model_states)
+
+    reduced = model.reduce(canonical.states)
+    solver_matrix = reduced.solver_matrix
+    width = _duration_width(probability_duration_limit, steps_per_unit, solver_steps)
+    duration_left, duration_mid = cast(
+        tuple[jnp.ndarray, jnp.ndarray],
+        _build_duration_grids(horizon, solver_steps, width, probability_duration_limit),
+    )
+    step_size = 1 / steps_per_unit
+    prob_callback = resolve_callback(probability, reduced.reachable_states)
+    prepared_cashflow_components = _prepare_cashflow_components(
+        cashflows,
+        reduced.reachable_states,
+        solver_matrix,
+    )
+    rows = _state_rows(reduced, canonical.states, prepared_cashflow_components)
+    duration_config = DurationGrid(
+        solver_steps,
+        width,
+        intensity_duration_limit,
+        payment_duration_limit,
+        probability_duration_limit,
+    )
+    prepared_cashflow_views = (
+        _bind_views(cashflows, frozen_views, reduced.reachable_states)
+        if cashflows is not None
+        else ()
+    )
+
+    distribution_batch = canonical.batch_size
+    intensity_kwargs = {
+        name: as_field_value(value, name) for name, value in kwargs.items()
+    }
+    covariate_batch = _get_covariate_batch_size(intensity_kwargs)
+    if (
+        distribution_batch is not None
+        and covariate_batch is not None
+        and distribution_batch != covariate_batch
+    ):
+        raise ValueError(
+            "InitialDistribution batch size must match covariate batch size."
+        )
+
+    batch_size = distribution_batch
+    if batch_size is None:
+        batch_size = covariate_batch
+    if batch_size is None:
+        batch_size = 1
+    value_dtype = _solver_value_dtype(canonical, intensity_kwargs)
+
+    plan = SolverPlan(
+        reduced,
+        step_size,
+        record_every,
+        prob_callback,
+        type(probability) if probability is not None else None,
+        cashflows is not None,
+        prepared_cashflow_components,
+        prepared_cashflow_views,
+        duration_config,
+        field_graph,
+        rows,
+    )
+    return (
+        plan,
+        _SolveInputs(
+            canonical,
+            batch_size,
+            value_dtype,
+            duration_mid,
+            duration_left,
+            intensity_kwargs,
+        ),
+        Placement(_resolve_devices(devices)),
+    )

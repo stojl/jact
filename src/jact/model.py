@@ -707,47 +707,30 @@ class Model:
         return f"Model(\n{body}\n)"
 
 
-def _make_slice_wrapper(fn: GroupedIntensity, index: int) -> Intensity:
-    """Create a callable that evaluates fn and returns output[index].
+@dataclass(frozen=True, eq=False)
+class _GroupedSlice:
+    """Retain group identity so compatible evaluations share the full result."""
 
-    Parameters
-    ----------
-    fn : callable
-        Multi-output intensity function with a leading transition axis.
-    index : int
-        Which transition to slice.
+    group: GroupedIntensity
+    index: int
 
-    Returns
-    -------
-    callable
-        Function with signature ``(t, grid, **kwargs)`` returning one
-        transition output broadcastable to ``(batch, D)``.
-    """
-
-    def wrapper(
-        t: jnp.ndarray,
-        grid: jnp.ndarray,
-        **kwargs: Any,
-    ) -> ArrayLike:
-        full_output: jnp.ndarray = jnp.asarray(fn(t, grid, **kwargs))
-        size: int | None
-        try:
-            size = full_output.shape[0]
-        except Exception:
-            size = None
-        if size is None:
-            try:
-                size = len(full_output)
-            except Exception:
-                size = None
-        if size is not None and index >= size:
+    def select(self, values: jnp.ndarray) -> jnp.ndarray:
+        if not values.ndim or self.index >= values.shape[0]:
             raise ValueError(
                 "Multi-output assignment returned too few transition "
-                f"outputs: expected at least {index + 1}, got {size}."
+                f"outputs: expected at least {self.index + 1}, got "
+                f"{values.shape[0] if values.ndim else 0}."
             )
-        return full_output[index]
+        return values[self.index]
 
-    return wrapper
+    def __call__(
+        self, t: jnp.ndarray, grid: jnp.ndarray, /, **kwargs: Any
+    ) -> ArrayLike:
+        return self.select(jnp.asarray(self.group(t, grid, **kwargs)))
+
+
+def _make_slice_wrapper(fn: GroupedIntensity, index: int) -> Intensity:
+    return _GroupedSlice(fn, index)
 
 
 def _normalise_initial_states(initial: str | Iterable[str]) -> tuple[str, ...]:

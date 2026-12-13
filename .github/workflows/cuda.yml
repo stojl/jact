@@ -1,0 +1,61 @@
+name: CUDA
+
+on:
+  pull_request:
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cuda:
+    if: >-
+      vars.CUDA_RUNNER != '' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ${{ vars.CUDA_RUNNER }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        jax: ${{ fromJSON(github.event_name == 'pull_request' && '["0.4.38"]' || '["0.4.38","0.7.2"]') }}
+        task: ${{ fromJSON(github.event_name == 'pull_request' && '["test"]' || '["test","benchmark"]') }}
+    env:
+      JAX_PLATFORMS: cuda,cpu
+      JAX_ENABLE_X64: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install wheel on a clean CUDA stack
+        run: |
+          python -m venv "$RUNNER_TEMP/jact"
+          source "$RUNNER_TEMP/jact/bin/activate"
+          echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
+          python -m pip install . -r .github/cuda/${{ matrix.jax }}.txt
+          python -m pip check
+          nvidia-smi
+      - name: Require native execution
+        if: matrix.task == 'test'
+        run: python -m pytest -o pythonpath= -q -rs --require-cuda tests/test_pallas*.py tests/test_execution_plan.py
+      - name: Check x64 dispatch separately
+        if: matrix.task == 'test'
+        env:
+          JAX_ENABLE_X64: "1"
+        run: python -m pytest -o pythonpath= -q tests/test_execution_plan.py
+      - name: Benchmark in fresh processes
+        if: matrix.task == 'benchmark'
+        run: bash tools/benchmark_cuda.sh measurements
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.task == 'benchmark'
+        with:
+          name: cuda-${{ matrix.jax }}-${{ github.run_attempt }}
+          path: measurements/
+          retention-days: 30
+          if-no-files-found: error

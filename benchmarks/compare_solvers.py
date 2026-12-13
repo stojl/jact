@@ -23,7 +23,28 @@ def check(expected, actual, mass=None):
         np.testing.assert_allclose(b, a, rtol=3e-5, atol=1e-6)
         errors.append(float(np.max(np.abs(b - a), initial=0)))
     if mass is not None and actual.probability is not None:
-        np.testing.assert_allclose(actual.probability.sum(-1), mass, rtol=0, atol=1e-5)
+        p = actual.probability
+        if isinstance(p, dict):
+            occupancy = p["density"]
+            if occupancy.ndim == 4:
+                occupancy = occupancy.sum(-1)
+                if "tail" in p:
+                    occupancy += p["tail"]["mass"]
+            totals = occupancy.sum(-1) + sum(p["point_mass"].values())
+        else:
+            totals = p.sum(-1)
+        np.testing.assert_allclose(
+            totals, np.broadcast_to(mass, totals.shape), rtol=0, atol=1e-5
+        )
+    views = actual.cashflows
+    if views is not None and {"raw", "kinds", "states", "total", "pv"} <= views.keys():
+        for key in ("raw", "kinds", "states"):
+            np.testing.assert_allclose(
+                sum(views[key].values()), views["total"], atol=1e-6, rtol=3e-5
+            )
+        np.testing.assert_allclose(
+            views["total"].sum(0), views["pv"], atol=1e-6, rtol=3e-5
+        )
     return errors
 
 
@@ -55,6 +76,25 @@ def environment():
         packages=packages,
         platforms=os.getenv("JAX_PLATFORMS"),
         x64=jax.config.x64_enabled,
+        flags={
+            k: v
+            for k, v in os.environ.items()
+            if k
+            in (
+                "XLA_FLAGS",
+                "JAX_PLATFORMS",
+                "JAX_ENABLE_X64",
+                "CUDA_VISIBLE_DEVICES",
+                "XLA_PYTHON_CLIENT_PREALLOCATE",
+                "XLA_PYTHON_CLIENT_MEM_FRACTION",
+            )
+        },
+        driver=subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+            text=True,
+        ).splitlines()
+        if device.platform == "gpu"
+        else None,
         revision=subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=root, text=True
         ).strip(),
@@ -72,18 +112,25 @@ def compare(
     for name, fn in functions.items():
         # Automatic dispatch deliberately takes the JAX path inside a jit.
         # Measure the public eager call too, with compilation in first_ms.
-        triton_calls = None
+        triton_calls = trace_ms = lower_ms = backend_ms = ir_bytes = None
         if name in eager:
             run = compiled[name] = fn
             cold = None
         else:
             start = time.perf_counter()
-            lowered = jax.jit(fn).lower(*args)
+            traced = jax.jit(fn).trace(*args)
+            traced_at = time.perf_counter()
+            lowered = traced.lower()
+            lowered_at = time.perf_counter()
             run = compiled[name] = lowered.compile()
-            cold = (time.perf_counter() - start) * 1000
-            triton_calls = lowered.as_text().count(
-                "stablehlo.custom_call @__gpu$xla.gpu.triton"
-            )
+            compiled_at = time.perf_counter()
+            cold = (compiled_at - start) * 1000
+            trace_ms = (traced_at - start) * 1000
+            lower_ms = (lowered_at - traced_at) * 1000
+            backend_ms = (compiled_at - lowered_at) * 1000
+            ir = lowered.as_text()
+            ir_bytes = len(ir.encode())
+            triton_calls = ir.count("stablehlo.custom_call @__gpu$xla.gpu.triton")
             if name == "pallas" and not triton_calls:
                 raise AssertionError("Forced Pallas executable has no Triton calls")
         start = time.perf_counter()
@@ -96,6 +143,10 @@ def compare(
         memory = run.memory_analysis() if name not in eager else None
         stats[name] = dict(
             compile_ms=cold,
+            trace_ms=trace_ms,
+            lower_ms=lower_ms,
+            backend_ms=backend_ms,
+            stablehlo_bytes=ir_bytes,
             triton_calls=triton_calls,
             first_ms=first * 1000,
             temporary_bytes=getattr(memory, "temp_size_in_bytes", None),

@@ -13,7 +13,7 @@ import pytest
 import jact
 from jact import cashflows as cf
 from jact._cashflow_ir import DurationEventSpec
-from jact.solver import _prepare_cashflow_components
+from jact._planning import _prepare_cashflow_components
 
 
 def _cashflows(result: jact.ModelResult[Any]) -> dict[str, Any]:

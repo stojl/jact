@@ -582,6 +582,17 @@ pension = result.cashflows["benefits"]["pension"]
   `ByKind`. A registry core is not an extra output component or an extra payment
   in totals. View weights can still apply discounting to the scaled payments.
 
+## Experimental GPU execution
+
+Use `jact.experimental.pointwise_solver(model, engine="pallas")` only when
+each callback depends on its own policy and duration cell. Reductions over a
+policy's feature axes are allowed. A broadcast of `d.mean()` needs the full
+grid and belongs on `model.solve`. Call `solver.explain(**inputs)` with the
+same arguments as `solver.solve` to check the selected engine and output
+size. The forward solver accepts built-in probability outputs, duration
+limits and streamed or terminal cashflows. Use ordinary JAX for custom
+reducers, sharding, gradients and mapped calls.
+
 ## Avoid
 
 - Do not import domain types such as `StateRate`, `Raw`, or `StateProbability`

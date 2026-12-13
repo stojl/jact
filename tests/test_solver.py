@@ -19,6 +19,7 @@ from jact._cashflow_ir import (
     StatePayment,
     StateRateSpec,
 )
+from jact._planning import _prepare_cashflow_components, prepare_cashflow_views
 from jact.probability import (
     Density,
     DensityProbability,
@@ -31,8 +32,6 @@ from jact.probability import (
 )
 from jact.solver import (
     _midpoint_solver,
-    _prepare_cashflow_components,
-    _prepare_cashflow_views,
     _shard_batch_tree,
     _split_scalar_and_batch_kwargs,
     _unshard_batch_tree,
@@ -1329,7 +1328,7 @@ class TestBuiltInCallbacks:
             reduced.reachable_states,
             reduced.solver_matrix,
         )
-        views = _prepare_cashflow_views(
+        views = prepare_cashflow_views(
             cashflows,
             {"pv": jact.cashflows.Total(terminal=True)},
             reduced.reachable_states,

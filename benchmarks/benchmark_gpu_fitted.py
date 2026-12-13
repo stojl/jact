@@ -2,7 +2,8 @@
 
 Only the middle state in this chain needs a density. Compute the network in
 the program or materialize twelve times at once and read them back in a
-separate Pallas call. This hybrid is a benchmark, outside solver dispatch.
+separate Pallas call. Optionally bound that buffer along the policy axis too.
+These hybrids are benchmarks, outside solver dispatch.
 """
 
 import argparse
@@ -11,28 +12,32 @@ import json
 import jax
 import jax.numpy as jnp
 import numpy as np
+from compare_solvers import compare, environment
 
 import jact
-from compare_solvers import compare, environment
 from jact._gpu_compat import pallas_api
-from jact.solver import _build_duration_grids, _transfer_factor
+from jact._planning import _build_duration_grids
+from jact.solver import _transfer_factor
 
 STATES = ("a", "b", "c")
 YEARS, BLOCK = 30, 12
 STEPS = YEARS * BLOCK
 DT = 1 / BLOCK
 WIDTH = 512
-WEIGHTS = np.random.default_rng(42).normal(size=(12, 4)).tolist()
 
 
-def network(t, d, *, age):
-    """Fixed test weights, one hidden layer with 12 tanh units."""
-    x = (age[:, None] + t - 55) / 20
-    output = sum(w * jnp.tanh(a * x + b * d + bias) for a, b, bias, w in WEIGHTS)
-    return 0.1 * jnp.exp(0.1 * output)
+def make_network(hidden):
+    weights = np.random.default_rng(42).normal(size=(hidden, 4)).tolist()
+
+    def network(t, d, *, age):
+        x = (age[:, None] + t - 55) / 20
+        output = sum(w * jnp.tanh(a * x + b * d + bias) for a, b, bias, w in weights)
+        return 0.1 * jnp.exp(0.1 * output)
+
+    return network
 
 
-def hybrid(ages):
+def hybrid(ages, network):
     pl, params = pallas_api()
     n = ages.size
     _, grid = _build_duration_grids(YEARS, STEPS, STEPS, None)
@@ -90,11 +95,30 @@ def hybrid(ages):
     return jact.ModelResult(STATES, jnp.concatenate([first, snapshots]))
 
 
+def blocked(ages, network, size):
+    padding = -ages.size % size
+    blocks = jnp.pad(ages, (0, padding), mode="edge").reshape(-1, size)
+    snapshots = jax.lax.map(lambda x: hybrid(x, network).probability, blocks)
+    snapshots = snapshots.transpose(1, 0, 2, 3).reshape(YEARS + 1, -1, len(STATES))
+    return jact.ModelResult(STATES, snapshots[:, : ages.size])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--batches", nargs="+", type=int, default=[1024, 8192])
     parser.add_argument("--repeats", type=int, default=15)
+    parser.add_argument("--hidden", type=int, nargs="+", default=[12])
+    parser.add_argument("--policy-block", type=int)
     options = parser.parse_args()
+    if min(options.hidden) < 1 or (options.policy_block or 0) < 0:
+        parser.error("Expected positive hidden widths and a nonnegative block size")
+    print(json.dumps(environment()), flush=True)
+    for hidden in options.hidden:
+        measure(options, hidden)
+
+
+def measure(options, hidden):
+    network = make_network(hidden)
     model = jact.Model(
         states=STATES,
         transitions={
@@ -104,24 +128,33 @@ def main():
     )
     solver = jact.experimental.pointwise_solver(model, engine="pallas")
     kwargs = dict(initial="a", horizon=YEARS, steps_per_unit=BLOCK, record_every=BLOCK)
-    print(json.dumps(environment()), flush=True)
     for n in options.batches:
+        functions = {
+            "jax": lambda age: model.solve(age=age, **kwargs),
+            "pallas": lambda age: solver.solve(age=age, **kwargs),
+            "hybrid": lambda age: hybrid(age, network),
+        }
+        size = options.policy_block
+        if size:
+            functions["blocked"] = lambda age: blocked(age, network, size)
         result = compare(
-            {
-                "jax": lambda age: model.solve(age=age, **kwargs),
-                "pallas": lambda age: solver.solve(age=age, **kwargs),
-                "hybrid": hybrid,
-            },
+            functions,
             (jnp.linspace(35, 75, n),),
             n,
             options.repeats,
             1.0,
+            transfers=True,
         )
+        for name in functions.keys() - {"jax", "pallas"}:
+            assert result["variants"][name]["triton_calls"]
         print(
             json.dumps(
                 dict(
                     profile="network",
+                    hidden=hidden,
                     block=BLOCK,
+                    policy_block=size,
+                    blocked_rate_bytes=size * BLOCK * STEPS * 4 if size else None,
                     rate_bytes=n * BLOCK * STEPS * 4,
                     **result,
                 )

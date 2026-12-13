@@ -12,6 +12,7 @@ import math
 from collections import Counter
 from typing import Any
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -37,10 +38,26 @@ _LAYOUT = {
     "squeeze",
     "transpose",
     "reduce_sum",
+    "dot_general",
 }
 
 
-def validate(program: Any) -> None:
+def validate(program: Any, labels: list[str] | None = None) -> None:
+    # Track consumers through shared fields so diagnostics identify a public
+    # callback even when the offending operation sits inside a nested jit.
+    consumers: dict[int, str] = {}
+    if labels is not None:
+        for var, label in zip(program.outvars, labels, strict=True):
+            consumers[id(var)] = label
+        for equation in reversed(program.eqns):
+            for out in equation.outvars:
+                if id(out) in consumers:
+                    for var in equation.invars:
+                        consumers[id(var)] = consumers[id(out)]
+
+    def context(var):
+        return consumers.get(id(var), "Callback")
+
     if program.effects:
         raise Unsupported("Pallas callbacks must be pure.")
     for var in (
@@ -49,22 +66,42 @@ def validate(program: Any) -> None:
         *(v for eq in program.eqns for v in eq.outvars),
     ):
         if math.prod(var.aval.shape) > 64:
-            raise Unsupported("Pallas supports at most 64 values per cell array.")
+            raise Unsupported(
+                f"{context(var)}: Pallas supports at most 64 values per cell array."
+            )
         if var.aval.dtype not in (jnp.float32, jnp.int32, jnp.bool_):
-            raise Unsupported(f"Unsupported Pallas callback dtype {var.aval.dtype}.")
+            raise Unsupported(
+                f"{context(var)}: Unsupported Pallas callback dtype {var.aval.dtype}."
+            )
     for eq in program.eqns:
         name = compat.operation(eq)
+        label = context(eq.outvars[0]) if eq.outvars else "Callback"
+        if name == "dot_general":
+            (lhs, rhs), batch = eq.params["dimension_numbers"]
+            if (
+                any(batch)
+                or len(lhs) != 1
+                or len(rhs) != 1
+                or any(v.aval.dtype != jnp.float32 for v in (*eq.invars, *eq.outvars))
+                or eq.params.get("precision") != (jax.lax.Precision.HIGHEST,) * 2
+            ):
+                raise Unsupported(
+                    f"{label}: expected a float32 dot with one contracting "
+                    "axis, no batch axes and precision='highest'."
+                )
         if (nested := compat.nested_jit(eq)) is not None:
             if nested.consts:
                 raise Unsupported("Nested JIT constants are unsupported by Pallas.")
-            validate(nested.jaxpr)
+            validate(nested.jaxpr, [context(v) for v in eq.outvars])
             continue
         if name == "select_n" and (
             len(eq.invars) != 3 or eq.invars[0].aval.dtype != jnp.bool_
         ):
             raise Unsupported("Pallas only supports boolean selections.")
         if name not in _ELEMENTWISE | _LAYOUT:
-            raise Unsupported(f"Unsupported Pallas callback operation {name!r}.")
+            raise Unsupported(
+                f"{label}: Unsupported Pallas callback operation {name!r}."
+            )
 
 
 def measured_operations(program, payments):
@@ -134,6 +171,13 @@ def _apply(eq, args):
         return x.reshape(shape)
     if name == "transpose":
         return args[0].transpose(params["permutation"])
+    if name == "dot_general":
+        (lhs, rhs), _ = params["dimension_numbers"]
+        # Object arrays keep these contractions as bounded scalar operations
+        # on the feature axes inside a single policy and cell.
+        return np.asarray(
+            np.tensordot(args[0], args[1], axes=(lhs, rhs)), dtype=object
+        ).reshape(shape)
     if name == "reduce_sum":
         return args[0].sum(axis=params["axes"], keepdims=True).reshape(shape)
 

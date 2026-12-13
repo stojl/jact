@@ -1,13 +1,16 @@
 # Jact execution architecture and feature parity roadmap
 
-**Next up are GPU CI and shared planning.** The
-[portable forward solver](../reflections/gpu_portability.md) has run on two
-CUDA 12 stacks on the RTX A4000. Streamed cashflows and attribution follow. The default `Raw()` view is currently enough to disqualify an otherwise supported cashflow solve.
+**Next up are broader callback and scale tests.** The
+[forward execution report](../reflections/forward_execution.md) tracks
+the shared plan, GPU CI, streams, attribution, events, built-in probability
+outputs, independent limits and fitted wrappers. The default raw view now
+runs on explicit Pallas. Custom reducers and transformed auto calls still
+use whole-solve JAX. The snapshot experiment is benchmark-only.
 
 This is the follow-up to the [execution plan](gpu_execution_plan.md). The
 [API specification](../../docs/api_spec.md) defines parity. The
 [GPU measurements](../reflections/generated_gpu_solver.md) describe the
-starting point. Items below are proposed work. Keep ordinary `model.solve`
+starting point. Open boxes include partial work. Keep ordinary `model.solve`
 available throughout. The CPU track is included for completeness and deferred
 until after the GPU work.
 
@@ -33,9 +36,9 @@ JAX unless an equivalent full-context implementation is demonstrated.
 A custom probability reducer has a separate contract and may inspect all
 solver state. Never silently reinterpret either contract to claim parity.
 
-## Starting inventory
+## Starting inventory before A1
 
-| Area | Working today | Remaining work |
+| Area | Original behavior | Remaining work |
 |---|---|---|
 | Model and execution | Shared reduction, validation, `SolverPlan`, runtime inputs and `ModelResult` formatting | Share state, sampling, payment and recording decisions across engines |
 | GPU | Persistent stages, exact initial points, compact states, competing exits, chained transfers, forward JIT | Portability, resources, precision, scale and transformations |
@@ -72,7 +75,7 @@ with 8,192 policies and 360 monthly steps. See
 The milestone order sets priorities. Independent work can start once its
 dependencies are ready. Keep a working reference solver after each merge.
 
-## Architecture to build
+## Architecture
 
 One public model feeds one preparation path. Engines own physical storage,
 loop scheduling and code generation. All engines return the same logical
@@ -90,9 +93,9 @@ Model + initial distribution + declarations + solve arguments
 | Responsibility | Starting location | Target boundary |
 |---|---|---|
 | Public entry points | [model.py](../../src/jact/model.py), [experimental.py](../../src/jact/experimental.py) | Same solve signature and inferred types. Strategy settings stay outside covariates. |
-| Logical planning | [solver.py](../../src/jact/solver.py), [field graph](../../src/jact/_derived.py), [cashflow specs](../../src/jact/_cashflow_ir.py) | One immutable description of what must be computed. No device-specific scheduling in it. |
+| Logical planning | [planning](../../src/jact/_planning.py), [field graph](../../src/jact/_derived.py), [cashflow specs](../../src/jact/_cashflow_ir.py) | One immutable description of what must be computed. No device-specific scheduling in it. |
 | Numerical rules | [solver.py](../../src/jact/solver.py), [probability.py](../../src/jact/probability.py) | Shared pure arithmetic and indexing helpers, plus tests for equivalent engine-specific implementations. |
-| Physical planning | [experimental.py](../../src/jact/experimental.py), [GPU compiler](../../src/jact/_gpu_callbacks.py) | An inspectable choice of execution, placement, storage, sampling contexts and memory bounds. |
+| Physical planning | [physical planning](../../src/jact/_physical.py), [dispatch](../../src/jact/experimental.py), [GPU compiler](../../src/jact/_gpu_callbacks.py) | An inspectable choice of execution, placement, storage, sampling contexts and memory bounds. |
 | Execution and assembly | [solver.py](../../src/jact/solver.py), [Pallas](../../src/jact/_pallas.py), [result.py](../../src/jact/result.py) | Backend-specific loops and checkpoints. One definition of public keys, shapes, ordering and disabled outputs. |
 
 ## 1. Portability and a shared test suite
@@ -105,7 +108,7 @@ a separate follow-up.
 - [x] **A2. Isolate compatibility code.** Put Pallas imports, Triton compiler parameters, primitive names, nested Jaxpr handling, trace detection and transformation guards behind a small private adapter. Handle missing optional packages without importing GPU code on the ordinary path.
 - [x] **A3. Port the existing kernel.** Retain the measured stack as a regression target. Validate a newer supported JAX/jaxlib pair on CUDA on the RTX A4000. Compile and execute comparisons before relaxing version checks. Give an actionable reason for incompatible combinations.
 - [x] **A4. Build a reusable conformance suite.** Parameterize the existing solver tests over reference, forced Pallas, hybrid when available and auto. Assert actual execution, including when a compiled function is reused. Keep expected unsupported cases explicit. Fail GPU jobs that skip all GPU tests.
-- [ ] **A5. Automate the matrix.** Keep CPU-only import, install and wheel typing tests in [CI](../../.github/workflows/ci.yml). Add a real CUDA job for pull requests where available, a scheduled broader matrix and a repeatable benchmark job with retained artifacts. Separate noisy performance runs from correctness failures.
+- [x] **A5. Automate the matrix.** Keep CPU-only import, install and wheel typing tests in [CI](../../.github/workflows/ci.yml). Add a real CUDA job for pull requests where available, a scheduled broader matrix and a repeatable benchmark job with retained artifacts. Separate noisy performance runs from correctness failures.
 
 **Exit check:** The same current GPU workloads pass on both stacks. An
 unsupported stack still installs, runs JAX, and explains why Pallas cannot run.
@@ -115,14 +118,14 @@ unsupported stack still installs, runs JAX, and explains why Pallas cannot run.
 Start alongside A1–A5. Land these in small changes with the ordinary solver
 as the numerical reference.
 
-- [ ] **B1. Separate logical and physical plans.** Extract preparation from the large solver module. Keep `ReducedModel`, field graph, cashflow specs, requested outputs, limits and recording semantics in the logical plan. Move device choice, scan variants, stage widths, warps and blocking to physical planning.
-- [ ] **B2. Preserve tracing boundaries.** Keep topology, declared initial states, callback identities, time grid and output structure static. Pass policy values, scalar and captured parameters, initial masses, durations and indices as runtime operands. Count traces across value-only, shape, dtype and structural changes. Check for stale captured values and retained tracers.
-- [ ] **B3. Plan state storage once.** For every reduced row record incoming and outgoing edges, hazard slots, point presence and all duration consumers. Choose empty, compensated marginal, full grid or retained grid plus tail. Include source-duration lump payments, event targets, requested outputs and custom reducer visibility before collapsing any state.
+- [x] **B1. Separate logical and physical plans.** Extract preparation from the large solver module. Keep `ReducedModel`, field graph, cashflow specs, requested outputs, limits and recording semantics in the logical plan. Move device choice, scan variants, stage widths, warps and blocking to physical planning.
+- [x] **B2. Preserve tracing boundaries.** Keep topology, declared initial states, callback identities, time grid and output structure static. Pass policy values, scalar and captured parameters, initial masses, durations and indices as runtime operands. Count traces across value-only, shape, dtype and structural changes. Check for stale captured values and retained tracers.
+- [x] **B3. Plan state storage once.** For every reduced row record incoming and outgoing edges, hazard slots, point presence and all duration consumers. Choose empty, compensated marginal, full grid or retained grid plus tail. Include source-duration lump payments, event targets, requested outputs and custom reducer visibility before collapsing any state.
 - [ ] **B4. Share evaluation contexts.** Describe clock phase, duration samples, clamping, state, point, first arrival and chained exit explicitly. Reuse fields and grouped evaluations only in compatible contexts. Keep input-only, time-only, duration-only and joint dependencies distinct.
-- [ ] **B5. Share the numerical rules.** Factor common competing-risk, midpoint, point survival, residual, transfer, event-index and final-cell formulas where practical. Finish raw inflows before chained transfers. Test graph permutations, same-step payments and discontinuities against the reference.
-- [ ] **B6. Plan output buffers and checkpoints.** Describe every leaf's axes, dtype, source, emission time and merge rule. Carry global step, live cohorts, exact points, residuals, partial intervals, terminal totals and event state across stages. Allocate only required outputs. Test every valid divisor of a small projection for `record_every`, then records spanning several stages.
-- [ ] **B7. Unify execution and diagnostics.** Make `explain` and `solve` use the same capability decision. Report selected engine, devices, fallback reason, limiting operation or feature, storage and estimated memory. Distinguish unsupported requests, invalid user data, and compiler/runtime failures. Never catch a general kernel exception and rerun JAX.
-- [ ] **B8. Keep the reference efficient.** Retain ordinary, paired and growing scan comparisons. Keep full logical inputs for grid-aware callbacks. Select variants only where correctness, memory, compilation and warmed performance justify them.
+- [x] **B5. Share the numerical rules.** Factor common competing-risk, midpoint, point survival, residual, transfer, event-index and final-cell formulas where practical. Finish raw inflows before chained transfers. Test graph permutations, same-step payments and discontinuities against the reference.
+- [x] **B6. Plan output buffers and checkpoints.** Describe every leaf's axes, dtype, source, emission time and merge rule. Carry global step, live cohorts, exact points, residuals, partial intervals, terminal totals and event state across stages. Allocate only required outputs. Test every valid divisor of a small projection for `record_every`, then records spanning several stages.
+- [x] **B7. Unify execution and diagnostics.** Make `explain` and `solve` use the same capability decision. Report selected engine, devices, fallback reason, limiting operation or feature, storage and estimated memory. Distinguish unsupported requests, invalid user data, and compiler/runtime failures. Never catch a general kernel exception and rerun JAX.
+- [x] **B8. Keep the reference efficient.** Retain ordinary, paired and growing scan comparisons. Keep full logical inputs for grid-aware callbacks. Select variants only where correctness, memory, compilation and warmed performance justify them.
 
 **Exit check:** A new engine can consume a prepared solve without parsing the
 public declarations again. A new output has one definition of its meaning,
@@ -134,12 +137,12 @@ Depends on B3–B7. Deliver the common default view first. Use
 [the cashflow contract](../../docs/api_spec.md#cashflows) and the existing
 cashflow and scaled-payment tests.
 
-- [ ] **C1. Stream intervals.** Implement streamed `Total` and default `{"raw": Raw()}`. Sum all inner steps, emit once per interval, reset only streamed accumulators and omit a time-zero cashflow. Preserve terminal totals across intervals.
-- [ ] **C2. Implement all views.** Cover `Raw()`, `Raw(name)`, `Group`, `Total`, `ByState` and `ByKind` in terminal and streamed forms. Support simultaneous views, overlapping groups, zero-valued keys, unreachable attachments and `cashflow_views={}`. Match omitted and explicit defaults.
-- [ ] **C3. Verify attribution and weights.** Attribute transition lumps to their source and events to pre-step occupancy. Preserve all four kind keys. Integrate each named core once per compatible attachment, apply its consumer weight before aggregation and the view weight before recording. Test negative, zero, scalar and per-policy weights.
-- [ ] **C4. Add `ScheduledEvent`.** Resolve one time per policy from input-only fields. Share snapping and flooring rules. Pay at the left endpoint on pre-transition grid, point and later tail mass. Test zero, near-grid values, negative times, record boundaries, horizon and beyond.
-- [ ] **C5. Add `DurationEvent`.** Resolve scalar and callable targets per state and policy. Match the retained cell and exact point crossing. Test starts below, exactly on and past the target, off-grid starts, re-entry, targets outside the grid and multiple attachments. Prevent repeated payments after a crossing.
-- [ ] **C6. Combine timing conventions.** Keep left-edge event subtotals separate from midpoint rates and lumps through both layers of weighting. Share event cores only for matching timing contexts. Clarify the event exception in the API's general view-weight description. Test every kind together with time-varying weights and mixed terminal/streamed outputs.
+- [x] **C1. Stream intervals.** Implement streamed `Total` and default `{"raw": Raw()}`. Sum all inner steps, emit once per interval, reset only streamed accumulators and omit a time-zero cashflow. Preserve terminal totals across intervals.
+- [x] **C2. Implement all views.** Cover `Raw()`, `Raw(name)`, `Group`, `Total`, `ByState` and `ByKind` in terminal and streamed forms. Support simultaneous views, overlapping groups, zero-valued keys, unreachable attachments and `cashflow_views={}`. Match omitted and explicit defaults.
+- [x] **C3. Verify attribution and weights.** Attribute transition lumps to their source and events to pre-step occupancy. Preserve all four kind keys. Integrate each named core once per compatible attachment, apply its consumer weight before aggregation and the view weight before recording. Test negative, zero, scalar and per-policy weights.
+- [x] **C4. Add `ScheduledEvent`.** Resolve one time per policy from input-only fields. Share snapping and flooring rules. Pay at the left endpoint on pre-transition grid, point and later tail mass. Test zero, near-grid values, negative times, record boundaries, horizon and beyond.
+- [x] **C5. Add `DurationEvent`.** Resolve scalar and callable targets per state and policy. Match the retained cell and exact point crossing. Test starts below, exactly on and past the target, off-grid starts, re-entry, targets outside the grid and multiple attachments. Prevent repeated payments after a crossing.
+- [x] **C6. Combine timing conventions.** Keep left-edge event subtotals separate from midpoint rates and lumps through both layers of weighting. Share event cores only for matching timing contexts. Clarify the event exception in the API's general view-weight description. Test every kind together with time-varying weights and mixed terminal/streamed outputs.
 
 **Exit check:** For matching weights, summing a stream reproduces its terminal
 view within tolerance. Raw components, kinds and states reconcile with totals.
@@ -151,12 +154,12 @@ D1–D3 can proceed alongside cashflows. D4–D6 also need the event and samplin
 rules. Use the [output](../../docs/api_spec.md#probability-outputs) and
 [duration-limit](../../docs/api_spec.md#duration-limit-approximations) contracts.
 
-- [ ] **D1. Complete marginal outputs.** Add `DensityProbability()`, `PointMass()` and `MarginalComponents()`. Preserve only declared point keys, including zero masses. Test `probability=None` with no cashflows and empty views, including the valid no-output result.
-- [ ] **D2. Expose duration grids.** Implement `Density()` and `Full()`. Convert cohort slots back to ascending logical duration, zero unoccupied cells and merge the oldest survivors into the reference final cell. Never expose the extra working slot or stage padding. Handle widths one and two explicitly.
-- [ ] **D3. Support custom reducers.** Preserve the full logical `StateCarry`, point metadata and optional tail at time zero and each record. Stack arbitrary nested PyTrees with the reference axes. Start with whole-solve JAX, then evaluate exact snapshot reconstruction plus a JAX reducer. Measure the cost before offering hybrid execution.
-- [ ] **D4. Implement independent function limits.** Apply `intensity_duration_limit` and `payment_duration_limit` before resolving duration-dependent fields. Share threshold evaluations, preserve midpoint versus left grids and exact evolving point durations. Verify unchanged event timing, weights and probabilities under payment-only limits.
-- [ ] **D5. Implement `probability_duration_limit=P`.** After near-integer snapping, retain `K = min(horizon * steps_per_unit, floor(P * steps_per_unit) + 1)` cells. Accumulate older continuous mass into a fixed-duration tail at `P`. Handle a single retained cell, full width with an empty tail, tail survival, competing exits, same-step transfers and payments. Never merge initial points into the tail.
-- [ ] **D6. Complete tail outputs and interactions.** Implement `Tail()` and compressed `Full()`. Check zero diagnostics without compression, regular-only density and tail-inclusive marginals. Omitted cells and the tail cannot trigger duration events. Exact points can still trigger above `P`. Test all three limits alone and together in every ordering, including zero, off-grid and beyond-horizon limits.
+- [x] **D1. Complete marginal outputs.** Add `DensityProbability()`, `PointMass()` and `MarginalComponents()`. Preserve only declared point keys, including zero masses. Test `probability=None` with no cashflows and empty views, including the valid no-output result.
+- [x] **D2. Expose duration grids.** Implement `Density()` and `Full()`. Convert cohort slots back to ascending logical duration, zero unoccupied cells and merge the oldest survivors into the reference final cell. Never expose the extra working slot or stage padding. Handle widths one and two explicitly.
+- [x] **D3. Support custom reducers.** Preserve the full logical `StateCarry`, point metadata and optional tail at time zero and each record. Stack arbitrary nested PyTrees with the reference axes. Start with whole-solve JAX, then evaluate exact snapshot reconstruction plus a JAX reducer. Measure the cost before offering hybrid execution.
+- [x] **D4. Implement independent function limits.** Apply `intensity_duration_limit` and `payment_duration_limit` before resolving duration-dependent fields. Share threshold evaluations, preserve midpoint versus left grids and exact evolving point durations. Verify unchanged event timing, weights and probabilities under payment-only limits.
+- [x] **D5. Implement `probability_duration_limit=P`.** After near-integer snapping, retain `K = min(horizon * steps_per_unit, floor(P * steps_per_unit) + 1)` cells. Accumulate older continuous mass into a fixed-duration tail at `P`. Handle a single retained cell, full width with an empty tail, tail survival, competing exits, same-step transfers and payments. Never merge initial points into the tail.
+- [x] **D6. Complete tail outputs and interactions.** Implement `Tail()` and compressed `Full()`. Check zero diagnostics without compression, regular-only density and tail-inclusive marginals. Omitted cells and the tail cannot trigger duration events. Exact points can still trigger above `P`. Test all three limits alone and together in every ordering, including zero, off-grid and beyond-horizon limits.
 
 **Exit check:** Reconstruct occupancy from regular density, tail and points at
 each snapshot. Compare compressed runs against JAX with the same limits.
@@ -169,9 +172,9 @@ Depends on A2 and B4. Keep consent to pointwise evaluation explicit.
 - [ ] **E1. Cover every model and initial form.** Test direct and state-space construction, transitions, exits, groups, author ordering and reduction. Exercise state shorthand with scalar/vector `initial_duration`, `InitialDistribution.at`, normalized and unnormalized mixtures, named and indexed per-policy starts in both index spaces, zero masses and traced invalid indices.
 - [ ] **E2. Match PyTree and broadcasting behavior.** Test dictionaries, named tuples, registered classes, scalar-only and empty trees, homogeneous sequences, structured derived outputs, optional dependencies, feature axes and every legal return shape. Preserve errors with leaf paths and field names across model, declaration and solve scopes.
 - [ ] **E3. Expand callback lowering.** Inventory unsupported operations from real models. Add tested rules for indexing, reductions, elementwise functions, conditionals, nested JIT, constants and matrix operations. Validate dtype promotion, weak literals and shape rules. Report the failing callback and operation before launch.
-- [ ] **E4. Support fitted wrappers.** Exercise `bind_intensity`, `bind_grouped_intensity` and `bind_exit_intensity`, model state, apply arguments, captured parameter PyTrees, output axes and counts, nonnegative clipping and changing parameters without retracing.
+- [x] **E4. Support fitted wrappers.** Exercise `bind_intensity`, `bind_grouped_intensity` and `bind_exit_intensity`, model state, apply arguments, captured parameter PyTrees, output axes and counts, nonnegative clipping and changing parameters without retracing.
 - [ ] **E5. Generalize bounded precomputation.** Compare fused evaluation, time/policy blocks of precomputed rates or payments, and pure JAX for small and large fitted models. Include writes, reads, overlap and peak memory. Reuse grouped outputs. Keep the [existing neural experiment](../../benchmarks/benchmark_gpu_fitted.py) as a control.
-- [ ] **E6. Preserve full-context callbacks.** Test tiled, permuted and singleton evaluations, including shape-preserving counterexamples such as broadcast `d.mean()`. For collective callbacks, evaluate the complete logical grid or batch before slicing if a hybrid strategy can preserve it. Otherwise retain general JAX. Document the distinct locality contract of explicit sharding.
+- [x] **E6. Preserve full-context callbacks.** Test tiled, permuted and singleton evaluations, including shape-preserving counterexamples such as broadcast `d.mean()`. For collective callbacks, evaluate the complete logical grid or batch before slicing if a hybrid strategy can preserve it. Otherwise retain general JAX. Document the distinct locality contract of explicit sharding.
 
 **Exit check:** Publish a callback support table with tested examples and
 fallback reasons. Matching shapes alone never establish locality.

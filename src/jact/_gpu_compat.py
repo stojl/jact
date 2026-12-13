@@ -10,6 +10,8 @@ import jax
 import jax.custom_batching
 import jaxlib
 
+from ._tracing import transformed
+
 _VALIDATED = ("0.4.38", "0.7.2")
 
 
@@ -53,9 +55,7 @@ def stack_exclusion(device) -> str | None:
 
 
 def auto_exclusion() -> str | None:
-    from jax._src import core
-
-    if not core.trace_state_clean():
+    if transformed():
         return "Transformed automatic solves use JAX."
     if jax.__version__ != "0.4.38":
         return "Automatic Pallas selection is calibrated for JAX 0.4.38 only."
@@ -97,3 +97,14 @@ def forward(x):
 @forward.defjvp
 def _no_derivative(*args):
     raise ValueError("Pallas is forward-only. Use model.solve for derivatives.")
+
+
+def masked_store(ref, index, value, *, mask):
+    """Triton moved masked stores to a backend-specific ref API."""
+    from jax.experimental.pallas import triton
+
+    store = getattr(triton, "store", None)
+    if store is None:
+        pallas_api()[0].store(ref, index, value, mask=mask)
+    else:
+        store(ref.at[index], value, mask=mask)

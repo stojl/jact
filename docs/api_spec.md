@@ -805,10 +805,11 @@ Shared view fields:
 
 - `weight`: `None`, a Python scalar, a rank-0 array, or a
   `jact.typing.Weight` callable
-  `(t, **kwargs)` returning a scalar or value broadcastable to `(batch,)`. It is evaluated
-  once per inner solver step at that step's midpoint and multiplies the
-  contribution attributed to that step. Callable weights receive the same
-  batch-major `**kwargs` as intensity and payment callables.
+  `(t, **kwargs)` returning a scalar or value broadcastable to `(batch,)`.
+  Rates and transition lumps use the inner-step midpoint. Scheduled and
+  duration events use the left endpoint. A mixed view weights these subtotals
+  separately before summing them. Callable weights receive solve inputs and
+  duration-independent derived fields.
 - discounting is one example of user-supplied weighting logic, for example
   `weight=lambda t, **kwargs: jnp.exp(-0.03 * t)`.
 - more complex term-structure or valuation logic belongs in user code passed
@@ -952,6 +953,15 @@ reference = model.solve(**inputs)
 `engine` and `reason` before numerical execution. It can trace callbacks.
 Invalid requests and kernel failures propagate to the caller.
 
+The decision also reports the selected local `devices`, continuous state
+`storage` in reduced order, and Pallas `stage_widths`. Storage is `empty`,
+`marginal`, `grid` or `grid+tail`. Exact initial points are separate.
+JAX reports the initial plan and can further collapse uniform grids during
+tracing. `output_bytes` estimates the requested arrays at the solve dtype
+and is `None` for custom reducers. `checkpoint_bytes` estimates the largest
+single buffer passed between Pallas stages, including partial cashflows.
+Neither estimate includes compiler temporaries or predicts peak memory.
+
 - `"jax"` always uses the ordinary solver.
 - `"pallas"` requests a forward solve on one visible NVIDIA CUDA 12 GPU
   with float32 and x64 disabled. JAX, jaxlib, `jax-cuda12-plugin` and
@@ -969,20 +979,27 @@ Invalid requests and kernel failures propagate to the caller.
   [GPU measurements](../notes/reflections/generated_gpu_solver.md).
   Hardware and workload thresholds are experimental.
 
-The Pallas path supports `StateProbability()` and `probability=None` with
-at least one output. Cashflow declarations may use `StateRate`,
-`TransitionLump`, shared cores and `Scaled` with one or more weighted
-`Total(terminal=True)` views. All normal recording divisors work.
-Duration limits, events, streamed views, other probability reducers and
-device sharding require JAX. Pallas supports forward `jit`. Use
-`model.solve` for derivatives and `vmap`.
+Explicit Pallas accepts all seven built-in probability outputs, `None`,
+and all three duration limits. It handles the default raw stream, all other
+cashflow views, both event kinds, rates, lumps, shared cores and `Scaled`.
+Terminal and streamed views can coexist. An empty view mapping stays empty.
+A solve with no result leaves can be elided by the compiler.
+Custom probability reducers and device sharding require JAX.
+Pallas supports forward `jit`. Use `model.solve` for derivatives and `vmap`.
+The [forward execution report](../notes/reflections/forward_execution.md)
+lists the tested combinations and the automatic selection boundary.
 
 Callbacks see singleton policy and duration axes. Scalars stay scalar and
 feature axes are preserved. Ordinary broadcasting rules apply. The
 experimental compiler supports a subset of JAX including scalar arithmetic,
 elementwise exponentials, boolean selections, static slices, stacking and
 small feature sums. Per-cell arrays are limited to 64 elements with
-float32, int32 or boolean values. General matrix operations require JAX.
+float32, int32 or boolean values. A float32 dot product can contract one
+feature axis without batch dimensions in the dot. Request full float32
+precision with `jnp.matmul(x, w, precision="highest")`. Default matmul
+precision can use reduced-precision arithmetic on CUDA.
+The compiler expands these small contractions to scalar operations.
+Use JAX for larger or batched matrix products.
 The current explicit solver accepts nonempty batches, up to 8 reachable
 states and up to 4,095 steps. These bounds do not guarantee that a given
 program fits the GPU's resources.

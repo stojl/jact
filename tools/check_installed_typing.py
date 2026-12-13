@@ -48,7 +48,9 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="jact-wheel-typing-") as directory:
         root = Path(directory)
         environment_dir = root / "venv"
-        venv.EnvBuilder(with_pip=False).create(environment_dir)
+        venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt").create(
+            environment_dir
+        )
         if os.name == "nt":
             python = environment_dir / "Scripts" / "python.exe"
         else:

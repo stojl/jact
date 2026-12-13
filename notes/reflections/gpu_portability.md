@@ -1,5 +1,9 @@
 # Forward solver portability on the RTX A4000
 
+For current coverage, test commands and measurements, see the
+[forward execution report](../reflections/forward_execution.md).
+The following describes the earlier portability milestone.
+
 The [pointwise solver](../../docs/api_spec.md#experimental-pointwise-gpu-solver)
 supports explicit Pallas on two CUDA 12 stacks. Use `engine="pallas"` on
 0.7.2 to request acceleration. Automatic selection retains the

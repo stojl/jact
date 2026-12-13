@@ -10,6 +10,8 @@ from typing import Any
 import jax.numpy as jnp
 
 from ._field_values import as_field_value
+from .model import _GroupedSlice
+from .typing import Intensity
 
 Derived = Mapping[str, Callable[..., Any]]
 _RESERVED = frozenset({"t", "d", "initial", "initial_duration"})
@@ -199,6 +201,18 @@ class FieldRuntime:
             grid_outputs if grid_outputs is not None else {}
         )
         self.cache: dict[object, dict[str, Any]] = {}
+        self.groups: dict[tuple[object, int], jnp.ndarray] = {}
+
+    def evaluate(
+        self, fn: Intensity, key: object, t: jnp.ndarray, d: jnp.ndarray
+    ) -> jnp.ndarray:
+        values = self.resolve(key, t, d)
+        if isinstance(fn, _GroupedSlice):
+            group = key, id(fn.group)
+            if group not in self.groups:
+                self.groups[group] = jnp.asarray(fn.group(t, d, **values))
+            return fn.select(self.groups[group])
+        return jnp.asarray(fn(t, d, **values))
 
     def resolve(
         self,

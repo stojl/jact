@@ -1,5 +1,9 @@
 # Jact GPU handoff
 
+For current coverage, test commands and measurements, see the
+[forward execution report](../reflections/forward_execution.md).
+The following describes the earlier portability milestone.
+
 **Status** — The [portability report](../reflections/gpu_portability.md)
 records the two-stack A4000 results and current reproduction commands.
 The instructions below describe the starting point.

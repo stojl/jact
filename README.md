@@ -240,7 +240,10 @@ result = solver.solve(**inputs)
 Use `engine="pallas"` for explicit forward execution on a supported CUDA GPU.
 The [tested CUDA 12 stacks](notes/reflections/gpu_portability.md) use JAX
 0.4.38 or 0.7.2. Automatic acceleration is limited to the measured 0.4.38
-workloads on the RTX A4000.
+workloads on the RTX A4000. Explicit forward execution covers all built-in
+probability reducers, duration limits and cashflow views, including the
+default raw stream. The decision reports the engine, reason, storage and
+estimated output and checkpoint sizes.
 Ordinary `model.solve` remains available for full-grid callbacks and gradients.
 See the [contract and complete example](docs/api_spec.md#experimental-pointwise-gpu-solver)
 and [RTX A4000 measurements](notes/reflections/generated_gpu_solver.md).
@@ -312,7 +315,7 @@ The top-level `jact` namespace exposes the core types: `jact.StateSpace`,
   `CashflowView` unions.
 - `jact.probability` for output reducers (`StateProbability`,
   `DensityProbability`, `Density`, `PointMass`, `MarginalComponents`,
-  `Full`).
+  `Tail`, `Full`).
 - `jact.typing` for callable protocols (`Intensity`, `GroupedIntensity`,
   `Payment`, `When`, `DurationAt`, `Weight`).
 - `jact.experimental` for the opt-in pointwise solver.

@@ -18,14 +18,14 @@ cuda = pytest.mark.skipif(
 )
 
 
-def _check(actual, expected, mass: float | list[float] = 1.0):
+def _check(actual, expected, mass: float | list[float] | None = 1.0):
     assert actual.states == expected.states
     assert jax.tree.structure(actual) == jax.tree.structure(expected)
     for a, b in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
         assert a.shape == b.shape and a.dtype == b.dtype == jnp.float32
         assert np.isfinite(a).all() and np.isfinite(b).all()
         np.testing.assert_allclose(a, b, atol=1e-6, rtol=3e-5)
-    if actual.probability is not None:
+    if actual.probability is not None and mass is not None:
         totals = actual.probability.sum(axis=-1)
         np.testing.assert_allclose(
             totals, np.broadcast_to(mass, totals.shape), rtol=0, atol=1e-5
@@ -33,7 +33,13 @@ def _check(actual, expected, mass: float | list[float] = 1.0):
         assert np.min(actual.probability) >= 0
 
 
-@pytest.fixture(params=["jax", "auto", pytest.param("pallas", marks=cuda)])
+@pytest.fixture(
+    params=[
+        "jax",
+        "auto",
+        pytest.param("pallas", marks=[cuda, pytest.mark.native_pallas]),
+    ]
+)
 def compare(request, monkeypatch):
     """Run each model through the public API and check the executed path."""
     engine = request.param
@@ -282,7 +288,7 @@ def test_unsupported_operation_and_invalid_shape():
         model = jact.Model(states=("a", "b"), transitions={("a", "b"): rate})
         return pointwise_solver(model, engine="pallas").solve("a", 1, 4)
 
-    with pytest.raises(ValueError, match="operation"):
+    with pytest.raises(ValueError, match="Intensity .*operation .*atan"):
         solve(lambda t, d, **kw: jnp.arctan(d))
     with pytest.raises(ValueError, match="broadcast"):
         solve(lambda t, d, **kw: jnp.ones((2, 3)))
@@ -469,3 +475,523 @@ def test_seeded_dense_cycle(compare):
         record_every=41,
         rate=jnp.array([0.0, 1e-8, 1.0]),
     )
+
+
+@pytest.mark.parametrize("record", [1, 2, 3, 4, 6, 12, 72, 144])
+def test_stream_intervals(compare, record):
+    def rate(t, d, **kw):
+        return 0.1 + t + d
+
+    model = jact.Model(states=("a", "b"), transitions={("a", "b"): rate})
+    payments = model.state_space.cashflows({"income": cf.StateRate({"b": rate})})
+    args = dict(
+        initial="a",
+        horizon=1,
+        steps_per_unit=12 if record <= 12 else 144,
+        record_every=record,
+        cashflows=payments,
+    )
+    compare(model, **args)
+    compare(
+        model,
+        **args,
+        probability=None,
+        cashflow_views={
+            "raw": cf.Raw(),
+            "total": cf.Total(),
+            "pv": cf.Total(terminal=True),
+        },
+    )
+
+
+@pytest.mark.parametrize("probability", [None, jact.probability.StateProbability()])
+def test_mixed_cashflow_views(compare, probability):
+    def rate(t, d, **kw):
+        return 0.3 + d * d
+
+    def pay(t, d, **kw):
+        return 1.0 + t + d
+
+    def weight(t, **kw):
+        return (1 + t) * kw["factor"]
+
+    model = jact.Model(
+        states=("b", "unused", "a", "out"),
+        transitions={("a", "b"): rate, ("b", "a"): rate, ("b", "out"): rate},
+    )
+    payments = model.state_space.cashflows(
+        {
+            "income": cf.StateRate({"b": cf.Scaled("shared", weight=weight)}),
+            "fee": cf.StateRate({"b": cf.Scaled("shared", weight=-0.25)}),
+            "claim": cf.TransitionLump({("b", "out"): pay, ("a", "b"): pay}),
+            "absent": cf.StateRate({"unused": pay}),
+        },
+        cores={"shared": pay},
+    )
+    args = dict(
+        initial="a",
+        horizon=3,
+        steps_per_unit=48,
+        record_every=36,
+        probability=probability,
+        cashflows=payments,
+        factor=jnp.array([-1.0, 0.0, 1.0]),
+    )
+    views = {}
+    for terminal in (True, False):
+        options: dict[str, Any] = dict(weight=weight, terminal=terminal)
+        for key, view in (
+            ("single", cf.Raw("fee", **options)),
+            ("raw", cf.Raw(**options)),
+            ("sum", cf.Total(**options)),
+            ("group", cf.Group(["claim", "income"], **options)),
+            ("other", cf.Group(["income", "fee"], **options)),
+            ("states", cf.ByState(**options)),
+            ("kinds", cf.ByKind(**options)),
+        ):
+            views[key + ("_end" if terminal else "")] = view
+    compare(model, **args, cashflow_views=views)
+    compare(model, **args, cashflow_views={})
+
+
+def _events() -> tuple[jact.Model, dict[str, Any]]:
+    def hazard(t, d, **kw):
+        return 0.3 + kw["adjusted"]
+
+    def pay(t, d, **kw):
+        return 1.0 + kw["adjusted"] + t
+
+    def weight(t, **kw):
+        return (2.0 - t) * kw["factor"]
+
+    def when(**kw):
+        return kw["date"]
+
+    model = jact.Model(
+        states=("a", "b", "out"),
+        transitions={("a", "b"): hazard, ("b", "a"): hazard, ("a", "out"): hazard},
+        derived={"adjusted": lambda t, d: (0.25 + t) * d, "date": lambda clock: clock},
+    )
+    shared = cf.Scaled("pay", weight=weight)
+    payments = model.state_space.cashflows(
+        {
+            "income": cf.StateRate({"b": shared}),
+            "jump": cf.TransitionLump({("b", "a"): shared}),
+            "bonus": cf.ScheduledEvent(when=when, payments={"a": shared, "b": pay}),
+            "fee": cf.ScheduledEvent(
+                when=when, payments={"a": cf.Scaled("pay", weight=-0.25)}
+            ),
+            "wait": cf.DurationEvent(
+                at_durations={"a": when, "b": 0.125},
+                payments={"a": shared, "b": shared},
+            ),
+        },
+        cores={"pay": pay},
+    )
+    args = dict(
+        initial="a",
+        horizon=1,
+        steps_per_unit=128,
+        record_every=32,
+        initial_duration=jnp.array([0.0, 0.125, 0.126, 0.122, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        clock=jnp.array([0.0, 0.125, 0.125, 0.125, -0.1, 0.5 - 1e-7, 0.499, 1.0, 1.1]),
+        factor=jnp.linspace(-1.0, 1.0, 9),
+        cashflows=payments,
+        cashflow_views=dict(
+            raw=cf.Raw(weight=weight),
+            total=cf.Total(weight=weight),
+            kinds=cf.ByKind(weight=weight),
+            states=cf.ByState(weight=weight),
+            events=cf.Group(["bonus", "fee", "wait"], weight=weight),
+            terminal=cf.Total(terminal=True, weight=weight),
+        ),
+    )
+    return model, args
+
+
+@pytest.mark.parametrize("probability", [None, jact.probability.StateProbability()])
+def test_all_kinds_at_stage_boundary(compare, probability):
+    model, args = _events()
+    compare(model, **args, probability=probability)
+
+
+@cuda
+@pytest.mark.native_pallas
+@pytest.mark.parametrize("probability", [None, jact.probability.StateProbability()])
+def test_native_event_reconciliation(probability):
+    model, args = _events()
+    args["probability"] = probability
+    solver = pointwise_solver(model, engine="pallas")
+    c: Any = solver.solve(**args).cashflows
+    assert c is not None
+    for name in ("raw", "kinds", "states"):
+        np.testing.assert_allclose(
+            sum(c[name].values()), c["total"], atol=1e-6, rtol=3e-5
+        )
+    np.testing.assert_allclose(c["total"].sum(0), c["terminal"], atol=1e-6, rtol=3e-5)
+    del args["cashflow_views"]
+    default = solver.solve(**args)
+    _check(default, model.solve(**args))
+    _check(solver.solve(**args, cashflow_views={"raw": cf.Raw()}), default)
+
+
+@cuda
+@pytest.mark.native_pallas
+@pytest.mark.parametrize(
+    "steps,cutoff",
+    [(1, None), (2, None), (65, None), (128, 0.0), (128, 0.35), (128, 1.25)],
+)
+def test_native_probability_grids(steps, cutoff):
+    pr = jact.probability
+    model, args = _events()
+    args.update(
+        steps_per_unit=steps,
+        record_every=1 if steps < 3 else steps // 2 if steps == 128 else 5,
+        probability_duration_limit=cutoff,
+    )
+    solver = pointwise_solver(model, engine="pallas")
+
+    def check(output):
+        kwargs = dict(args, probability=output)
+        result = solver.solve(**kwargs)
+        _check(
+            result,
+            model.solve(**kwargs),
+            1.0 if isinstance(output, pr.StateProbability) else None,
+        )
+        return result.probability
+
+    full = check(pr.Full())
+    occupancy = check(pr.StateProbability())
+    reconstructed = full["density"].sum(-1)
+    if cutoff is not None:
+        reconstructed += full["tail"]["mass"]
+    for s, mass in full["point_mass"].items():
+        reconstructed = reconstructed.at[:, :, ("a", "b", "out").index(s)].add(mass)
+    np.testing.assert_allclose(reconstructed, occupancy, atol=1e-6, rtol=3e-5)
+
+
+@cuda
+@pytest.mark.native_pallas
+@pytest.mark.parametrize(
+    "output",
+    [
+        jact.probability.Density(),
+        jact.probability.DensityProbability(),
+        jact.probability.MarginalComponents(),
+        jact.probability.PointMass(),
+        jact.probability.Tail(),
+        None,
+    ],
+)
+def test_native_reducers(output):
+    model, args = _events()
+    args.update(
+        probability=output,
+        intensity_duration_limit=0.1,
+        payment_duration_limit=0.2,
+        probability_duration_limit=0.15,
+    )
+    solver = pointwise_solver(model, engine="pallas")
+    _check(solver.solve(**args), model.solve(**args), None)
+
+
+@cuda
+@pytest.mark.native_pallas
+@pytest.mark.parametrize("assignment", ["groups", "exits"])
+def test_compiled_fitted_parameters(assignment):
+    traces = []
+
+    def features(t, d, *, policy):
+        x = policy["features"][:, :1] + t + d
+        return jnp.stack((x, x * x), axis=-1)
+
+    def apply(variables, x, *, scale):
+        product = jnp.matmul(x, variables["params"]["w"], precision="highest")
+        values = (product + variables["bias"]) * scale
+        return values if assignment == "groups" else jnp.moveaxis(values, -1, 0)
+
+    def project(params, policy, *, native):
+        if native:
+            traces.append(1)
+        bind = (
+            jact.wrappers.bind_grouped_intensity
+            if assignment == "groups"
+            else jact.wrappers.bind_exit_intensity
+        )
+        group = bind(
+            apply,
+            params,
+            features,
+            output_count=2,
+            output_axis=-1 if assignment == "groups" else 0,
+            model_state={"bias": jnp.array([-0.5, 0.1])},
+            apply_kwargs={"scale": 0.2},
+        )
+        single = jact.wrappers.bind_intensity(
+            lambda p, x: jnp.matmul(x, p["v"], precision="highest"), params, features
+        )
+        space = jact.StateSpace(("a", "b", "c"), [("a", "b"), ("a", "c"), ("b", "a")])
+        model = space.build(
+            transitions={("b", "a"): single},
+            groups={group: [("a", "b"), ("a", "c")]}
+            if assignment == "groups"
+            else None,
+            exits={"a": group} if assignment == "exits" else None,
+        )
+        solve = (
+            pointwise_solver(model, engine="pallas").solve if native else model.solve
+        )
+        return solve("a", 1, 8, policy=policy)
+
+    run = jax.jit(lambda params, policy: project(params, policy, native=True))
+    policy = {"features": jnp.linspace(-0.2, 0.7, 18).reshape(9, 2)}
+    for factor in (0.25, 0.75):
+        params = {
+            "w": jnp.array([[1.0, -0.5], [0.2, 0.3]]) * factor,
+            "v": jnp.array([0.1, 0.5]) * factor,
+        }
+        _check(run(params, policy), project(params, policy, native=False))
+    assert len(traces) == 1
+
+
+@cuda
+@pytest.mark.native_pallas
+@pytest.mark.parametrize(
+    "intensity,payment,probability",
+    [
+        (0.0, None, None),
+        (None, 0.0, None),
+        (None, None, 0.125),
+        (0.13, 0.27, 0.45),
+        (0.13, 0.45, 0.27),
+        (0.27, 0.13, 0.45),
+        (0.27, 0.45, 0.13),
+        (0.45, 0.27, 0.13),
+        (0.45, 0.13, 0.27),
+        (0.0, 0.0, 0.0),
+        (2.0, 2.0, 2.0),
+    ],
+)
+def test_independent_limits(intensity, payment, probability):
+    model, args = _events()
+    args.update(
+        steps_per_unit=16,
+        record_every=4,
+        intensity_duration_limit=intensity,
+        payment_duration_limit=payment,
+        probability_duration_limit=probability,
+        probability=jact.probability.Full(),
+    )
+    solver = pointwise_solver(model, engine="pallas")
+    assert pointwise_solver(model).explain(**args).engine == "jax"
+    result = solver.solve(**args)
+    _check(result, model.solve(**args), None)
+    if payment is not None and intensity is None:
+        del args["payment_duration_limit"]
+        expected = solver.solve(**args)
+        for a, b in zip(
+            jax.tree.leaves(result.probability),
+            jax.tree.leaves(expected.probability),
+            strict=True,
+        ):
+            np.testing.assert_array_equal(a, b)
+
+
+@cuda
+@pytest.mark.native_pallas
+def test_native_initial_order_and_zero_points():
+    model = jact.Model(
+        states=("b", "unused", "a", "out"),
+        transitions={
+            ("b", "a"): lambda t, d, **kw: 0.1 + d,
+            ("a", "out"): lambda t, d, **kw: 0.5,
+        },
+    )
+    solver = pointwise_solver(model, engine="pallas")
+    duration = jnp.array([0.0, 0.2, 0.5])
+    for initial in (
+        jact.InitialDistribution.at("b", duration),
+        jact.InitialDistribution.per_individual(
+            jnp.array([1, 0, 0]), duration, ("a", "b")
+        ),
+        jact.InitialDistribution.per_individual(jnp.array([0, 2, 2]), duration),
+        jact.InitialDistribution(
+            components={
+                "a": {"mass": 0.0, "duration": duration},
+                "b": {"mass": 2.0, "duration": 1.0},
+            },
+            normalise=True,
+        ),
+    ):
+        for output in (jact.probability.PointMass(), jact.probability.Tail()):
+            kwargs: dict[str, Any] = dict(
+                initial=initial, horizon=1, steps_per_unit=4, probability=output
+            )
+            _check(solver.solve(**kwargs), model.solve(**kwargs), None)
+    _check(
+        solver.solve("b", 1, 4, probability=None),
+        model.solve("b", 1, 4, probability=None),
+    )
+
+
+@cuda
+def test_decision_matches_native_checkpoint_and_failure(monkeypatch):
+    from jact import _pallas
+
+    model, args = _events()
+    solver = pointwise_solver(model, engine="pallas")
+    decision = solver.explain(**args)
+    assert decision.storage == ("grid", "grid", "marginal")
+    assert decision.stage_widths == (64, 128, 256)
+    result = solver.solve(**args)
+    leaves = jax.tree.leaves(result.cashflows)
+    assert decision.checkpoint_bytes == 4 * 9 * (128 * 2 + 2 + 1 + len(leaves))
+    assert decision.output_bytes == sum(x.nbytes for x in jax.tree.leaves(result))
+
+    def fail(*args):
+        raise RuntimeError("launch failed")
+
+    monkeypatch.setattr(_pallas, "run", fail)
+    with pytest.raises(RuntimeError, match="launch failed"):
+        solver.solve(**args)
+
+
+def test_structured_inputs_and_optional_fields(compare):
+    from typing import NamedTuple
+
+    class Contract(NamedTuple):
+        factor: jax.Array
+        empty: dict[str, Any]
+
+    @jax.tree_util.register_pytree_node_class
+    class Portfolio:
+        def __init__(self, ages):
+            self.ages = ages
+
+        def tree_flatten(self):
+            return (self.ages,), None
+
+        @classmethod
+        def tree_unflatten(cls, aux, children):
+            return cls(*children)
+
+    def inputs(portfolio, contract, multiplier=0.01):
+        return {"age": portfolio.ages, "rate": multiplier * contract.factor}
+
+    def rate(t, d, *, fields, **kw):
+        return fields["rate"] * (fields["age"][:, None] + t + d)
+
+    model = jact.Model(
+        states=("a", "b"), transitions={("a", "b"): rate}, derived={"fields": inputs}
+    )
+    compare(
+        model,
+        initial="a",
+        horizon=1,
+        steps_per_unit=8,
+        portfolio=Portfolio(jnp.array([25.0, 35.0, 55.0])),
+        contract=Contract(jnp.array(0.5), {}),
+        weights=[1.0, 0.0, -1.0],
+    )
+
+
+@cuda
+def test_invalid_indices_and_fitted_output_count():
+    model = jact.Model(
+        states=("a", "b"), transitions={("a", "b"): lambda t, d, **kw: 0.1}
+    )
+    solver = pointwise_solver(model, engine="pallas")
+
+    def project(x):
+        return solver.solve(x, 1, 2).probability
+
+    with pytest.raises(ValueError, match="initial-state set"):
+        project(jnp.array([0, 2]))
+    with pytest.raises(RuntimeError, match="initial-state set"):
+        jax.block_until_ready(jax.jit(project)(jnp.array([0, 2])))
+
+    grouped = jact.wrappers.bind_grouped_intensity(
+        lambda p, x: jnp.stack([x]), {}, lambda t, d: d, output_count=2, output_axis=0
+    )
+    invalid = jact.Model(
+        states=("a", "b", "c"), groups={grouped: [("a", "b"), ("a", "c")]}
+    )
+    forced = pointwise_solver(invalid, engine="pallas")
+    for fn in (forced.explain, forced.solve):
+        with pytest.raises(ValueError, match="output_count"):
+            fn("a", 1, 4)
+
+
+@cuda
+@pytest.mark.native_pallas
+def test_point_cutoff_reuses_discontinuous_grid_value():
+    limit = 2.5 * (1 / 12)
+
+    def jump(t, d, **kw):
+        return jnp.where(d > limit, 0.5, 0.1)
+
+    model = jact.Model(states=("a", "b"), transitions={("a", "b"): jump})
+    cashflows = model.state_space.cashflows({"income": cf.StateRate({"a": jump})})
+    args: dict[str, Any] = dict(
+        initial="a",
+        initial_duration=1.0,
+        horizon=1,
+        steps_per_unit=12,
+        intensity_duration_limit=limit,
+        payment_duration_limit=limit,
+        cashflows=cashflows,
+    )
+    solver = pointwise_solver(model, engine="pallas")
+    _check(solver.solve(**args), model.solve(**args))
+
+
+@cuda
+def test_reject_reduced_precision_dot():
+    def rate(t, d, **kw):
+        return jnp.matmul(
+            jnp.stack((d, d), -1), jnp.ones(2), precision="default"
+        )
+
+    model = jact.Model(states=("a", "b"), transitions={("a", "b"): rate})
+    forced = pointwise_solver(model, engine="pallas")
+    for fn in (forced.explain, forced.solve):
+        with pytest.raises(ValueError, match="Intensity .*precision='highest'"):
+            fn("a", 1, 4)
+
+
+@cuda
+@pytest.mark.native_pallas
+@pytest.mark.parametrize("axis", ["steps", "states", "features"])
+def test_forward_capacity_boundary(axis):
+    def rate(t, d, **kw):
+        return 0.001 * kw["features"].sum(-1, keepdims=True)
+
+    def case(extra):
+        n = 8 + extra if axis == "states" else 2
+        states = tuple(f"s{i}" for i in range(n))
+        model = jact.Model(
+            states=states,
+            transitions={("s0", s): rate for s in states[1:]},
+        )
+        steps = 4095 + extra if axis == "steps" else 8
+        width = 64 + extra if axis == "features" else 2
+        options: dict[str, Any] = dict(
+            initial="s0",
+            horizon=1,
+            steps_per_unit=steps,
+            record_every=steps,
+            features=jnp.ones((3, width)),
+        )
+        return model, pointwise_solver(model, engine="pallas"), options
+
+    model, solver, args = case(0)
+    assert solver.explain(**args).engine == "pallas"
+    _check(solver.solve(**args), model.solve(**args))
+
+    model, solver, args = case(1)
+    assert pointwise_solver(model).explain(**args).engine == "jax"
+    reason = {"steps": "4095 steps", "states": "8 states", "features": "64 values"}
+    for fn in (solver.explain, solver.solve):
+        with pytest.raises(ValueError, match=reason[axis]):
+            fn(**args)
