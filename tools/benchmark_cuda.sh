@@ -21,5 +21,16 @@ for run in 1 2; do
     python benchmarks/benchmark_gpu_fitted.py > "$out/fitted-$run.jsonl"
     python benchmarks/benchmark_gpu_fitted.py --batches 1025 --hidden 4 32 \
         --policy-block 256 > "$out/blocked-$run.jsonl"
+    python benchmarks/benchmark_gpu_grouped.py > "$out/grouped-$run.jsonl"
+    python benchmarks/benchmark_gpu_outputs.py > "$out/reducers-$run.jsonl"
+    JAX_ENABLE_X64=1 python benchmarks/benchmark_gpu_outputs.py > "$out/reducers64-$run.jsonl"
+    python benchmarks/benchmark_gpu_scale.py > "$out/scale-$run.jsonl"
+    python benchmarks/benchmark_gpu_fitting.py > "$out/fitting-$run.jsonl"
     python benchmarks/benchmark_gpu_reducer.py > "$out/reducer-$run.jsonl"
+done
+for hidden in 4 20; do
+    for variant in jax pallas time policy lookahead; do
+        python benchmarks/benchmark_gpu_grouped.py --hidden "$hidden" --peak "$variant" \
+            > "$out/grouped-peak-$hidden-$variant.jsonl"
+    done
 done

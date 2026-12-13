@@ -107,8 +107,8 @@ def test_dispatch_with_covariate_names_and_unsupported_reducers():
     _check_result(auto.solve(**kwargs), model.solve(**kwargs))
     with pytest.raises(ValueError, match="record_every"):
         auto.solve(**options, record_every=2)
-    if jax.config.x64_enabled or jax.default_backend() == "cpu":
-        message = "JAX_ENABLE_X64=0" if jax.config.x64_enabled else "NVIDIA"
+    if jax.default_backend() == "cpu":
+        message = "NVIDIA"
         decision = auto.explain(**options)
         assert decision.engine == "jax" and message in decision.reason
         _check_result(auto.solve(**options), model.solve(**options))
@@ -296,3 +296,73 @@ def test_trace_boundaries_with_captured_parameters():
     assert len(traces) == 5
     with jax.checking_leaks():
         jax.jit(project, static_argnums=(3,))(x, 0.4, initial, 4).block_until_ready()
+
+
+def test_grouped_points_share_only_their_own_cutoff_context():
+    observed = []
+
+    def group(t, d, **kw):
+        observed.append(d.shape)
+        return jnp.stack([d, 2 * d, 3 * d])
+
+    model = jact.Model(
+        states=("a", "b", "c"),
+        groups={group: [("a", "c"), ("b", "c"), ("a", "b")]},
+    )
+    starts = jnp.array([0.0, 0.125, 0.75])
+    initial = model.state_space.initial_distribution(
+        {
+            "a": {"mass": 0.4, "duration": starts},
+            "b": {"mass": 0.6, "duration": starts[::-1]},
+        }
+    )
+    result = model.solve(
+        initial,
+        1,
+        8,
+        intensity_duration_limit=0.25,
+        probability=jact.probability.PointMass(),
+    )
+    # One compact grid and one vector for each declared source. Both exits
+    # from a share the same group even when the cutoff branch is traced.
+    assert observed == [(1, 3), (3, 1), (3, 1)]
+    for name, mass, duration, scale in (
+        ("a", 0.4, starts, 4),
+        ("b", 0.6, starts[::-1], 2),
+    ):
+        rate = scale * jnp.minimum(duration + 1 / 16, 0.25)
+        np.testing.assert_allclose(
+            result.probability[name][1], mass * jnp.exp(-rate / 8), rtol=1e-6
+        )
+
+
+@pytest.mark.parametrize("scope", ["model", "cashflow", "solve"])
+@pytest.mark.parametrize("engine", ["jax", "auto", "pallas"])
+def test_scoped_field_and_input_paths(scope, engine):
+    # The same public validation should fail before dispatch or while tracing.
+    fields = {"risk": lambda d: {"invalid": "bad"}}
+    model = jact.Model(
+        states=("a", "b"),
+        transitions={("a", "b"): lambda t, d, **kw: 0.1},
+        derived=fields if scope == "model" else None,
+    )
+    declaration = model.state_space.cashflows(
+        {"income": cf.StateRate({"a": lambda t, d, **kw: 1.0})},
+        derived=fields if scope == "cashflow" else None,
+    )
+    solver = jact.experimental.pointwise_solver(model, engine=engine)
+    kwargs: dict[str, Any] = dict(
+        cashflows=declaration, derived=fields if scope == "solve" else None
+    )
+    with pytest.raises(TypeError, match=r"contract\['factor'\]"):
+        solver.solve("a", 1, 4, contract={"factor": "bad"}, **kwargs)
+    with pytest.raises(ValueError, match=r"contract\['z'\].*size 3, expected 2"):
+        solver.solve("a", 1, 4, contract={"a": jnp.ones(2), "z": jnp.ones(3)}, **kwargs)
+    if engine != "pallas" or jax.default_backend() == "gpu":
+
+        def project(rate):
+            return solver.solve("a", 1, 4, rate=rate, **kwargs)
+
+        for solve in (project, jax.jit(project)):
+            with pytest.raises(TypeError, match=r"Derived field 'risk'\['invalid'\]"):
+                solve(jnp.array(0.1))

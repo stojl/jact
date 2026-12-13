@@ -44,11 +44,17 @@ jobs:
       - name: Require native execution
         if: matrix.task == 'test'
         run: python -m pytest -o pythonpath= -q -rs --require-cuda tests/test_pallas*.py tests/test_execution_plan.py
+      - name: Interpret policy shards on three CPU devices
+        if: matrix.task == 'test'
+        env:
+          JAX_PLATFORMS: cpu
+          XLA_FLAGS: --xla_force_host_platform_device_count=3
+        run: python -m pytest -o pythonpath= -q tests/test_pallas_sharding.py -k "valid_padding or interpreted"
       - name: Check x64 dispatch separately
         if: matrix.task == 'test'
         env:
           JAX_ENABLE_X64: "1"
-        run: python -m pytest -o pythonpath= -q tests/test_execution_plan.py
+        run: python -m pytest -o pythonpath= -q --require-cuda tests/test_execution_plan.py tests/test_gpu_precision.py
       - name: Benchmark in fresh processes
         if: matrix.task == 'benchmark'
         run: bash tools/benchmark_cuda.sh measurements

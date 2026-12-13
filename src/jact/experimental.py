@@ -33,33 +33,39 @@ class Decision:
     stage_widths: tuple[int, ...] = ()
     output_bytes: int | None = None
     checkpoint_bytes: int = 0
+    carry_bytes_per_policy: int = 0
+    callback_bytes_per_cell: int = 0
+    scalar_operations: int = 0
+    register_words_per_thread: int = 0
+    spill_bytes_per_thread: int = 0
 
 
 def _unsupported(
     plan: SolverPlan, inputs: _SolveInputs, placement: Placement
 ) -> str | None:
-    config = plan.config
     if plan.probability_leaves() is None:
         return "Custom probability reducers require JAX."
-    if (
-        jax.config.x64_enabled
-        or inputs.dtype != jnp.float32
-        or inputs.duration_mid.dtype != jnp.float32
+    if inputs.dtype != inputs.duration_mid.dtype or inputs.dtype not in (
+        jnp.float32,
+        jnp.float64,
     ):
-        return "Pallas requires float32 with JAX_ENABLE_X64=0."
-    if not inputs.batch_size or config.n_steps > 4095 or plan.reduced.n_states > 8:
-        return "Pallas requires a nonempty batch, at most 4095 steps and 8 states."
-    devices = jax.local_devices()
-    if len(devices) != 1 or (placement.devices and placement.devices != tuple(devices)):
-        return "Pallas requires a single local device without sharding."
-    device = devices[0]
-    if device.platform != "gpu":
+        return "Pallas requires matching float32 or float64 solver and grid dtypes."
+    if not inputs.batch_size:
+        return "Pallas requires a nonempty batch."
+    local = jax.local_devices()
+    devices = placement.devices or (local[0],)
+    if any(d not in local for d in devices) or len(set(devices)) != len(devices):
+        raise ValueError("Pallas devices must be distinct local devices.")
+    if any(d.platform != "gpu" for d in devices):
         return "Pallas requires an NVIDIA CUDA GPU."
     try:
         from . import _gpu_compat
     except ImportError as exc:
         return f"Missing JAX GPU interface: {exc}."
-    return _gpu_compat.stack_exclusion(device)
+    for device in devices:
+        if reason := _gpu_compat.stack_exclusion(device):
+            return reason
+    return None
 
 
 class PointwiseSolver:
@@ -78,14 +84,28 @@ class PointwiseSolver:
         if reason is None:
             from . import _pallas
 
+            local = jax.local_devices()
+            devices = placement.devices
             if self.engine == "auto":
+                if len(local) > 1:
+                    return Decision("jax", "Automatic Pallas requires one visible GPU.")
+                devices = ()
                 reason = _pallas.auto_exclusion(plan, inputs)
+            elif len(local) > 1 and not devices:
+                devices = (local[0],)
             if reason is None:
                 try:
-                    layout = _pallas.check(plan, inputs, self.engine == "auto")
+                    layout = _pallas.check(plan, inputs, self.engine == "auto", devices)
                     return Decision(
                         "pallas",
-                        "Eligible single-device forward solve.",
+                        "Eligible forward solve.",
+                        devices=devices,
+                        carry_bytes_per_policy=layout.carry_bytes_per_policy,
+                        callback_bytes_per_cell=layout.callback_bytes_per_cell,
+                        scalar_operations=layout.scalar_operations,
+                        register_words_per_thread=layout.register_words_per_thread,
+                        spill_bytes_per_thread=layout.spill_bytes_per_thread,
+                        checkpoint_bytes=layout.checkpoint_bytes,
                         storage=layout.storage,
                         stage_widths=tuple(stage.width for stage in layout.stages),
                     )
@@ -116,26 +136,11 @@ class PointwiseSolver:
             else itemsize
             * sum(prod(leaf.shape(plan.records, n)) for leaf in probability + cashflows)
         )
-        # Largest single checkpoint between stages. Excludes compiler temporaries.
-        checkpoint_bytes = 0
-        if len(decision.stage_widths) > 1:
-            width = decision.stage_widths[-2]
-            checkpoint_bytes = (
-                itemsize
-                * n
-                * (
-                    width * (storage.count("grid") + storage.count("grid+tail"))
-                    + 2 * storage.count("marginal")
-                    + len(plan.reduced.initial_states)
-                    + len(cashflows)
-                )
-            )
         return replace(
             decision,
             devices=placement.devices or (jax.local_devices()[0],),
             storage=storage,
             output_bytes=output_bytes,
-            checkpoint_bytes=checkpoint_bytes,
         )
 
     @property
@@ -153,7 +158,7 @@ class PointwiseSolver:
         else:
             from . import _pallas
 
-            result = _pallas.run(plan, inputs, self.engine == "auto")
+            result = _pallas.run(plan, inputs, self.engine == "auto", decision.devices)
         return _format_result(plan, result)
 
 
@@ -162,7 +167,8 @@ def pointwise_solver(model: Model, *, engine: Engine = "auto") -> PointwiseSolve
 
     All rates, derived fields, weights and payments must be independent of
     other policies and duration cells, padding, order and batch/grid size.
-    Feature axes within one policy may be reduced. Pallas is forward-only.
+    Feature axes within one policy may be reduced. Pallas supports forward
+    jit and vmap. Explicit devices select policy shards.
     Use model.solve for general callbacks and differentiation.
     """
     return PointwiseSolver(model, engine)

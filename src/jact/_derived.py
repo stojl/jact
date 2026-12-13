@@ -10,6 +10,7 @@ from typing import Any
 import jax.numpy as jnp
 
 from ._field_values import as_field_value
+from ._sampling import Context
 from .model import _GroupedSlice
 from .typing import Intensity
 
@@ -189,22 +190,20 @@ class FieldRuntime:
         self,
         graph: FieldGraph,
         inputs: dict[str, Any],
-        grid_fields: Mapping[object, dict[str, Any]] | None = None,
-        grid_durations: Mapping[object, jnp.ndarray] | None = None,
+        grid_fields: Mapping[Context, dict[str, Any]] | None = None,
         grid_outputs: Mapping[object, jnp.ndarray] | None = None,
     ):
         self.graph = graph
         self.inputs = inputs
         self.grid_fields = grid_fields if grid_fields is not None else {}
-        self.grid_durations = grid_durations if grid_durations is not None else {}
         self.grid_outputs: Mapping[object, jnp.ndarray] = (
             grid_outputs if grid_outputs is not None else {}
         )
-        self.cache: dict[object, dict[str, Any]] = {}
-        self.groups: dict[tuple[object, int], jnp.ndarray] = {}
+        self.cache: dict[Context, dict[str, Any]] = {}
+        self.groups: dict[tuple[Context, int], jnp.ndarray] = {}
 
     def evaluate(
-        self, fn: Intensity, key: object, t: jnp.ndarray, d: jnp.ndarray
+        self, fn: Intensity, key: Context, t: jnp.ndarray, d: jnp.ndarray
     ) -> jnp.ndarray:
         values = self.resolve(key, t, d)
         if isinstance(fn, _GroupedSlice):
@@ -216,15 +215,14 @@ class FieldRuntime:
 
     def resolve(
         self,
-        key: object,
+        key: Context,
         t: jnp.ndarray | None = None,
         d: jnp.ndarray | None = None,
     ) -> dict[str, Any]:
         if key in self.cache:
             return self.cache[key]
-        phase = key[1] if isinstance(key, tuple) and len(key) > 1 else key
         if d is not None and t is not None:
-            values = dict(self.resolve(("time", phase), t))
+            values = dict(self.resolve(Context("time", key.phase), t))
         else:
             values = dict(self.inputs)
         if d is not None:

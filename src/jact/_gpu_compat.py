@@ -7,7 +7,6 @@ from importlib import metadata
 from typing import Any
 
 import jax
-import jax.custom_batching
 import jaxlib
 
 from ._tracing import transformed
@@ -68,8 +67,16 @@ def operation(eqn) -> str:
     return "jit" if name == "pjit" else name
 
 
-def nested_jit(eqn):
-    return eqn.params["jaxpr"] if operation(eqn) == "jit" else None
+def subprograms(eqn) -> tuple[Any, ...]:
+    """Closed primal programs evaluated by the forward-only interpreter."""
+    name = operation(eqn)
+    if name == "jit":
+        return (eqn.params["jaxpr"],)
+    if name == "custom_jvp_call":
+        return (eqn.params["call_jaxpr"],)
+    if name == "cond":
+        return eqn.params["branches"]
+    return ()
 
 
 def literal(var):
@@ -77,21 +84,11 @@ def literal(var):
     return var.aval.dtype.type(var.val) if hasattr(var, "val") else None
 
 
-# Guard operands so these rules also apply when transforming a previously
-# traced jit. A Python check for tracers at solve entry misses that case.
-@jax.custom_batching.custom_vmap
-def _unbatched(x):
-    return x
-
-
-@_unbatched.def_vmap
-def _no_batch(*args):
-    raise ValueError("Pallas is forward-only. Use model.solve for vmap.")
-
-
+# Guard operands even when differentiating a previously traced jit. Leave
+# batching to pallas_call, which maps a separate launch axis over the grid.
 @jax.custom_jvp
 def forward(x):
-    return _unbatched(x)
+    return x
 
 
 @forward.defjvp

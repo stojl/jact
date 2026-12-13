@@ -1,11 +1,12 @@
 # Jact execution architecture and feature parity roadmap
 
-**Next up are broader callback and scale tests.** The
-[forward execution report](../reflections/forward_execution.md) tracks
+**Continue with resource planning, multi-GPU verification and differentiation.**
+The [callback and scale report](../reflections/callback_execution.md) covers
+shared sampling, fitted inference, precision and the new resource checks.
+The [forward execution report](../reflections/forward_execution.md) covers
 the shared plan, GPU CI, streams, attribution, events, built-in probability
-outputs, independent limits and fitted wrappers. The default raw view now
-runs on explicit Pallas. Custom reducers and transformed auto calls still
-use whole-solve JAX. The snapshot experiment is benchmark-only.
+outputs and independent limits. Custom reducers and transformed auto calls
+still use whole-solve JAX. The snapshot experiment is benchmark-only.
 
 This is the follow-up to the [execution plan](gpu_execution_plan.md). The
 [API specification](../../docs/api_spec.md) defines parity. The
@@ -51,10 +52,11 @@ solver state. Never silently reinterpret either contract to claim parity.
 | Differentiation | Ordinary JAX, including transformed auto calls | Accelerated batching, forward and reverse differentiation |
 
 Current explicit GPU limits are matching JAX, jaxlib, CUDA plugin and PJRT
-versions of 0.4.38 or 0.7.2, CUDA 12, float32
-with x64 disabled, one visible local device, a nonempty batch, at most
-8 reachable states, 4,095 steps and 64 elements per callback array per
-cell. Auto is narrower. It targets the measured eager JAX 0.4.38 RTX A4000 workloads
+versions of 0.4.38 or 0.7.2, CUDA 12, matching float32 or float64
+solver and grid dtypes and a nonempty batch. The [resource checks](../../src/jact/_gpu_resources.py)
+cover index range, result and checkpoint sizes and scalar expansion of
+callbacks. Estimates of register pressure and spills still need calibration.
+Hardware verification covers one local GPU. Auto is narrower. It targets the measured eager JAX 0.4.38 RTX A4000 workloads
 with 8,192 policies and 360 monthly steps. See
 [dispatch](../../src/jact/experimental.py),
 [kernel](../../src/jact/_pallas.py) and
@@ -121,7 +123,7 @@ as the numerical reference.
 - [x] **B1. Separate logical and physical plans.** Extract preparation from the large solver module. Keep `ReducedModel`, field graph, cashflow specs, requested outputs, limits and recording semantics in the logical plan. Move device choice, scan variants, stage widths, warps and blocking to physical planning.
 - [x] **B2. Preserve tracing boundaries.** Keep topology, declared initial states, callback identities, time grid and output structure static. Pass policy values, scalar and captured parameters, initial masses, durations and indices as runtime operands. Count traces across value-only, shape, dtype and structural changes. Check for stale captured values and retained tracers.
 - [x] **B3. Plan state storage once.** For every reduced row record incoming and outgoing edges, hazard slots, point presence and all duration consumers. Choose empty, compensated marginal, full grid or retained grid plus tail. Include source-duration lump payments, event targets, requested outputs and custom reducer visibility before collapsing any state.
-- [ ] **B4. Share evaluation contexts.** Describe clock phase, duration samples, clamping, state, point, first arrival and chained exit explicitly. Reuse fields and grouped evaluations only in compatible contexts. Keep input-only, time-only, duration-only and joint dependencies distinct.
+- [x] **B4. Share evaluation contexts.** Describe clock phase, duration samples, clamping, state, point, first arrival and chained exit explicitly. Reuse fields and grouped evaluations only in compatible contexts. Keep input-only, time-only, duration-only and joint dependencies distinct.
 - [x] **B5. Share the numerical rules.** Factor common competing-risk, midpoint, point survival, residual, transfer, event-index and final-cell formulas where practical. Finish raw inflows before chained transfers. Test graph permutations, same-step payments and discontinuities against the reference.
 - [x] **B6. Plan output buffers and checkpoints.** Describe every leaf's axes, dtype, source, emission time and merge rule. Carry global step, live cohorts, exact points, residuals, partial intervals, terminal totals and event state across stages. Allocate only required outputs. Test every valid divisor of a small projection for `record_every`, then records spanning several stages.
 - [x] **B7. Unify execution and diagnostics.** Make `explain` and `solve` use the same capability decision. Report selected engine, devices, fallback reason, limiting operation or feature, storage and estimated memory. Distinguish unsupported requests, invalid user data, and compiler/runtime failures. Never catch a general kernel exception and rerun JAX.
@@ -169,11 +171,11 @@ Measure approximation error against unlimited JAX separately.
 
 Depends on A2 and B4. Keep consent to pointwise evaluation explicit.
 
-- [ ] **E1. Cover every model and initial form.** Test direct and state-space construction, transitions, exits, groups, author ordering and reduction. Exercise state shorthand with scalar/vector `initial_duration`, `InitialDistribution.at`, normalized and unnormalized mixtures, named and indexed per-policy starts in both index spaces, zero masses and traced invalid indices.
-- [ ] **E2. Match PyTree and broadcasting behavior.** Test dictionaries, named tuples, registered classes, scalar-only and empty trees, homogeneous sequences, structured derived outputs, optional dependencies, feature axes and every legal return shape. Preserve errors with leaf paths and field names across model, declaration and solve scopes.
-- [ ] **E3. Expand callback lowering.** Inventory unsupported operations from real models. Add tested rules for indexing, reductions, elementwise functions, conditionals, nested JIT, constants and matrix operations. Validate dtype promotion, weak literals and shape rules. Report the failing callback and operation before launch.
+- [x] **E1. Cover every model and initial form.** Test direct and state-space construction, transitions, exits, groups, author ordering and reduction. Exercise state shorthand with scalar/vector `initial_duration`, `InitialDistribution.at`, normalized and unnormalized mixtures, named and indexed per-policy starts in both index spaces, zero masses and traced invalid indices.
+- [x] **E2. Match PyTree and broadcasting behavior.** Test dictionaries, named tuples, registered classes, scalar-only and empty trees, homogeneous sequences, structured derived outputs, optional dependencies, feature axes and every legal return shape. Preserve errors with leaf paths and field names across model, declaration and solve scopes.
+- [x] **E3. Expand callback lowering.** Inventory unsupported operations from real models. Add tested rules for indexing, reductions, elementwise functions, conditionals, nested JIT, constants and matrix operations. Validate dtype promotion, weak literals and shape rules. Report the failing callback and operation before launch.
 - [x] **E4. Support fitted wrappers.** Exercise `bind_intensity`, `bind_grouped_intensity` and `bind_exit_intensity`, model state, apply arguments, captured parameter PyTrees, output axes and counts, nonnegative clipping and changing parameters without retracing.
-- [ ] **E5. Generalize bounded precomputation.** Compare fused evaluation, time/policy blocks of precomputed rates or payments, and pure JAX for small and large fitted models. Include writes, reads, overlap and peak memory. Reuse grouped outputs. Keep the [existing neural experiment](../../benchmarks/benchmark_gpu_fitted.py) as a control.
+- [x] **E5. Generalize bounded precomputation.** Compare fused evaluation, time/policy blocks of precomputed rates or payments, and pure JAX for small and large fitted models. Include writes, reads, overlap and peak memory. Reuse grouped outputs. Keep the [existing neural experiment](../../benchmarks/benchmark_gpu_fitted.py) as a control.
 - [x] **E6. Preserve full-context callbacks.** Test tiled, permuted and singleton evaluations, including shape-preserving counterexamples such as broadcast `d.mean()`. For collective callbacks, evaluate the complete logical grid or batch before slicing if a hybrid strategy can preserve it. Otherwise retain general JAX. Document the distinct locality contract of explicit sharding.
 
 **Exit check:** Publish a callback support table with tested examples and
@@ -181,10 +183,10 @@ fallback reasons. Matching shapes alone never establish locality.
 
 ## 6. Precision, scale and transformations
 
-- [ ] **F1. Establish dtype parity.** Audit JAX type inference for grids, carries, weights, feature leaves and outputs. Add float64 execution where supported, test x64 settings and mixed input types, and reject unsupported casts explicitly. Preserve the existing precision and convergence tests.
+- [x] **F1. Establish dtype parity.** Audit JAX type inference for grids, carries, weights, feature leaves and outputs. Add float64 execution where supported, test x64 settings and mixed input types, and reject unsupported casts explicitly. Preserve the existing precision and convergence tests.
 - [ ] **F2. Replace fixed size restrictions with resource planning.** Estimate live state, output bytes, callback temporaries, checkpoints, register pressure and spills. Test either side of the current state, step and feature caps. Evaluate wider stages, tiled durations, policy chunks and global-memory checkpoints without truncating cohorts or introducing implicit limits.
 - [ ] **F3. Scale across GPUs.** Respect `devices=None`, counts and explicit local device order, including one requested GPU among several visible GPUs. Shard policies, replicate scalar inputs, preserve feature axes, pad with valid values and zero mass, trim in original order and merge every result leaf on its correct batch axis. Test uneven and smaller-than-device batches.
-- [ ] **F4. Make transformations composable.** Test eager, `jit`, `vmap`, nested maps and jit-before/after-map, including cached functions transformed later. Separate the mapped axis from the policy axis. Preserve current forward-only errors until each combination works.
+- [ ] **F4. Make transformations composable.** Single-GPU tests pass on both stacks. The [mapped benchmark](../../benchmarks/benchmark_gpu_scale.py) still needs a measured run. Test eager, `jit`, `vmap`, nested maps and jit-before/after-map, including cached functions transformed later. Separate the mapped axis from the policy axis. Preserve current forward-only errors until each combination works.
 - [ ] **F5. Add forward differentiation.** Define and test JVPs for rates, fields, payments, weights, initial mass and duration, and fitted parameters. Match JAX at zero hazards and masses, discontinuities and piecewise event boundaries. Treat discrete indices and structural options consistently with JAX.
 - [ ] **F6. Add reverse differentiation.** Evaluate a JAX pullback over recomputed blocks before writing custom backward kernels. Compare VJPs, `grad`, `value_and_grad`, nested derivatives and batched gradients with the reference and smooth finite-difference cases. Measure saved state, recomputation and end-to-end fitting time.
 - [ ] **F7. Verify combinations.** Test sharded transformations, compressed state, weighted events, fitted parameter trees and mixed output losses together. Track hybrid backward execution separately from native derivatives. Keep automatic transformed calls on JAX until routing is safe through nested transformations.
@@ -212,8 +214,10 @@ This track can reuse the common architecture without delaying GPU delivery.
 ## Acceptance checks for every increment
 
 - **Correctness.** Run `pyright`, `ruff check src tests` and `pytest`. On the
-  supported GPU stack run `JAX_PLATFORMS=cuda,cpu JAX_ENABLE_X64=0 python -m pytest -q --require-cuda tests/test_pallas.py tests/test_execution_plan.py`.
-  Add new feature suites to that job. Run x64 separately. Compare state order,
+  supported GPU stack run `JAX_PLATFORMS=cuda,cpu JAX_ENABLE_X64=0 python -m pytest -q --require-cuda tests/test_pallas*.py tests/test_execution_plan.py`.
+  Add new feature suites to that job. Run x64 separately with
+  `JAX_ENABLE_X64=1` on the same platforms using
+  `python -m pytest -q --require-cuda tests/test_gpu_precision.py tests/test_execution_plan.py`. Compare state order,
   tree structure, keys, shapes, dtype, finiteness and every leaf. Keep existing
   tighter analytical, gradient, convergence and precision bounds. Start GPU
   float32 comparisons at `rtol=3e-5`, `atol=1e-6` and normalized mass error

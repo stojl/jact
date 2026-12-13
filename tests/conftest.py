@@ -22,11 +22,11 @@ def pytest_configure(config):
 
         devices = jax.local_devices()
         if (
-            len(devices) != 1
+            not devices
             or devices[0].platform != "gpu"
             or "cuda" not in devices[0].client.platform_version.lower()
         ):
-            raise pytest.UsageError("--require-cuda requires a single default CUDA GPU")
+            raise pytest.UsageError("--require-cuda requires a default CUDA GPU")
 
 
 def pytest_collection_finish(session):

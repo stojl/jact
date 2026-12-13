@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Support explicit single-GPU forward `vmap` and nested maps. Add policy
+  sharding for explicit device selections. Multi-GPU hardware validation
+  remains open.
+- Replace the state, step and feature caps with buffer and callback checks.
+  Report live carry, callback and register estimates in `explain`.
+- Support explicit float64 forward solves on both tested CUDA stacks with
+  x64 enabled and matching grid and solver dtypes.
+- Align exact-point midpoint sampling between hazards, fields and payments.
+  Using the same addition order can shift a comparison by one floating-point
+  rounding unit at a discontinuity.
+- Validate point and compact-grid callback shapes on explicit Pallas.
+  Support fitted activations, nested JIT constants, per-policy matrix
+  products, feature reductions, dynamic slices and pure conditionals.
 - Extend experimental single-GPU forward solves to streamed and terminal
   cashflows, attribution, events, built-in probability reducers and duration
   limits. Keep automatic selection on the measured workloads.

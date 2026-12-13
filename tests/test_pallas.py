@@ -274,12 +274,15 @@ def test_reuse_and_forward_only():
     d = jnp.array([1.0, 0.0])
     for x, initial, duration in ((0.1, a, d), (0.3, 1 - a, d + 1)):
         expected = build(x).solve(initial, 1, 4, initial_duration=duration, age=ages)
-        _check(f(x, initial, duration), expected)
+        _check(f(jnp.float32(x), initial, duration), expected)
     assert len(traces) == 1
     with pytest.raises(ValueError, match="model.solve"):
-        jax.grad(lambda x: f(x, a, d).probability.sum())(0.3)
-    with pytest.raises(ValueError, match="model.solve"):
-        jax.vmap(lambda x: f(x, a, d))(jnp.array([0.3, 0.4]))
+        jax.grad(lambda x: f(x, a, d).probability.sum())(jnp.float32(0.3))
+    xs = jnp.array([0.3, 0.4])
+    result = jax.vmap(lambda x: f(x, a, d))(xs)
+    for i, x in enumerate(xs):
+        _check(jax.tree.map(lambda y: y[i], result), f(x, a, d))
+    assert len(traces) == 1
 
 
 @cuda
@@ -313,6 +316,7 @@ def test_auto_uses_only_validated_forward_envelope(monkeypatch):
     x = jnp.linspace(0.01, 0.1, 8192)
     eligible = (
         jax.devices()[0].device_kind == "NVIDIA RTX A4000"
+        and jax.local_device_count() == 1
         and jax.__version__ == "0.4.38"
     )
     assert solver.explain(initial, 30, 12, x=x[:17]).engine == "jax"
@@ -949,9 +953,7 @@ def test_point_cutoff_reuses_discontinuous_grid_value():
 @cuda
 def test_reject_reduced_precision_dot():
     def rate(t, d, **kw):
-        return jnp.matmul(
-            jnp.stack((d, d), -1), jnp.ones(2), precision="default"
-        )
+        return jnp.matmul(jnp.stack((d, d), -1), jnp.ones(2), precision="default")
 
     model = jact.Model(states=("a", "b"), transitions={("a", "b"): rate})
     forced = pointwise_solver(model, engine="pallas")
@@ -985,13 +987,405 @@ def test_forward_capacity_boundary(axis):
         )
         return model, pointwise_solver(model, engine="pallas"), options
 
-    model, solver, args = case(0)
-    assert solver.explain(**args).engine == "pallas"
-    _check(solver.solve(**args), model.solve(**args))
+    for extra in (0, 1):
+        model, solver, args = case(extra)
+        assert pointwise_solver(model).explain(**args).engine == "jax"
+        decision = solver.explain(**args)
+        assert decision.engine == "pallas"
+        assert decision.callback_bytes_per_cell > 0
+        assert decision.carry_bytes_per_policy > 0
+        assert decision.register_words_per_thread > 0
+        _check(solver.solve(**args), model.solve(**args))
 
-    model, solver, args = case(1)
-    assert pointwise_solver(model).explain(**args).engine == "jax"
-    reason = {"steps": "4095 steps", "states": "8 states", "features": "64 values"}
-    for fn in (solver.explain, solver.solve):
-        with pytest.raises(ValueError, match=reason[axis]):
-            fn(**args)
+
+@cuda
+@pytest.mark.native_pallas
+@pytest.mark.parametrize("cutoff,width", [(None, 8192), (0.01, 64)])
+def test_long_moving_cohorts(cutoff, width):
+    def rate(t, d, **kw):
+        return 0.125 + d * 0.25
+
+    model = jact.Model(
+        states=("a", "b"), transitions={("a", "b"): rate, ("b", "a"): rate}
+    )
+    solver = pointwise_solver(model, engine="pallas")
+    kwargs: dict[str, Any] = dict(
+        initial="a",
+        horizon=1,
+        steps_per_unit=4096,
+        record_every=1024,
+        probability_duration_limit=cutoff,
+    )
+    decision = solver.explain(**kwargs)
+    assert decision.stage_widths[-1] == width
+    assert decision.carry_bytes_per_policy == (width * 2 + 1) * 4
+    _check(solver.solve(**kwargs), model.solve(**kwargs))
+
+
+@cuda
+@pytest.mark.parametrize("resource", ["index", "expansion"])
+def test_resource_rejection(resource):
+    def rate(t, d, **kw):
+        return kw["x"].sum(-1, keepdims=True)
+
+    model = jact.Model(states=("a", "b"), transitions={("a", "b"): rate})
+    forced = pointwise_solver(model, engine="pallas")
+    kwargs: dict[str, Any]
+    # Reject an oversized Full output while all operands are still small.
+    if resource == "index":
+        kwargs = dict(
+            steps_per_unit=1024,
+            x=jnp.ones((1024, 1)),
+            probability=jact.probability.Full(),
+        )
+        reason = "32-bit indexing"
+    else:
+        kwargs = dict(steps_per_unit=2, x=jnp.ones((3, 4096)))
+        reason = "scalar expansion"
+    for fn in (forced.explain, forced.solve):
+        with pytest.raises(ValueError, match=reason):
+            fn("a", 1, **kwargs)
+
+
+def test_duration_target_vector_and_contexts(compare):
+    # A target is a policy vector, even when batch and grid widths differ.
+    def amount(t, d, **kw):
+        return kw["surface"]
+
+    def target_amount(t, d, **kw):
+        return kw["surface"][:, 0]
+
+    model = jact.Model(
+        states=("live", "out"),
+        transitions={("live", "out"): lambda t, d, **kw: kw["surface"] * 0.1},
+        derived={"base": lambda contract: contract["scale"][:, None]},
+    )
+    declaration = model.state_space.cashflows(
+        {
+            "rate": cf.StateRate({"live": amount}),
+            "scheduled": cf.ScheduledEvent(
+                when=lambda **kw: 0.25, payments={"live": amount}
+            ),
+            **{
+                name: cf.DurationEvent(
+                    at_durations={"live": duration},
+                    payments={"live": target_amount},
+                )
+                for name, duration in (("early", 0.25), ("late", 0.625))
+            },
+        },
+        derived={"surface": lambda basis, time_factor: basis * time_factor},
+    )
+    compare(
+        model,
+        initial="live",
+        horizon=1,
+        steps_per_unit=8,
+        initial_duration=jnp.array([0.0, 0.125, 0.5]),
+        cashflows=declaration,
+        intensity_duration_limit=0.125,
+        payment_duration_limit=0.4,
+        probability_duration_limit=0.3,
+        contract={"scale": jnp.array([1.0, 2.0, 3.0])},
+        derived={"basis": lambda d, base: base + d, "time_factor": lambda t: 1 + t},
+    )
+
+
+def test_midpoint_point_matches_derived_and_inline_duration(compare):
+    def hazard(t, d, **kw):
+        return 0.1 + kw["jump"]
+
+    model = jact.Model(
+        states=("a", "b"),
+        transitions={("a", "b"): hazard},
+        derived={"jump": lambda d: jnp.where(d > 0.225, 1.0, 0.0)},
+    )
+    declaration = model.state_space.cashflows(
+        {
+            "derived": cf.StateRate({"a": hazard}),
+            "inline": cf.StateRate({"a": lambda t, d, **kw: 0.1 + (d > 0.225)}),
+        }
+    )
+    args: dict[str, Any] = dict(
+        initial="a",
+        horizon=1,
+        steps_per_unit=12,
+        initial_duration=0.1,
+        cashflows=declaration,
+    )
+    raw: Any = model.solve(**args).cashflows
+    np.testing.assert_array_equal(raw["raw"]["derived"], raw["raw"]["inline"])
+    compare(model, **args)
+
+
+@cuda
+@pytest.mark.parametrize("limit", [None, 0.1])
+def test_invalid_point_and_compact_grid_broadcasts(limit):
+    # With no cutoff the grid passes and the point fails. With a cutoff
+    # even the grid cannot broadcast. A singleton trace accepts both.
+    def rate(t, d, **kw):
+        return kw["x"][None, :]
+
+    model = jact.Model(states=("a", "b"), transitions={("a", "b"): rate})
+    forced = pointwise_solver(model, engine="pallas")
+    for solve in (model.solve, forced.explain, forced.solve):
+        with pytest.raises(ValueError, match="broadcast"):
+            solve("a", 1, 4, x=jnp.ones(4), intensity_duration_limit=limit)
+
+
+@cuda
+@pytest.mark.parametrize("declared", [None, ("b", "a")])
+def test_negative_and_out_of_range_indices_under_jit(declared):
+    model = jact.Model(
+        states=("a", "b", "c"), transitions={("a", "b"): lambda t, d, **kw: 0.1}
+    )
+    solver = pointwise_solver(model, engine="pallas")
+
+    def project(x):
+        initial = jact.InitialDistribution.per_individual(x, initial_states=declared)
+        return solver.solve(initial, 1, 2).probability
+
+    compiled = jax.jit(project)
+    for invalid in (-1, len(declared or model.state_space.states)):
+        indices = jnp.array([0, invalid])
+        with pytest.raises(ValueError, match="initial-state set"):
+            project(indices)
+        with pytest.raises(RuntimeError, match="initial-state set"):
+            jax.block_until_ready(compiled(indices))
+
+
+@pytest.mark.parametrize("declared", [None, ("a", "b")])
+@pytest.mark.parametrize("names", [True, False])
+def test_per_policy_starts_in_author_order(compare, declared, names):
+    space = jact.StateSpace(
+        ("out", "b", "unused", "a"),
+        [("a", "b"), ("a", "out"), ("b", "out")],
+    )
+
+    def exits(t, d, **kw):
+        return jnp.stack((0.2 + d, 0.4 + d))
+
+    model = space.build(
+        exits={"a": exits}, transitions={("b", "out"): lambda t, d, **kw: 0.5}
+    )
+    duration = jnp.array([0.0, 0.5, 0.25])
+    indices = jnp.array([3, 1, 3] if declared is None else [0, 1, 0])
+    initial = space.initial_per_individual(
+        state_names=("a", "b", "a") if names else None,
+        state_indices=None if names else indices,
+        initial_states=declared,
+        duration=duration,
+    )
+    expected = model.solve(initial, 1, 4)
+    assert expected.states == (space.states if declared is None else ("b", "a", "out"))
+    np.testing.assert_array_equal(
+        expected.probability[0, :, expected.states.index("a")], [1, 0, 1]
+    )
+    compare(model, initial=initial, horizon=1, steps_per_unit=4)
+    if declared is None and not names:
+        compare(
+            model,
+            initial=indices,
+            initial_duration=duration,
+            horizon=1,
+            steps_per_unit=4,
+        )
+
+
+@pytest.mark.parametrize("normalise", [True, False])
+def test_grouped_mixture_mass_and_reduction(compare, normalise):
+    def rates(t, d, **kw):
+        return jnp.stack((0.5 + d, 0.1 + d, 0.3 + d))
+
+    model = jact.Model(
+        states=("out", "b", "unused", "a"),
+        groups={rates: [("a", "out"), ("b", "out"), ("a", "b")]},
+    )
+    initial = model.state_space.initial_distribution(
+        {
+            "a": {"mass": jnp.array([0.0, 0.4, 1.5]), "duration": 0.125},
+            "b": {"mass": jnp.array([0.5, 0.6, 0.0]), "duration": 0.25},
+        },
+        normalise=normalise,
+    )
+    compare(
+        model,
+        mass=1.0 if normalise else [0.5, 1.0, 1.5],
+        initial=initial,
+        horizon=1,
+        steps_per_unit=8,
+    )
+
+
+def test_input_trees_and_broadcast_axes(compare):
+    # Scalar, singleton vector, singleton matrix, duration vector, duration row,
+    # policy column and full surface are all legal on the logical grid.
+    rates = [
+        lambda t, d, **kw: kw["config"]["rate"],
+        lambda t, d, **kw: jnp.ones(1) * 0.1,
+        lambda t, d, **kw: jnp.ones((1, 1)) * 0.1,
+        lambda t, d, **kw: 0.1 + d[0],
+        lambda t, d, **kw: 0.1 + d,
+        lambda t, d, **kw: kw["scale"][:, None],
+        lambda t, d, **kw: kw["scale"][:, None] + d,
+    ]
+    # A duration vector applies to the grid only. The source has no point.
+    model = jact.Model(
+        states=("start", "a", *(str(i) for i in range(1, len(rates)))),
+        transitions={
+            ("start", "a"): lambda t, d, **kw: 0.3,
+            **{("a", str(i) if i else "start"): fn for i, fn in enumerate(rates)},
+        },
+    )
+    compare(
+        model,
+        initial="start",
+        horizon=1,
+        steps_per_unit=5,
+        config={"rate": 0.1, "empty": {}},
+        scale=(0.2, 0.3, 0.4),
+    )
+
+
+def test_scalar_and_empty_trees_do_not_define_batch(compare):
+    model = jact.Model(
+        states=("a", "out"),
+        transitions={("a", "out"): lambda t, d, **kw: kw["risk"] + d},
+        derived={"risk": lambda params, factor=0.5: params["rate"] * factor},
+    )
+    for extra in ({}, {"factor": 0.125}):
+        compare(
+            model,
+            initial="a",
+            horizon=1,
+            steps_per_unit=4,
+            params={"rate": 0.1, "empty": {}},
+            **extra,
+        )
+
+
+def test_nested_fitted_activations_and_policy_matrices(compare):
+    bias = jnp.array([-0.25, 0.125], dtype=jnp.float32)
+
+    @jax.jit
+    def network(x, matrices):
+        y = jnp.matmul(x, matrices, precision="highest") + bias
+        return jax.nn.softplus(y[..., 0]) + jax.nn.relu(y[..., 1])
+
+    def rate(t, d, **kw):
+        base = kw["age"][:, None] + t + d
+        return network(jnp.stack([base, jnp.square(base)], -1), kw["matrices"])
+
+    model = jact.Model(
+        states=("a", "b"),
+        transitions={("a", "b"): rate, ("b", "a"): rate},
+    )
+    compare(
+        model,
+        initial="a",
+        horizon=1,
+        steps_per_unit=8,
+        age=jnp.array([-1.0, 0.1, 0.8]),
+        matrices=jnp.linspace(-0.25, 0.35, 12).reshape(3, 2, 2),
+    )
+
+
+def test_feature_reductions_dynamic_windows_and_clock_branches(compare):
+    table = jnp.array([0.25, 0.75, 0.5, 0.125])
+
+    @jax.jit
+    def tariff(t):
+        # The solver clock is scalar and shared by all policies.
+        offset = jnp.floor(8 * t).astype(jnp.int32) - 2
+        window = jax.lax.dynamic_slice(table, (offset,), (2,))
+        return jax.lax.cond(
+            t < 0.5,
+            lambda x: (x.min(), 2 * x.max()),
+            lambda x: (x.max(), x.prod()),
+            window,
+        )
+
+    def rate(t, d, **kw):
+        x = kw["features"]
+        lo, hi = tariff(t)
+        mask = (x > 0).any(-1) & (x < 3).all(-1)
+        spread = x.max(-1) - x.min(-1)
+        value = jnp.where(mask, lo + spread, hi + x.prod(-1))
+        return 0.01 * (value[:, None] + jnp.ceil(d))
+
+    model = jact.Model(
+        states=("a", "b"),
+        transitions={("a", "b"): rate, ("b", "a"): rate},
+    )
+    compare(
+        model,
+        initial="a",
+        horizon=1,
+        steps_per_unit=8,
+        features=jnp.array([[1.0, 0.5, 2.0], [0.0, 0.0, 0.0], [2.0, 3.0, 4.0]]),
+    )
+
+
+@cuda
+def test_nested_failure_names_payment_before_launch():
+    @jax.jit
+    def bad(t, d):
+        return jax.lax.cond(t < 0.5, lambda x: x, jnp.arctan, d)
+
+    model = jact.Model(
+        states=("a", "b"), transitions={("a", "b"): lambda t, d, **kw: 0.1}
+    )
+    declaration = model.state_space.cashflows({"bonus": cf.StateRate({"a": bad})})
+    solver = pointwise_solver(model, engine="pallas")
+    for run in (solver.explain, solver.solve):
+        with pytest.raises(ValueError, match="StateRate.*bonus.*operation 'atan'"):
+            run("a", 1, 4, cashflows=declaration)
+
+
+@cuda
+@pytest.mark.native_pallas
+@pytest.mark.parametrize("mode", ["eager", "jit_map", "map_jit", "nested"])
+def test_mapped_forward_solves(mode):
+    # The scenario dimension is independent of the three policies. Mapping
+    # captures, scalar fields and nonleading policy axes exercises both
+    # batched and shared operands in the same multi-stage executable.
+    def project(x, initial, factor, engine):
+        def rate(t, d, **kw):
+            return factor * jnp.exp(-d) + kw["x"][:, None]
+
+        model = jact.Model(
+            states=("a", "b"), transitions={("a", "b"): rate, ("b", "a"): rate}
+        )
+        solver = pointwise_solver(model, engine=engine)
+        return solver.solve(
+            initial,
+            1,
+            65,
+            record_every=5,
+            x=x,
+            initial_duration=jnp.arange(3) / 4,
+            cashflows=model.state_space.cashflows({"rate": cf.StateRate({"b": rate})}),
+            cashflow_views={"raw": cf.Raw(), "total": cf.Total(terminal=True)},
+        )
+
+    def mapped(engine):
+        def one(x, initial, factor):
+            return project(x, initial, factor, engine)
+
+        fn = jax.jit(one) if mode == "map_jit" else one
+        batch = jax.vmap(fn, in_axes=(1, 0, None))
+        if mode == "nested":
+            batch = jax.vmap(batch, in_axes=(None, None, 0))
+        return jax.jit(batch) if mode in ("jit_map", "nested") else batch
+
+    x = jnp.arange(6, dtype=jnp.float32).reshape(3, 2) / 8
+    initial = jnp.array([[0, 0, 1], [1, 0, 1]])
+    scale = jnp.array([0.3, 0.1]) if mode == "nested" else jnp.float32(0.3)
+    args = x, initial, scale
+    run = mapped("pallas")
+    _check(run(*args), mapped("jax")(*args))
+    if mode == "jit_map":
+        assert (
+            "stablehlo.custom_call @__gpu$xla.gpu.triton"
+            in jax.jit(run).lower(*args).as_text()
+        )

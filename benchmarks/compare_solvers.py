@@ -1,4 +1,4 @@
-"""Synchronized, correctness-first comparisons of ModelResult callables."""
+"""Synchronized, correctness-first comparisons of solves, reductions and gradients."""
 
 import hashlib
 import os
@@ -14,11 +14,20 @@ import numpy as np
 
 
 def check(expected, actual, mass=None):
-    assert expected.states == actual.states
+    """Check arbitrary numerical trees, including ModelResult static state order.
+
+    Supply mass for state probabilities, marginal components and Full. Other
+    reducers may omit components of occupancy or return a custom structure.
+    """
     assert jax.tree.structure(expected) == jax.tree.structure(actual)
     errors = []
     for a, b in zip(jax.tree.leaves(expected), jax.tree.leaves(actual), strict=True):
+        a, b = np.asarray(a), np.asarray(b)
         assert a.shape == b.shape and a.dtype == b.dtype
+        if a.dtype.kind in "biu" or a.dtype == jax.dtypes.float0:
+            np.testing.assert_array_equal(b, a)
+            errors.append(0.0)
+            continue
         assert np.isfinite(a).all() and np.isfinite(b).all()
         np.testing.assert_allclose(b, a, rtol=3e-5, atol=1e-6)
         errors.append(float(np.max(np.abs(b - a), initial=0)))
@@ -36,7 +45,7 @@ def check(expected, actual, mass=None):
         np.testing.assert_allclose(
             totals, np.broadcast_to(mass, totals.shape), rtol=0, atol=1e-5
         )
-    views = actual.cashflows
+    views = getattr(actual, "cashflows", None)
     if views is not None and {"raw", "kinds", "states", "total", "pv"} <= views.keys():
         for key in ("raw", "kinds", "states"):
             np.testing.assert_allclose(
@@ -137,7 +146,7 @@ def compare(
         result = jax.block_until_ready(run(*args))
         first = time.perf_counter() - start
         actual = jax.device_get(result)
-        if expected is None:
+        if not stats:
             expected = actual
         errors = check(expected, actual, mass)
         memory = run.memory_analysis() if name not in eager else None
@@ -175,11 +184,16 @@ def compare(
         )
         base = next(iter(stats.values()))
         saving = base["median_ms"] - median
-        extra = (result["compile_ms"] or 0.0) - base["compile_ms"]
+        if transfers:
+            result.update(
+                round_trip_median_ms=float(np.median(result["round_trip_ms"])),
+                round_trip_p95_ms=float(np.percentile(result["round_trip_ms"], 95)),
+            )
+        extra = (result["compile_ms"] or 0.0) - (base["compile_ms"] or 0.0)
         result.update(
             speedup=base["median_ms"] / median,
             compile_break_even_calls=max(0, int(np.ceil(extra / saving)))
-            if saving > 0 and result["compile_ms"] is not None
+            if saving > 0 and None not in (result["compile_ms"], base["compile_ms"])
             else None,
         )
     return dict(
@@ -188,7 +202,7 @@ def compare(
             "peak_bytes_in_use"
         ),
         inputs=describe(args),
-        states=expected.states,
+        states=getattr(expected, "states", None),
         outputs=describe(expected),
         variants=stats,
     )

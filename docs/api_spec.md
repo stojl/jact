@@ -173,7 +173,9 @@ Input-only fields are resolved once per solve or device shard. Time and duration
 fields are resolved in the relevant solver evaluation context and reused by
 intensities, grouped intensities, and payments in that context. The solver
 applies each intensity or payment duration limit to `d` before resolving its
-fields. Event-time and duration-target callables receive input-only fields.
+fields. At the midpoint of a step starting at `t`, an exact initial point
+uses `d_0 + (t + 0.5 * step_size)` for both intensities and payments before
+clamping. Event-time and duration-target callables receive input-only fields.
 Cashflow view weights receive input-only and time-derived fields; they have no
 state-duration context. Views consume fields but have no `derived` mapping.
 
@@ -959,19 +961,28 @@ The decision also reports the selected local `devices`, continuous state
 JAX reports the initial plan and can further collapse uniform grids during
 tracing. `output_bytes` estimates the requested arrays at the solve dtype
 and is `None` for custom reducers. `checkpoint_bytes` estimates the largest
-single buffer passed between Pallas stages, including partial cashflows.
-Neither estimate includes compiler temporaries or predicts peak memory.
+per-device carry passed between Pallas stages, including partial cashflows.
+For Pallas, `carry_bytes_per_policy` describes the largest stage and
+`callback_bytes_per_cell` estimates live callback values before compiler
+optimization. `scalar_operations` estimates expansion during tracing.
+`register_words_per_thread` models 32-bit words for replicated scalars and
+lane-local slices of cohort vectors and callback values. `spill_bytes_per_thread`
+reports the modeled excess above 255 words. These estimates omit compiler
+temporaries, allocation overhead and optimization effects. Measure actual
+peak memory and spills separately.
 
 - `"jax"` always uses the ordinary solver.
-- `"pallas"` requests a forward solve on one visible NVIDIA CUDA 12 GPU
-  with float32 and x64 disabled. JAX, jaxlib, `jax-cuda12-plugin` and
+- `"pallas"` requests a forward solve on local NVIDIA CUDA 12 GPUs
+  with matching grid and solver precision. Use float32 with x64 disabled
+  or float64 with `JAX_ENABLE_X64=1`. JAX, jaxlib, `jax-cuda12-plugin` and
   `jax-cuda12-pjrt` must all be 0.4.38 or all be 0.7.2. See the
   [tested configurations](../notes/reflections/gpu_portability.md).
   Unsupported requests raise `ValueError`. Keep the CPU platform available
   for JAX validation callbacks when using traced initial indices.
 - `"auto"` uses JAX for the entire solve outside the measured GPU workload
   or under JAX transformations, including `jit`. The current GPU selection
-  covers eager JAX 0.4.38 RTX A4000 calls with 8,192 policies, 360 monthly steps,
+  covers eager float32 JAX 0.4.38 RTX A4000 calls with x64 disabled,
+  8,192 policies, 360 monthly steps,
   a recurrent pair with competing exits to one absorbing state, two initial
   states, one float32 policy vector and bounded scalar callback work.
   Probability-only solves record each step. Payment solves record annually
@@ -984,25 +995,56 @@ and all three duration limits. It handles the default raw stream, all other
 cashflow views, both event kinds, rates, lumps, shared cores and `Scaled`.
 Terminal and streamed views can coexist. An empty view mapping stays empty.
 A solve with no result leaves can be elided by the compiler.
-Custom probability reducers and device sharding require JAX.
-Pallas supports forward `jit`. Use `model.solve` for derivatives and `vmap`.
+Custom probability reducers require JAX. Explicit Pallas accepts a local
+device count or a sequence of distinct local devices in the desired order.
+With multiple visible GPUs, the default chooses the first and automatic
+selection stays on JAX. Policy shards replicate scalar fields, repeat the
+last valid policy and duration for padding and give padded rows zero mass.
+Only single-GPU CUDA execution has been verified. See
+[device sharding](#device-sharding).
+Pallas supports forward `jit` and `vmap` on a single GPU. A mapped
+scenario axis is independent of the policy axis. Both orders of `jit` and
+`vmap` and nested maps are tested. Use `model.solve` for derivatives and
+for combining policy sharding with transformations.
 The [forward execution report](../notes/reflections/forward_execution.md)
 lists the tested combinations and the automatic selection boundary.
 
-Callbacks see singleton policy and duration axes. Scalars stay scalar and
-feature axes are preserved. Ordinary broadcasting rules apply. The
-experimental compiler supports a subset of JAX including scalar arithmetic,
-elementwise exponentials, boolean selections, static slices, stacking and
-small feature sums. Per-cell arrays are limited to 64 elements with
-float32, int32 or boolean values. A float32 dot product can contract one
-feature axis without batch dimensions in the dot. Request full float32
-precision with `jnp.matmul(x, w, precision="highest")`. Default matmul
-precision can use reduced-precision arithmetic on CUDA.
-The compiler expands these small contractions to scalar operations.
-Use JAX for larger or batched matrix products.
-The current explicit solver accepts nonempty batches, up to 8 reachable
-states and up to 4,095 steps. These bounds do not guarantee that a given
-program fits the GPU's resources.
+Pallas checks callback output shapes on the applicable logical grid or
+per-policy point vector. The generated expression then uses singleton
+policy and duration axes. Scalars stay scalar and feature axes are
+preserved. The supported JAX subset includes
+
+- arithmetic, exponentials, `floor`, `ceil`, `square`, `tanh`, `relu` and
+  `softplus`,
+- stacking, static indexing, `lax.dynamic_slice` with static slice sizes
+  and feature reductions with `sum`, `prod`, `min`, `max`, `any` and `all`,
+- boolean selections, pure `lax.cond` branches, nested JIT functions and
+  captured numerical arrays. Both branches must be supported. The compiler
+  can evaluate both and select a result per cell.
+
+Per-cell arrays must be nonempty and have type float32, int32 or
+boolean. With x64 enabled, float64 and int64 are also supported. Empty
+PyTree containers are allowed. JAX infers the solver dtype from the floating
+initial masses, durations and covariate leaves. With x64 enabled, a strong
+float32 input can keep the solver in float32 even though the grid uses
+float64. Explicit Pallas rejects this mismatch. To request a double solve,
+supply a float64 input, for example `initial_duration=jnp.float64(0)`.
+
+A dot product with matching float32 or float64 operands can contract one
+feature axis, including with a separate matrix per policy.
+Request full precision with
+`jnp.matmul(x, w, precision="highest")`. Default matmul precision can use
+reduced-precision arithmetic on CUDA. The compiler expands these small
+contractions to scalar operations. Use JAX for larger matrix products,
+general gathers and callbacks containing `lax.scan`.
+
+The explicit solver requires a nonempty batch. The planner checks signed
+32-bit buffer indexing, the device budget for results and checkpoints
+when available, and a tracing budget of 4,096 scalar operations per cell
+program. The latter includes inputs and constants, operands of reductions,
+expanded contractions, dynamic windows and nested branches. These checks
+cannot guarantee that a compiled program fits. They never shorten a
+projection or insert a duration limit.
 
 ### Duration-limit approximations
 
@@ -1075,6 +1117,9 @@ shapes are unchanged for every setting:
   solver with `jax.pmap`,
 - `devices=(device0, device1, ...)`: run on the supplied local device
   sequence.
+
+The experimental Pallas path uses `pmap` even for one explicitly selected
+device to preserve placement when multiple GPUs are visible.
 
 Multi-device execution shards only the leading batch axis. Every non-scalar
 solver covariate in `**kwargs`, every initial mass/duration array, and every

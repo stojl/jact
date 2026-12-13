@@ -590,8 +590,14 @@ policy's feature axes are allowed. A broadcast of `d.mean()` needs the full
 grid and belongs on `model.solve`. Call `solver.explain(**inputs)` with the
 same arguments as `solver.solve` to check the selected engine and output
 size. The forward solver accepts built-in probability outputs, duration
-limits and streamed or terminal cashflows. Use ordinary JAX for custom
-reducers, sharding, gradients and mapped calls.
+limits and streamed or terminal cashflows. Small fitted callbacks can use
+`jax.nn.softplus` and per-policy matrix products with
+`jnp.matmul(x, w, precision="highest")`. Check the scalar tracing budget
+and the supported operations in the API spec. Use matching
+float32 solver and grid dtypes or enable x64 and supply float64 inputs.
+Forward jit and vmap are supported. Use ordinary JAX for custom reducers
+and gradients. Single-GPU execution
+is verified. Multi-GPU sharding still needs hardware validation.
 
 ## Avoid
 

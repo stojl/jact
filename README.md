@@ -240,10 +240,16 @@ result = solver.solve(**inputs)
 Use `engine="pallas"` for explicit forward execution on a supported CUDA GPU.
 The [tested CUDA 12 stacks](notes/reflections/gpu_portability.md) use JAX
 0.4.38 or 0.7.2. Automatic acceleration is limited to the measured 0.4.38
-workloads on the RTX A4000. Explicit forward execution covers all built-in
+float32 workloads on the RTX A4000. Explicit execution also supports float64
+when x64 is enabled and solver inputs resolve to float64. It covers all built-in
 probability reducers, duration limits and cashflow views, including the
-default raw stream. The decision reports the engine, reason, storage and
-estimated output and checkpoint sizes.
+default raw stream. Small fitted callbacks can use per-policy matrix
+products with `precision="highest"`, `jax.nn.softplus` and feature
+reductions. Single-GPU forward solves support `jit` and `vmap`.
+The decision reports storage, output and checkpoint sizes and estimates
+of callback work and memory pressure. See the [callback and scale
+report](notes/reflections/callback_execution.md) for measurements and the
+limits of multi-device testing.
 Ordinary `model.solve` remains available for full-grid callbacks and gradients.
 See the [contract and complete example](docs/api_spec.md#experimental-pointwise-gpu-solver)
 and [RTX A4000 measurements](notes/reflections/generated_gpu_solver.md).

@@ -25,11 +25,19 @@ class Unsupported(ValueError):
 
 _ELEMENTWISE = frozenset(
     """
-    abs add and clamp convert_element_type cos div eq exp expm1 ge gt
+    abs add and ceil clamp convert_element_type cos div eq exp expm1 floor ge gt
     integer_pow le log log1p logistic lt max min mul ne neg not or
-    rsqrt select_n sin sqrt stop_gradient sub tanh xor
+    rsqrt select_n sin sqrt square stop_gradient sub tanh xor
 """.split()
 )
+_REDUCTIONS = {
+    "reduce_sum": jax.lax.add,
+    "reduce_max": jax.lax.max,
+    "reduce_min": jax.lax.min,
+    "reduce_prod": jax.lax.mul,
+    "reduce_or": jax.lax.bitwise_or,
+    "reduce_and": jax.lax.bitwise_and,
+}
 _LAYOUT = {
     "broadcast_in_dim",
     "concatenate",
@@ -37,7 +45,8 @@ _LAYOUT = {
     "slice",
     "squeeze",
     "transpose",
-    "reduce_sum",
+    "dynamic_slice",
+    *_REDUCTIONS,
     "dot_general",
 }
 
@@ -65,11 +74,15 @@ def validate(program: Any, labels: list[str] | None = None) -> None:
         *program.constvars,
         *(v for eq in program.eqns for v in eq.outvars),
     ):
-        if math.prod(var.aval.shape) > 64:
-            raise Unsupported(
-                f"{context(var)}: Pallas supports at most 64 values per cell array."
-            )
-        if var.aval.dtype not in (jnp.float32, jnp.int32, jnp.bool_):
+        if not math.prod(var.aval.shape):
+            raise Unsupported(f"{context(var)}: Empty Pallas callback array.")
+        if var.aval.dtype not in (
+            jnp.float32,
+            jnp.float64,
+            jnp.int32,
+            jnp.int64,
+            jnp.bool_,
+        ):
             raise Unsupported(
                 f"{context(var)}: Unsupported Pallas callback dtype {var.aval.dtype}."
             )
@@ -77,31 +90,78 @@ def validate(program: Any, labels: list[str] | None = None) -> None:
         name = compat.operation(eq)
         label = context(eq.outvars[0]) if eq.outvars else "Callback"
         if name == "dot_general":
-            (lhs, rhs), batch = eq.params["dimension_numbers"]
+            (lhs, rhs), _ = eq.params["dimension_numbers"]
             if (
-                any(batch)
-                or len(lhs) != 1
+                len(lhs) != 1
                 or len(rhs) != 1
-                or any(v.aval.dtype != jnp.float32 for v in (*eq.invars, *eq.outvars))
+                or eq.outvars[0].aval.dtype not in (jnp.float32, jnp.float64)
+                or any(v.aval.dtype != eq.outvars[0].aval.dtype for v in eq.invars)
                 or eq.params.get("precision") != (jax.lax.Precision.HIGHEST,) * 2
             ):
                 raise Unsupported(
-                    f"{label}: expected a float32 dot with one contracting "
-                    "axis, no batch axes and precision='highest'."
+                    f"{label}: expected a same-dtype floating dot with one contracting "
+                    "axis and precision='highest'."
                 )
-        if (nested := compat.nested_jit(eq)) is not None:
-            if nested.consts:
-                raise Unsupported("Nested JIT constants are unsupported by Pallas.")
-            validate(nested.jaxpr, [context(v) for v in eq.outvars])
+        if nested := compat.subprograms(eq):
+            for branch in nested:
+                validate(branch.jaxpr, [context(v) for v in eq.outvars])
             continue
         if name == "select_n" and (
             len(eq.invars) != 3 or eq.invars[0].aval.dtype != jnp.bool_
         ):
-            raise Unsupported("Pallas only supports boolean selections.")
+            raise Unsupported(f"{label}: Pallas only supports boolean select_n.")
         if name not in _ELEMENTWISE | _LAYOUT:
             raise Unsupported(
                 f"{label}: Unsupported Pallas callback operation {name!r}."
             )
+
+
+def resources(program):
+    """Estimate logical live bytes and scalar expansion for a single cell.
+
+    Count inputs until their last consumer and charge each equation for its
+    outputs before releasing operands. Nested programs borrow their arguments.
+    Layout changes can alias values, so this is deliberately conservative.
+    """
+
+    def elements(v):
+        return math.prod(v.aval.shape)
+
+    def size(v):
+        return elements(v) * v.aval.dtype.itemsize
+
+    uses = Counter(id(v) for eq in program.eqns for v in eq.invars)
+    uses.update(id(v) for v in program.outvars)
+    live = {id(v): size(v) for v in (*program.invars, *program.constvars)}
+    peak = sum(live.values())
+    cost = sum(elements(v) for v in (*program.invars, *program.constvars))
+    for eq in program.eqns:
+        name = compat.operation(eq)
+        count = sum(elements(v) for v in eq.outvars)
+        if name == "dot_general":
+            (lhs, _), _ = eq.params["dimension_numbers"]
+            count *= 2 * eq.invars[0].aval.shape[lhs[0]]
+        elif name in _REDUCTIONS:
+            count = elements(eq.invars[0])
+        elif name == "dynamic_slice":
+            shape = list(eq.invars[0].aval.shape)
+            for i, width in enumerate(eq.params["slice_sizes"]):
+                offsets = shape[i] - width
+                shape[i] = width
+                count += offsets * math.prod(shape)
+        cost += count
+        live.update((id(v), size(v)) for v in eq.outvars)
+        peak = max(peak, sum(live.values()))
+        for branch in compat.subprograms(eq):
+            nested_peak, nested_cost = resources(branch.jaxpr)
+            borrowed = sum(size(v) for v in branch.jaxpr.invars)
+            peak = max(peak, sum(live.values()) + nested_peak - borrowed)
+            cost += nested_cost
+        for v in eq.invars:
+            uses[id(v)] -= 1
+            if not uses[id(v)]:
+                live.pop(id(v), None)
+    return peak, cost
 
 
 def measured_operations(program, payments):
@@ -110,10 +170,11 @@ def measured_operations(program, payments):
 
     def count(body):
         for eq in body.eqns:
-            if (nested := compat.nested_jit(eq)) is not None:
-                count(nested.jaxpr)
+            name = compat.operation(eq)
+            if name == "jit":
+                count(compat.subprograms(eq)[0].jaxpr)
             else:
-                counts[compat.operation(eq)] += 1
+                counts[name] += 1
 
     count(program)
     limits = Counter(
@@ -132,6 +193,14 @@ def measured_operations(program, payments):
     return counts <= limits
 
 
+def constants(closed):
+    """Pass nested captures as kernel operands in evaluation order."""
+    yield from closed.consts
+    for eq in closed.jaxpr.eqns:
+        for branch in compat.subprograms(eq):
+            yield from constants(branch)
+
+
 def _scalar(value):
     arr = np.empty((), dtype=object)
     arr[()] = value
@@ -148,6 +217,57 @@ def load(ref, policy=None):
     return values
 
 
+def _select(predicate, yes, no):
+    result = np.empty(yes.shape, dtype=object)
+    for index in np.ndindex(yes.shape):
+        result[index] = jax.lax.select(predicate, yes[index], no[index])
+    return result
+
+
+def _dynamic_slice(array, starts, sizes):
+    # JAX has already normalized negative Python indices. Dynamic slice
+    # clamps each start to the last position that fits the full window.
+    for axis, (start, width) in enumerate(zip(starts, sizes, strict=True)):
+        selected = array.take(range(width), axis=axis)
+        for offset in range(1, array.shape[axis] - width + 1):
+            window = array.take(range(offset, offset + width), axis=axis)
+            selected = _select(start.item() >= offset, window, selected)
+        array = selected
+    return array
+
+
+def _reduce(array, axes, combine, shape):
+    # Move the reduced axes to the end and fold scalar tracers, including
+    # comparisons for which NumPy would try to concretize a tracer.
+    axes = tuple(axes)
+    keep = tuple(i for i in range(array.ndim) if i not in axes)
+    rows = array.transpose(keep + axes).reshape((*shape, -1))
+    result = np.empty(shape, dtype=object)
+    for index in np.ndindex(shape):
+        row = rows[index]
+        value = row[0]
+        for x in row[1:]:
+            value = combine(value, x)
+        result[index] = value
+    return result
+
+
+def _dot(left, right, dimensions, shape):
+    (lhs, rhs), (lhs_batch, rhs_batch) = dimensions
+
+    def prepare(x, batch, contraction):
+        remaining = tuple(i for i in range(x.ndim) if i not in batch)
+        return x.transpose(tuple(batch) + remaining), remaining.index(contraction[0])
+
+    a, i = prepare(left, lhs_batch, lhs)
+    b, j = prepare(right, rhs_batch, rhs)
+    result = np.empty(shape, dtype=object)
+    for index in np.ndindex(shape[: len(lhs_batch)]):
+        product = np.tensordot(a[index], b[index], axes=((i,), (j,)))
+        result[index] = product.item() if not product.ndim else product
+    return result
+
+
 def _apply(eq, args):
     name = compat.operation(eq)
     params = eq.params
@@ -159,6 +279,8 @@ def _apply(eq, args):
         return np.broadcast_to(args[0].reshape(dims), shape)
     if name == "concatenate":
         return np.concatenate(args, axis=params["dimension"])
+    if name == "dynamic_slice":
+        return _dynamic_slice(args[0], args[1:], params["slice_sizes"])
     if name == "slice":
         strides = params["strides"] or (1,) * len(shape)
         return args[0][
@@ -172,15 +294,14 @@ def _apply(eq, args):
     if name == "transpose":
         return args[0].transpose(params["permutation"])
     if name == "dot_general":
-        (lhs, rhs), _ = params["dimension_numbers"]
-        # Object arrays keep these contractions as bounded scalar operations
-        # on the feature axes inside a single policy and cell.
-        return np.asarray(
-            np.tensordot(args[0], args[1], axes=(lhs, rhs)), dtype=object
-        ).reshape(shape)
-    if name == "reduce_sum":
-        return args[0].sum(axis=params["axes"], keepdims=True).reshape(shape)
+        return _dot(args[0], args[1], params["dimension_numbers"], shape)
+    if name in _REDUCTIONS:
+        return _reduce(args[0], params["axes"], _REDUCTIONS[name], shape)
 
+    # Promotion is already explicit in the traced program. Keep scalar
+    # intermediates strong so Triton uses the specified math precision.
+    if name == "convert_element_type" and params.get("weak_type"):
+        params = dict(params, weak_type=False)
     result = np.empty(shape, dtype=object)
     arrays = [np.broadcast_to(x, shape) for x in args]
     for index in np.ndindex(shape):
@@ -190,7 +311,8 @@ def _apply(eq, args):
 
 def _evaluate(program, inputs, constants):
     env = dict(zip(program.invars, inputs, strict=True))
-    env.update(zip(program.constvars, constants, strict=True))
+    for var in program.constvars:
+        env[var] = next(constants)
 
     def read(v):
         value = compat.literal(v)
@@ -198,11 +320,23 @@ def _evaluate(program, inputs, constants):
 
     for eq in program.eqns:
         args = [read(x) for x in eq.invars]
-        if (nested := compat.nested_jit(eq)) is not None:
-            values = _evaluate(nested.jaxpr, args, ())
-            env.update(zip(eq.outvars, values, strict=True))
-        else:
+        nested = compat.subprograms(eq)
+        if not nested:
             env[eq.outvars[0]] = _apply(eq, args)
+            continue
+        if compat.operation(eq) == "cond":
+            # Pure branches can be selected independently per policy and
+            # duration, even inside the vectorized cohort expression.
+            values = _evaluate(nested[0].jaxpr, args[1:], constants)
+            for i, branch in enumerate(nested[1:], 1):
+                other = _evaluate(branch.jaxpr, args[1:], constants)
+                values = tuple(
+                    _select(args[0].item() == i, yes, no)
+                    for yes, no in zip(other, values, strict=True)
+                )
+        else:
+            values = _evaluate(nested[0].jaxpr, args, constants)
+        env.update(zip(eq.outvars, values, strict=True))
     return tuple(read(v) for v in program.outvars)
 
 
@@ -212,6 +346,6 @@ def bind(program, policy, inputs, constants):
 
     def evaluate(t, d):
         args = (_scalar(t), _scalar(d).reshape(1, 1), *covariates)
-        return tuple(v.item() for v in _evaluate(program, args, shared))
+        return tuple(v.item() for v in _evaluate(program, args, iter(shared)))
 
     return evaluate

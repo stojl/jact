@@ -214,6 +214,16 @@ def _check_experimental(model: jact.Model) -> None:
     decision = solver.explain("healthy", 1, 12)
     assert_type(decision.storage, tuple[str, ...])
     assert_type(decision.output_bytes, int | None)
+    assert_type(decision.checkpoint_bytes, int)
+    assert_type(decision.carry_bytes_per_policy, int)
+    assert_type(decision.callback_bytes_per_cell, int)
+    assert_type(decision.scalar_operations, int)
+    assert_type(decision.register_words_per_thread, int)
+    assert_type(decision.spill_bytes_per_thread, int)
+    callback: jact.probability.CallbackFn = jact.probability.resolve_callback(
+        _custom_probability, ("healthy",)
+    )
+    _ = callback
     for output in (jact.probability.Density(), jact.probability.DensityProbability()):
         assert_type(solver.solve("healthy", 1, 12, probability=output).probability,
                     jax.Array)

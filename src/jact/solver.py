@@ -40,6 +40,7 @@ from ._cashflow_ir import (
 from ._derived import FieldGraph, FieldRuntime
 from ._physical import Placement, _DurationConfig, _local_devices, scan_config
 from ._planning import SolverPlan, _SolveInputs, prepare_solve, seed_point_mass
+from ._sampling import Context, GridSamples, Phase, SamplingPlan
 from ._tracing import transformed
 from .cashflows import (
     CashflowDeclaration,
@@ -47,7 +48,7 @@ from .cashflows import (
     Scalar,
 )
 from .initial_distribution import InitialDistribution, _CanonicalDistribution
-from .model import Model
+from .model import Model, _GroupedSlice
 from .probability import (
     CallbackFn,
     ComponentsResult,
@@ -66,7 +67,7 @@ from .probability import (
     _TailProbability,
 )
 from .result import ModelResult
-from .typing import ArrayLike, Derived, Intensity, Payment, Weight
+from .typing import ArrayLike, Derived, Intensity, Weight
 
 __all__ = ["solve"]
 
@@ -85,115 +86,27 @@ class _CovariateTreeDef(Protocol):
     def unflatten(self, leaves: tuple[jnp.ndarray, ...], /) -> dict[str, Any]: ...
 
 
-class _EvaluationLayout(NamedTuple):
-    """Unique callable samples and indices expanding them to probability cells."""
-
-    indices: tuple[int, ...]
-    gather: tuple[int, ...]
-    threshold: float | None
-    threshold_output_index: int | None
-
-
-class _GridContext(NamedTuple):
-    durations: jnp.ndarray
-    layout: _EvaluationLayout | None
-    phase: str
-    limit: float | None
-
-
 def _grid_output_key(
-    fn: Intensity, phase: str, limit: float | None
-) -> tuple[IdentityCallable, str, float | None]:
+    fn: Intensity, grid: GridSamples
+) -> tuple[IdentityCallable, Context]:
     identity = fn if isinstance(fn, IdentityCallable) else IdentityCallable(fn)
-    return identity, phase, limit
-
-
-def _evaluation_layout(
-    config: _DurationConfig,
-    step_size: float,
-    offset: float,
-    limit: float | None,
-) -> _EvaluationLayout | None:
-    if limit is None:
-        return None
-    sample_durations = [
-        (cell_index + offset) * step_size for cell_index in range(config.width)
-    ]
-    if config.probability_limit is not None:
-        sample_durations.append(config.probability_limit)
-
-    # A tail duration can coincide with a regular cell on the left grid.
-    output_slot_by_duration: dict[float, int] = {}
-    retained_sample_indices: list[int] = []
-    for sample_index, duration in enumerate(sample_durations):
-        if duration <= limit and duration not in output_slot_by_duration:
-            output_slot_by_duration[duration] = len(retained_sample_indices)
-            retained_sample_indices.append(sample_index)
-    if len(retained_sample_indices) == len(sample_durations):
-        return None
-
-    # Sample the cutoff separately only when a cell needs it and the grid
-    # does not already supply it.
-    threshold = None
-    if any(duration > limit for duration in sample_durations):
-        if limit not in output_slot_by_duration:
-            output_slot_by_duration[limit] = len(retained_sample_indices)
-            threshold = limit
-
-    gather = tuple(
-        output_slot_by_duration[min(duration, limit)] for duration in sample_durations
-    )
-    threshold_slot = output_slot_by_duration.get(limit)
-    return _EvaluationLayout(
-        indices=tuple(retained_sample_indices),
-        gather=gather,
-        threshold=threshold,
-        threshold_output_index=(
-            gather.index(threshold_slot) if threshold_slot is not None else None
-        ),
-    )
-
-
-def _grid_callable_output(
-    fn: Intensity,
-    t: jnp.ndarray,
-    d: jnp.ndarray,
-    kwargs: FieldRuntime,
-    layout: _EvaluationLayout | None,
-    phase: str,
-    limit: float | None,
-) -> tuple[jnp.ndarray, int]:
-    key = ("grid", phase, limit)
-    compact = cast(
-        jnp.ndarray,
-        kwargs.grid_durations[key]
-        if key in kwargs.grid_durations
-        else _sampled_grid(d, layout),
-    )
-    if kwargs.grid_outputs:
-        output_key = _grid_output_key(fn, phase, limit)
-        if output_key in kwargs.grid_outputs:
-            return kwargs.grid_outputs[output_key], compact.shape[-1]
-    return (
-        kwargs.evaluate(fn, key, t, compact),
-        compact.shape[-1],
-    )
+    return identity, grid.context
 
 
 def _evaluate_grid(
     fn: Intensity,
     t: jnp.ndarray,
-    d: jnp.ndarray,
+    grid: GridSamples,
     kwargs: FieldRuntime,
     batch_size: int,
     label: str,
-    layout: _EvaluationLayout | None,
-    phase: str = "mid",
-    limit: float | None = None,
     *,
     uniform: bool = False,
 ) -> jnp.ndarray:
-    values, width = _grid_callable_output(fn, t, d, kwargs, layout, phase, limit)
+    width = grid.durations.shape[-1]
+    values = kwargs.grid_outputs.get(_grid_output_key(fn, grid))
+    if values is None:
+        values = kwargs.evaluate(fn, grid.context, t, grid.durations)
     if uniform:
         # Validate explicit broadcasts against the original width before
         # selecting a column. Keep implicit broadcasts narrow throughout.
@@ -202,30 +115,7 @@ def _evaluate_grid(
             return _broadcast_grid_output(values, (batch_size, width), label)[:, :1]
         return _broadcast_grid_output(values, (batch_size, 1), label)
     values = _broadcast_grid_output(values, (batch_size, width), label)
-    if layout is None:
-        return values
-    return values[:, jnp.asarray(layout.gather, dtype=jnp.int32)]
-
-
-def _sampled_grid(d: jnp.ndarray, layout: _EvaluationLayout | None) -> jnp.ndarray:
-    if layout is None:
-        return d
-    compact = d[:, jnp.asarray(layout.indices, dtype=jnp.int32)]
-    if layout.threshold is not None:
-        compact = jnp.concatenate(
-            (compact, jnp.full((1, 1), layout.threshold, dtype=d.dtype)), axis=-1
-        )
-    return compact
-
-
-def _threshold_value(
-    values: jnp.ndarray,
-    layout: _EvaluationLayout | None,
-) -> jnp.ndarray | None:
-    if layout is None or layout.threshold_output_index is None:
-        return None
-    index = 0 if values.shape[-1] == 1 else layout.threshold_output_index
-    return values[:, index]
+    return grid.expand(values)
 
 
 class _RowHazards(NamedTuple):
@@ -338,31 +228,22 @@ def _evaluate_intensity_at_point(
     t: jnp.ndarray,
     d_per_individual: jnp.ndarray,
     intensity_kwargs: FieldRuntime,
-    duration_limit: float | None = None,
+    context: Context,
     threshold_value: jnp.ndarray | None = None,
-    context_key: object | None = None,
-    phase: str = "mid",
 ) -> jnp.ndarray:
     """Evaluate individual durations, reusing an available threshold sample."""
-    d = d_per_individual
-    if duration_limit is not None:
-        d = jnp.minimum(d, duration_limit)
+    d = context.clamp(d_per_individual)
 
     def evaluate() -> jnp.ndarray:
-        # A threshold fast path can trace a separate cond branch per edge.
-        # Keep its scalar expressions local to that branch.
-        key = ("point", phase, duration_limit, context_key)
-        values = (
-            intensity_kwargs.evaluate(fn, key, t, d[:, None])
-            if duration_limit is None
-            else fn(t, d[:, None], **intensity_kwargs.resolve(key, t, d[:, None]))
-        )
+        values = intensity_kwargs.evaluate(fn, context, t, d[:, None])
         return _broadcast_point_output(values, d.shape[0], "Point callable output")
 
-    if duration_limit is None or threshold_value is None:
+    if context.limit is None or threshold_value is None:
         return evaluate()
-    older = d_per_individual >= duration_limit
-    if intensity_kwargs.graph.nodes:
+    older = d_per_individual >= context.limit
+    # Fields and grouped slices share traced expressions across consumers.
+    # Never cache a tracer created inside a conditional branch.
+    if intensity_kwargs.graph.nodes or isinstance(fn, _GroupedSlice):
         return jnp.where(older, threshold_value, evaluate())
     return cast(
         jnp.ndarray,
@@ -370,71 +251,6 @@ def _evaluate_intensity_at_point(
             jnp.all(older),
             lambda: threshold_value,
             lambda: jnp.where(older, threshold_value, evaluate()),
-        ),
-    )
-
-
-def _integrated_density_hazard(
-    fn: Intensity,
-    t: jnp.ndarray,
-    duration_mid: jnp.ndarray,
-    step_size: float,
-    intensity_kwargs: FieldRuntime,
-    batch_size: int,
-    layout: _EvaluationLayout | None = None,
-    duration_limit: float | None = None,
-    *,
-    uniform: bool = False,
-) -> jnp.ndarray:
-    midpoint = _evaluate_grid(
-        fn,
-        t + 0.5 * step_size,
-        duration_mid,
-        intensity_kwargs,
-        batch_size,
-        "Intensity output",
-        layout,
-        "mid",
-        duration_limit,
-        uniform=uniform,
-    )
-    return jnp.maximum(step_size * midpoint, 0.0)
-
-
-def _integrated_point_hazard(
-    fn: Intensity,
-    t: jnp.ndarray,
-    point_d_0: jnp.ndarray,
-    step_size: float,
-    intensity_kwargs: FieldRuntime,
-    duration_limit: float | None = None,
-    threshold_hazard: jnp.ndarray | None = None,
-    source_index: int | None = None,
-) -> jnp.ndarray:
-    duration = point_d_0 + t + 0.5 * step_size
-
-    def evaluate() -> jnp.ndarray:
-        midpoint = _evaluate_intensity_at_point(
-            fn,
-            t + 0.5 * step_size,
-            duration,
-            intensity_kwargs,
-            duration_limit,
-            context_key=("source", source_index),
-        )
-        return jnp.maximum(step_size * midpoint, 0.0)
-
-    if duration_limit is None or threshold_hazard is None:
-        return evaluate()
-    older = duration >= duration_limit
-    if intensity_kwargs.graph.nodes:
-        return jnp.where(older, threshold_hazard, evaluate())
-    return cast(
-        jnp.ndarray,
-        jax.lax.cond(
-            jnp.all(older),
-            lambda: threshold_hazard,
-            lambda: jnp.where(older, threshold_hazard, evaluate()),
         ),
     )
 
@@ -564,32 +380,6 @@ def _sum_leaves(values: tuple[jnp.ndarray, ...]) -> jnp.ndarray:
     return total
 
 
-def _call_payment(
-    fn: Payment,
-    t: jnp.ndarray,
-    d: jnp.ndarray,
-    intensity_kwargs: FieldRuntime,
-    target_shape: tuple[int, int],
-    layout: _EvaluationLayout | None = None,
-    phase: str = "mid",
-    duration_limit: float | None = None,
-    *,
-    uniform: bool = False,
-) -> jnp.ndarray:
-    return _evaluate_grid(
-        fn,
-        t,
-        d,
-        intensity_kwargs,
-        target_shape[0],
-        "Payment output",
-        layout,
-        phase,
-        duration_limit,
-        uniform=uniform,
-    )
-
-
 def _scheduled_event_index(
     event_time: jnp.ndarray,
     step_size: float,
@@ -634,12 +424,11 @@ def _point_event_index(
 def _solver_step_dynamics(
     state: tuple[StateCarry, ...],
     t: jnp.ndarray,
-    duration_mid: jnp.ndarray,
+    grid: GridSamples,
     step_size: float,
     solver_matrix: Sequence[Sequence[Intensity | None]],
     intensity_kwargs: FieldRuntime,
     config: _DurationConfig,
-    intensity_layout: _EvaluationLayout | None,
 ) -> tuple[
     tuple[jnp.ndarray, ...],
     tuple[_PointMass | None, ...],
@@ -650,6 +439,7 @@ def _solver_step_dynamics(
     batch_size = densities[0].shape[0]
     points = tuple(carry.point_mass for carry in state)
     row_hazards_list: list[_RowHazards] = []
+    midpoint = grid.context.clock(t, step_size)
 
     for source_index, row in enumerate(solver_matrix):
         track_density = source_index not in config.empty_density_states
@@ -667,34 +457,32 @@ def _solver_step_dynamics(
 
             # Keep trace-time grid validation and the threshold sample used
             # by point masses even when the state has no continuous mass.
-            density_hazard = _integrated_density_hazard(
+            rate = _evaluate_grid(
                 fn,
-                t,
-                duration_mid,
-                step_size,
+                midpoint,
+                grid,
                 intensity_kwargs,
                 batch_size,
-                intensity_layout,
-                config.intensity_limit,
+                "Intensity output",
                 uniform=uniform,
             )
+            density_hazard = jnp.maximum(step_size * rate, 0.0)
             if config.progressive and track_density:
-                density_hazard = density_hazard[:, :density.shape[-1]]
+                density_hazard = density_hazard[:, : density.shape[-1]]
             if track_density:
                 density_total = density_total + density_hazard
             density_hazards.append((target_index, density_hazard))
 
             if point is not None:
-                point_hazard = _integrated_point_hazard(
+                point_rate = _evaluate_intensity_at_point(
                     fn,
-                    t,
-                    point.d_0,
-                    step_size,
+                    midpoint,
+                    point.d_0 + midpoint,
                     intensity_kwargs,
-                    config.intensity_limit,
-                    _threshold_value(density_hazard, intensity_layout),
-                    source_index,
+                    grid.point(source_index),
+                    grid.threshold(rate),
                 )
+                point_hazard = jnp.maximum(step_size * point_rate, 0.0)
                 point_total = point_total + point_hazard
                 point_hazards.append((target_index, point_hazard))
 
@@ -875,11 +663,10 @@ class _MidpointCashflowInputs(NamedTuple):
     hazards: tuple[_RowHazards, ...]
     transfers: _SameStepTransfers
     time: jnp.ndarray
-    durations: jnp.ndarray
+    sampling: SamplingPlan
     step_size: float
     fields: FieldRuntime
     template: jnp.ndarray
-    payment_layout: _EvaluationLayout | None
     config: _DurationConfig
     incoming_states: frozenset[int]
 
@@ -892,14 +679,14 @@ def _state_rate_contribution(
     hazards = step.hazards[state_index]
     density = step.densities[state_index]
     point = step.points[state_index]
-    payment = _call_payment(
+    grid = step.sampling.payment
+    payment = _evaluate_grid(
         attachment.payment,
         step.time,
-        step.durations,
+        grid,
         step.fields,
-        (step.template.shape[0], step.durations.shape[-1]),
-        step.payment_layout,
-        duration_limit=step.config.payment_limit,
+        step.template.shape[0],
+        "Payment output",
         uniform=state_index in step.config.uniform_states,
     )
     if step.config.progressive:
@@ -917,9 +704,8 @@ def _state_rate_contribution(
             step.time,
             point.d_0 + step.time,
             step.fields,
-            step.config.payment_limit,
-            _threshold_value(payment, step.payment_layout),
-            context_key=("source", state_index),
+            grid.point(state_index),
+            grid.threshold(payment),
         )
         point_midpoint = point.initial_value * jnp.exp(
             point.log_survival - 0.5 * hazards.point_total
@@ -927,15 +713,16 @@ def _state_rate_contribution(
         contribution = contribution + (step.step_size * point_midpoint * point_payment)
     if state_index in step.incoming_states:
         same_step_inflow = step.transfers.survived_inflow[state_index]
+        arrival = step.sampling.arrival(state_index)
         same_step_payment = (
             _evaluate_intensity_at_point(
                 attachment.payment,
                 step.time,
-                jnp.full_like(step.template, 0.5 * step.step_size),
+                jnp.full_like(step.template, arrival.fixed_duration(step.step_size)),
                 step.fields,
-                context_key=("inflow", state_index),
+                arrival,
             )
-            if step.config.payment_limit is None
+            if arrival.kind == "arrival"
             else payment[:, 0]
         )
         contribution = contribution + (
@@ -953,14 +740,14 @@ def _transition_lump_contribution(
     density = step.densities[source_index]
     point = step.points[source_index]
     hazard_slot = attachment.hazard_slot
-    payment = _call_payment(
+    grid = step.sampling.payment
+    payment = _evaluate_grid(
         attachment.payment,
         step.time,
-        step.durations,
+        grid,
         step.fields,
-        (step.template.shape[0], step.durations.shape[-1]),
-        step.payment_layout,
-        duration_limit=step.config.payment_limit,
+        step.template.shape[0],
+        "Payment output",
         uniform=source_index in step.config.uniform_states,
     )
     if step.config.progressive:
@@ -979,23 +766,22 @@ def _transition_lump_contribution(
             step.time,
             point.d_0 + step.time,
             step.fields,
-            step.config.payment_limit,
-            _threshold_value(payment, step.payment_layout),
-            context_key=("source", source_index),
+            grid.point(source_index),
+            grid.threshold(payment),
         )
         contribution = contribution + (
             point.value * point_hazard * hazards.point_transfer_factor * point_payment
         )
     if source_index in step.incoming_states:
         chained_exit = step.transfers.chained_by_source[source_index][hazard_slot]
+        chained = step.sampling.chained(source_index)
         chained_payment = _evaluate_intensity_at_point(
             attachment.payment,
             step.time,
-            jnp.zeros_like(step.template),
+            jnp.full_like(step.template, chained.fixed_duration(step.step_size)),
             step.fields,
-            step.config.payment_limit,
-            _threshold_value(payment, step.payment_layout),
-            context_key=("chained", source_index),
+            chained,
+            grid.threshold(payment),
         )
         contribution = contribution + chained_exit * chained_payment
     return contribution
@@ -1007,16 +793,13 @@ def _compute_cashflow_step(
     row_hazards: tuple[_RowHazards, ...],
     same_step_transfers: _SameStepTransfers,
     t: jnp.ndarray,
-    duration_mid: jnp.ndarray,
-    duration_left: jnp.ndarray,
+    sampling: SamplingPlan,
     step_size: float,
     intensity_kwargs: FieldRuntime,
     cashflow_components: CashflowComponentSpecs,
     scheduled_events: ResolvedScheduledEvents,
     duration_events: ResolvedDurationEvents,
     config: _DurationConfig,
-    payment_mid_layout: _EvaluationLayout | None,
-    payment_left_layout: _EvaluationLayout | None,
 ) -> StepAggregation:
     template = densities[0][:, 0]
     batch_size = template.shape[0]
@@ -1026,7 +809,7 @@ def _compute_cashflow_step(
     event_by_component = _zero_leaves(len(cashflow_components), template)
     event_by_state = _zero_leaves(len(densities), template)
     event_by_kind = _zero_leaves(4, template)
-    t_mid = t + 0.5 * step_size
+    t_mid = sampling.payment.context.clock(t, step_size)
     n_steps = config.n_steps
     midpoint = _MidpointCashflowInputs(
         densities=densities,
@@ -1034,11 +817,10 @@ def _compute_cashflow_step(
         hazards=row_hazards,
         transfers=same_step_transfers,
         time=t_mid,
-        durations=duration_mid,
+        sampling=sampling,
         step_size=step_size,
         fields=intensity_kwargs,
         template=template,
-        payment_layout=payment_mid_layout,
         config=config,
         incoming_states=_incoming_state_indices(row_hazards),
     )
@@ -1130,15 +912,13 @@ def _compute_cashflow_step(
                 if attachment.task_id >= 0 and attachment.task_id in core_values:
                     contribution = core_values[attachment.task_id]
                 else:
-                    payment = _call_payment(
+                    payment = _evaluate_grid(
                         payment_fn,
                         t,
-                        duration_left,
+                        sampling.event,
                         intensity_kwargs,
-                        (batch_size, duration_left.shape[-1]),
-                        payment_left_layout,
-                        phase="left",
-                        duration_limit=config.payment_limit,
+                        batch_size,
+                        "Payment output",
                         uniform=state_index in config.uniform_states,
                     )
                     contribution = jnp.zeros_like(template)
@@ -1154,10 +934,8 @@ def _compute_cashflow_step(
                             t,
                             point.d_0 + t,
                             intensity_kwargs,
-                            config.payment_limit,
-                            _threshold_value(payment, payment_left_layout),
-                            context_key=("source", state_index),
-                            phase="left",
+                            sampling.event.point(state_index),
+                            sampling.event.threshold(payment),
                         )
                         contribution = contribution + (
                             event_weight * point.value * point_payment
@@ -1217,14 +995,7 @@ def _compute_cashflow_step(
                         t,
                         effective_at_duration,
                         intensity_kwargs,
-                        config.payment_limit,
-                        context_key=(
-                            "duration_event",
-                            target.task_id,
-                            component_index,
-                            state_index,
-                        ),
-                        phase="left",
+                        sampling.target(state_index, target.task_id),
                     )
                     contribution = jnp.zeros_like(template)
                     if state_index not in config.empty_density_states:
@@ -1394,7 +1165,7 @@ def _evaluate_weight(
     t: jnp.ndarray,
     intensity_kwargs: FieldRuntime,
     template: jnp.ndarray,
-    phase: str,
+    phase: Phase,
     *,
     label: str = "Cashflow view weight",
 ) -> jnp.ndarray:
@@ -1402,7 +1173,7 @@ def _evaluate_weight(
         return jnp.ones_like(template)
     try:
         value = (
-            weight(t, **intensity_kwargs.resolve(("time", phase), t))
+            weight(t, **intensity_kwargs.resolve(Context("time", phase), t))
             if callable(weight)
             else weight
         )
@@ -1476,6 +1247,8 @@ def _zero_view_values(
 def _shard_batch_array(
     value: jnp.ndarray,
     device_count: int,
+    *,
+    edge: bool = False,
 ) -> tuple[jnp.ndarray, int]:
     batch_size = value.shape[0]
     remainder = batch_size % device_count
@@ -1483,7 +1256,7 @@ def _shard_batch_array(
     if padding:
         pad_width = [(0, 0)] * value.ndim
         pad_width[0] = (0, padding)
-        value = jnp.pad(value, tuple(pad_width))
+        value = jnp.pad(value, tuple(pad_width), mode="edge" if edge else "constant")
     per_device = (batch_size + padding) // device_count
     return value.reshape((device_count, per_device) + value.shape[1:]), batch_size
 
@@ -1614,9 +1387,7 @@ def _plan_uniform_densities(
     solver_matrix: Sequence[Sequence[Intensity | None]],
     cashflow_components: CashflowComponentSpecs,
     config: _DurationConfig,
-    intensity_grid: _GridContext,
-    payment_mid_grid: _GridContext,
-    payment_left_grid: _GridContext,
+    sampling: SamplingPlan,
     new_fields: Callable[[], FieldRuntime],
     step_size: float,
 ) -> tuple[
@@ -1633,35 +1404,32 @@ def _plan_uniform_densities(
     if not candidates:
         return frozenset(), None
 
-    calls: list[tuple[int, Intensity, _GridContext]] = [
-        (i, fn, intensity_grid)
+    # A group can span candidate and noncandidate states. Trace all grid
+    # consumers together so each group and field sees one shared context.
+    calls: list[tuple[int, Intensity, GridSamples]] = [
+        (i, fn, sampling.intensity)
         for i, row in enumerate(solver_matrix)
-        if i in candidates
         for fn in row
         if fn is not None
     ]
     for component in cashflow_components:
         if isinstance(component, (StateRateSpec, ScheduledEventSpec)):
             grid = (
-                payment_left_grid
+                sampling.event
                 if isinstance(component, ScheduledEventSpec)
-                else payment_mid_grid
+                else sampling.payment
             )
             calls.extend(
                 (payment.state_index, payment.payment, grid)
                 for payment in component.payments
-                if payment.state_index in candidates
             )
         elif isinstance(component, TransitionLumpSpec):
             calls.extend(
-                (payment.source_index, payment.payment, payment_mid_grid)
+                (payment.source_index, payment.payment, sampling.payment)
                 for payment in component.payments
-                if payment.source_index in candidates
             )
 
-    state_calls = tuple(
-        (i, _grid_output_key(fn, grid.phase, grid.limit)) for i, fn, grid in calls
-    )
+    state_calls = tuple((i, _grid_output_key(fn, grid)) for i, fn, grid in calls)
     grid_calls = {
         key: (fn, grid)
         for (_, key), (_, fn, grid) in zip(state_calls, calls, strict=True)
@@ -1672,15 +1440,12 @@ def _plan_uniform_densities(
     def samples(t: jnp.ndarray) -> tuple[jnp.ndarray, ...]:
         fields = new_fields()
         result: list[jnp.ndarray] = []
-        for fn, (durations, layout, phase, limit) in grid_calls.values():
-            sample_t = t + 0.5 * step_size if phase == "mid" else t
-            values, _ = _grid_callable_output(
-                fn, sample_t, durations, fields, layout, phase, limit
-            )
-            result.append(values)
+        for fn, grid in grid_calls.values():
+            sample_t = grid.context.clock(t, step_size)
+            result.append(fields.evaluate(fn, grid.context, sample_t, grid.durations))
         return tuple(result)
 
-    time_shape = jax.ShapeDtypeStruct((), intensity_grid.durations.dtype)
+    time_shape = jax.ShapeDtypeStruct((), sampling.intensity.durations.dtype)
     flags = _uniform_grid_outputs(samples, time_shape)
     uniform = dict(zip(grid_calls, flags, strict=True))
     for state_index, key in state_calls:
@@ -1837,23 +1602,13 @@ def _midpoint_impl(
         )
     config = duration_config
     n_steps = config.n_steps
-    intensity_layout = _evaluation_layout(
-        config,
+    sampling = SamplingPlan.build(
+        duration_mid,
+        duration_left,
         step_size,
-        0.5,
         config.intensity_limit,
-    )
-    payment_mid_layout = _evaluation_layout(
-        config,
-        step_size,
-        0.5,
         config.payment_limit,
-    )
-    payment_left_layout = _evaluation_layout(
-        config,
-        step_size,
-        0.0,
-        config.payment_limit,
+        config.probability_limit,
     )
     n_records = n_steps // record_every
     has_cashflows = bool(cashflow_components)
@@ -1861,67 +1616,39 @@ def _midpoint_impl(
     initial_interval_totals = _zero_view_values(cashflow_views, value_template)
     initial_terminal_totals = _zero_view_values(cashflow_views, value_template)
     input_fields = field_graph.input_only(intensity_kwargs)
-    grid_fields: dict[object, dict[str, Any]] = {}
-    grid_durations: dict[object, jnp.ndarray] = {}
+    grid_fields: dict[Context, dict[str, Any]] = {}
     if any(node.needs_duration and not node.needs_time for node in field_graph.nodes):
-        prepared_layouts: dict[
-            tuple[str, _EvaluationLayout | None],
-            tuple[jnp.ndarray, dict[str, Any]],
-        ] = {}
-        grid_contexts: list[
-            tuple[tuple[str, str, float | None], jnp.ndarray, _EvaluationLayout | None]
-        ] = []
+        grids: list[GridSamples] = []
         if any(fn is not None for row in solver_matrix for fn in row):
-            grid_contexts.append(
-                (
-                    ("grid", "mid", config.intensity_limit),
-                    duration_mid,
-                    intensity_layout,
-                )
-            )
+            grids.append(sampling.intensity)
         if any(
             isinstance(component, (StateRateSpec, TransitionLumpSpec))
             and component.payments
             for component in cashflow_components
         ):
-            grid_contexts.append(
-                (
-                    ("grid", "mid", config.payment_limit),
-                    duration_mid,
-                    payment_mid_layout,
-                )
-            )
+            grids.append(sampling.payment)
         if any(
             isinstance(component, ScheduledEventSpec) and component.payments
             for component in cashflow_components
         ):
-            grid_contexts.append(
-                (
-                    ("grid", "left", config.payment_limit),
-                    duration_left,
-                    payment_left_layout,
+            grids.append(sampling.event)
+        for grid in grids:
+            # Two distinct point cutoffs can leave the grid unchanged.
+            if (
+                grid is sampling.payment
+                and grid.layout == sampling.intensity.layout
+                and sampling.intensity.context in grid_fields
+            ):
+                grid_fields[grid.context] = grid_fields[sampling.intensity.context]
+            else:
+                grid_fields[grid.context] = field_graph.duration_only(
+                    input_fields, grid.durations
                 )
-            )
-        for key, d, layout in grid_contexts:
-            if key not in grid_fields:
-                phase = key[1]
-                layout_key = (phase, layout)
-                if layout_key not in prepared_layouts:
-                    sampled = _sampled_grid(d, layout)
-                    prepared_layouts[layout_key] = (
-                        sampled,
-                        field_graph.duration_only(input_fields, sampled),
-                    )
-                sampled, resolved = prepared_layouts[layout_key]
-                grid_durations[key] = sampled
-                grid_fields[key] = resolved
 
     def new_fields(
         grid_outputs: Mapping[object, jnp.ndarray] | None = None,
     ) -> FieldRuntime:
-        return FieldRuntime(
-            field_graph, input_fields, grid_fields, grid_durations, grid_outputs
-        )
+        return FieldRuntime(field_graph, input_fields, grid_fields, grid_outputs)
 
     evaluate_grid = None
     if config.allow_uniform_states:
@@ -1929,11 +1656,7 @@ def _midpoint_impl(
             solver_matrix,
             cashflow_components,
             config,
-            _GridContext(duration_mid, intensity_layout, "mid", config.intensity_limit),
-            _GridContext(duration_mid, payment_mid_layout, "mid", config.payment_limit),
-            _GridContext(
-                duration_left, payment_left_layout, "left", config.payment_limit
-            ),
+            sampling,
             new_fields,
             step_size,
         )
@@ -1995,26 +1718,22 @@ def _midpoint_impl(
             dynamics = _solver_step_dynamics(
                 step_state,
                 current_t,
-                duration_mid,
+                sampling.intensity,
                 step_size,
                 solver_matrix,
                 fields,
                 config,
-                intensity_layout,
             )
             aggregation = _compute_cashflow_step(
                 *dynamics,
                 current_t,
-                duration_mid,
-                duration_left,
+                sampling,
                 step_size,
                 fields,
                 cashflow_components,
                 scheduled_events,
                 duration_components,
                 config,
-                payment_mid_layout,
-                payment_left_layout,
             )
             step_cashflows = _compute_cashflow_views(
                 aggregation.by_component,
