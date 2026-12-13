@@ -9,7 +9,15 @@ import pytest
 
 import jact
 from jact import cashflows as cf
-from jact._planning import prepare_solve
+from jact import probability as pr
+from jact._cashflow_ir import (
+    ComponentSource,
+    ComponentSumSource,
+    KindSource,
+    StateSource,
+    TotalSource,
+)
+from jact._planning import PointSource, prepare_solve
 from jact.solver import scan_variant
 
 
@@ -89,6 +97,126 @@ def _example():
         return kw["engine"][:, None] * kw["backend"] + 0.1 * d
 
     return jact.Model(states=("live", "out"), transitions={("live", "out"): hazard})
+
+
+@pytest.mark.parametrize("cutoff,width", [(None, 12), (0.25, 4), (2.0, 12)])
+def test_probability_requirements(cutoff, width):
+    model = _example()
+    initial = model.state_space.initial_distribution(
+        {"out": {"mass": 0.0, "duration": 1.0}, "live": {"mass": 1.0, "duration": 0.0}}
+    )
+
+    def requests(output):
+        plan, _, _ = prepare_solve(
+            model,
+            initial,
+            1,
+            12,
+            probability=output,
+            record_every=3,
+            probability_duration_limit=cutoff,
+            engine=jnp.ones(3),
+            backend=0.1,
+        )
+        return plan.probability_requirements()
+
+    # Equal shapes can represent different quantities. Likewise, the density
+    # key has different meanings in Full and MarginalComponents.
+    vector = ("time", "policy", "state")
+    grid = ("density", (*vector, "duration"), (5, 3, 2, width))
+    continuous = ("continuous_mass", vector, (5, 3, 2))
+    points = {
+        (s,): (PointSource(i), ("time", "policy"), (5, 3))
+        for i, s in enumerate(("live", "out"))
+    }
+    nested = {("point_mass", *k): v for k, v in points.items()}
+    tail = {
+        ("mass",): ("tail_mass", vector, (5, 3, 2)),
+        ("duration",): ("tail_duration", vector, (5, 3, 2)),
+    }
+    full = {("density",): grid, **nested}
+    if cutoff is not None:
+        full.update({("tail", *k): v for k, v in tail.items()})
+
+    for output, expected in (
+        (pr.StateProbability(), {(): ("occupancy", vector, (5, 3, 2))}),
+        (pr.DensityProbability(), {(): continuous}),
+        (pr.Density(), {(): grid}),
+        (pr.PointMass(), points),
+        (pr.MarginalComponents(), {("density",): continuous, **nested}),
+        (pr.Tail(), tail),
+        (pr.Full(), full),
+        (None, {}),
+    ):
+        items = requests(output)
+        assert items is not None and len(items) == len(expected)
+        assert all(r.leaf.emission == "snapshot" and r.record_every == 3 for r in items)
+        assert {
+            r.leaf.path: (r.source, r.axes, r.leaf.shape(4, 3)) for r in items
+        } == expected
+
+    assert requests(lambda state: state[0].density) is None
+
+
+def test_cashflow_requirements():
+    model = _example()
+    unit = cf.StateRate({"live": lambda t, d, **kw: 1.0})
+    payments = model.state_space.cashflows({"income": unit, "expense": unit})
+
+    def weight(t, **kw):
+        return 1 + t
+
+    def requests(**kwargs):
+        plan, _, _ = prepare_solve(
+            model,
+            "live",
+            1,
+            12,
+            record_every=3,
+            engine=jnp.ones(3),
+            backend=0.1,
+            **kwargs,
+        )
+        return plan.cashflow_requirements()
+
+    assert requests() is None
+    assert requests(cashflows=payments, cashflow_views={}) == ()
+    default = requests(cashflows=payments)
+    assert default == requests(cashflows=payments, cashflow_views={"raw": cf.Raw()})
+    views = {
+        "raw": cf.Raw(),
+        "single": cf.Raw("expense", weight=0.0),
+        "net": cf.Group(["expense", "income"], weight=-1.0),
+        "state": cf.ByState(),
+        "kind": cf.ByKind(),
+        "pv": cf.Total(weight=weight, terminal=True),
+    }
+    items = requests(cashflows=payments, cashflow_views=views)
+    assert items is not None
+    expected = {
+        ("raw", "income"): ComponentSource(0),
+        ("raw", "expense"): ComponentSource(1),
+        ("single",): ComponentSource(1),
+        ("net",): ComponentSumSource((1, 0)),
+        ("state", "live"): StateSource(0),
+        ("state", "out"): StateSource(1),
+        ("kind", "state_rate"): KindSource(0),
+        ("kind", "transition_lump"): KindSource(1),
+        ("kind", "scheduled_event"): KindSource(2),
+        ("kind", "duration_event"): KindSource(3),
+        ("pv",): TotalSource(),
+    }
+    assert [r.leaf.path for r in items] == list(expected)
+    for r in items:
+        source = expected[r.leaf.path]
+        assert type(r.source) is type(source) and r.source == source
+        assert r.weight == views[r.leaf.path[0]].weight
+        if r.leaf.path == ("pv",):
+            assert r.axes == ("policy",) and r.record_every is None
+            assert r.leaf.emission == "terminal" and r.leaf.shape(4, 3) == (3,)
+        else:
+            assert r.axes == ("time", "policy") and r.record_every == 3
+            assert r.leaf.emission == "interval" and r.leaf.shape(4, 3) == (4, 3)
 
 
 def test_dispatch_with_covariate_names_and_unsupported_reducers():

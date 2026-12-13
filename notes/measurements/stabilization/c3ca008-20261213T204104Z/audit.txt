@@ -1,0 +1,4 @@
+0.4.38 102 timed cases 330 variant rows 9900 samples, 26 isolated peaks. Max peak-run mass error 5.364418029785156e-07
+0.7.2 102 timed cases 318 variant rows 9540 samples, 26 isolated peaks. Max peak-run mass error 5.364418029785156e-07
+gate misses []
+PASS CPU and CUDA evidence, diagnostic files, profile thresholds, source and wheel IDs, report links and tables, Phase 1 checklist

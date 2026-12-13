@@ -1,0 +1,3 @@
+6f40437b4cbb4c8c4094a11d5683571f2156440257b66452061faa3f99d8c969  src/jact/_planning.py
+7381ea4b9539bedfc1a0c64876949c70001a45553321d34754bfa227ecfbe0bf  tests/test_execution_plan.py
+558eba8ec86eaa6335f43e67ad000d3b2cf76b7531625c85f883e2fe279c65bd  tests/test_pallas_valuation.py

@@ -1,0 +1,14 @@
+dist-3.12
+54c2e131cfa39de19d262426ae953e237a121080bb1baeee46791e4296caaca7 jact-0.1.18-py3-none-any.whl
+c0cdbacab0859139be81352c17fdba23882a4c50218414c428b4612dd8659042 jact-0.1.18.tar.gz
+PASS wheel and sdist match all 28 package files including py.typed and agents/jact/SKILL.md. Verified sdist metadata inputs and exclusions.
+dist-3.10
+cc62dce792c18ecd440730f5c924796296cb78e4fc6105eb7d0a6ca7aa0dd0d0 jact-0.1.18-py3-none-any.whl
+9eadafa0e8c954e0b8e6266b27ec6c286fb33fa0e65cfaf551b57a1cf72883f5 jact-0.1.18.tar.gz
+PASS wheel and sdist match all 28 package files including py.typed and agents/jact/SKILL.md. Verified sdist metadata inputs and exclusions.
+dist
+232fdc6098334170e58bdb41ee369e2b947b8fc02a9563eecdc0e5b84f428f68 jact-0.1.18-py3-none-any.whl
+67e11f0975ee2c5032a3211307e5819c02660aa8f99dd06b624fba5c05152101 jact-0.1.18.tar.gz
+PASS wheel and sdist match all 28 package files including py.typed and agents/jact/SKILL.md. Verified sdist metadata inputs and exclusions.
+PASS 0.4.38 24 pinned requirements and installed package files match
+PASS 0.7.2 26 pinned requirements and installed package files match

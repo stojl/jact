@@ -1,0 +1,30 @@
+Sun Dec 13 20:43:15 UTC 2026
+Linux 5.4.0-211-generic x86_64 GNU/Linux
+Architecture:                       x86_64
+CPU op-mode(s):                     32-bit, 64-bit
+Byte Order:                         Little Endian
+Address sizes:                      46 bits physical, 48 bits virtual
+CPU(s):                             8
+On-line CPU(s) list:                0-7
+Thread(s) per core:                 1
+Core(s) per socket:                 8
+Socket(s):                          1
+NUMA node(s):                       1
+Vendor ID:                          GenuineIntel
+CPU family:                         6
+Model:                              106
+Model name:                         Intel(R) Xeon(R) Gold 5315Y CPU @ 3.20GHz
+Stepping:                           6
+CPU MHz:                            3201.383
+BogoMIPS:                           6402.30
+Hypervisor vendor:                  Xen
+Virtualization type:                full
+L1d cache:                          384 KiB
+L1i cache:                          256 KiB
+L2 cache:                           10 MiB
+L3 cache:                           96 MiB
+NUMA node0 CPU(s):                  0-7
+name, pci.bus_id, compute_cap, memory.total [MiB], driver_version, power.limit [W]
+NVIDIA RTX A4000, 00000000:00:05.0, 8.6, 16376 MiB, 535.183.01, 140.00 W
+uv 0.13.15 (x86_64-unknown-linux-gnu)
+v26.14.0

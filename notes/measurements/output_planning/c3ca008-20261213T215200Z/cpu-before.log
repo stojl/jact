@@ -1,0 +1,60 @@
+........................................................................ [ 11%]
+........................................................................ [ 22%]
+.......................ssssssssssss..................................... [ 33%]
+..................................................sssssssssss......sss.. [ 44%]
+s..s......ssssss..ssssssss..s................ssssssss....ss....sssssssss [ 55%]
+ssssssssssssssssssssss..sssssssssss..s..sssss........ssss....ss..s..s..s [ 67%]
+..ssssss..ssss.......sssssss.s........sssssss.s......................... [ 78%]
+........................................................................ [ 89%]
+...................................................................      [100%]
+=========================== short test summary info ============================
+SKIPPED [9] tests/test_gpu_precision.py:20: requires CUDA and x64
+SKIPPED [1] tests/test_gpu_precision.py:94: requires CUDA and x64
+SKIPPED [1] tests/test_gpu_precision.py:114: requires CUDA and x64
+SKIPPED [1] tests/test_gpu_precision.py:126: requires CUDA and x64
+SKIPPED [11] tests/test_pallas.py:79: requires CUDA
+SKIPPED [3] tests/test_pallas.py:136: requires CUDA
+SKIPPED [1] tests/test_pallas.py:172: requires CUDA
+SKIPPED [1] tests/test_pallas.py:214: requires CUDA
+SKIPPED [3] tests/test_pallas.py:244: requires CUDA
+SKIPPED [1] tests/test_pallas.py:253: requires CUDA
+SKIPPED [1] tests/test_pallas.py:288: requires CUDA
+SKIPPED [1] tests/test_pallas.py:300: requires CUDA
+SKIPPED [1] tests/test_pallas.py:347: requires CUDA
+SKIPPED [3] tests/test_pallas.py:376: requires CUDA
+SKIPPED [4] tests/test_pallas.py:414: requires CUDA
+SKIPPED [1] tests/test_pallas.py:458: requires CUDA
+SKIPPED [8] tests/test_pallas.py:484: requires CUDA
+SKIPPED [2] tests/test_pallas.py:511: requires CUDA
+SKIPPED [2] tests/test_pallas.py:616: requires CUDA
+SKIPPED [2] tests/test_pallas.py:622: requires CUDA
+SKIPPED [6] tests/test_pallas.py:642: requires CUDA
+SKIPPED [6] tests/test_pallas.py:678: requires CUDA
+SKIPPED [2] tests/test_pallas.py:703: requires CUDA
+SKIPPED [11] tests/test_pallas.py:762: requires CUDA
+SKIPPED [1] tests/test_pallas.py:805: requires CUDA
+SKIPPED [1] tests/test_pallas.py:842: requires CUDA
+SKIPPED [1] tests/test_pallas.py:864: requires CUDA
+SKIPPED [1] tests/test_pallas.py:903: requires CUDA
+SKIPPED [1] tests/test_pallas.py:930: requires CUDA
+SKIPPED [1] tests/test_pallas.py:953: requires CUDA
+SKIPPED [3] tests/test_pallas.py:965: requires CUDA
+SKIPPED [2] tests/test_pallas.py:1001: requires CUDA
+SKIPPED [2] tests/test_pallas.py:1025: requires CUDA
+SKIPPED [1] tests/test_pallas.py:1050: requires CUDA
+SKIPPED [1] tests/test_pallas.py:1094: requires CUDA
+SKIPPED [2] tests/test_pallas.py:1121: requires CUDA
+SKIPPED [2] tests/test_pallas.py:1136: requires CUDA
+SKIPPED [4] tests/test_pallas.py:1157: requires CUDA
+SKIPPED [2] tests/test_pallas.py:1195: requires CUDA
+SKIPPED [1] tests/test_pallas.py:1220: requires CUDA
+SKIPPED [1] tests/test_pallas.py:1250: requires CUDA
+SKIPPED [1] tests/test_pallas.py:1267: requires CUDA
+SKIPPED [1] tests/test_pallas.py:1293: requires CUDA
+SKIPPED [1] tests/test_pallas.py:1329: requires CUDA
+SKIPPED [4] tests/test_pallas.py:1345: requires CUDA
+SKIPPED [2] tests/test_pallas_sharding.py:64: requires multiple CPU devices and a tested Pallas interpreter
+SKIPPED [2] tests/test_pallas_sharding.py:86: requires CUDA
+SKIPPED [14] tests/test_pallas_valuation.py:201: requires CUDA
+SKIPPED [2] tests/test_pallas_valuation.py:258: requires CUDA
+507 passed, 136 skipped in 214.04s (0:03:34)

@@ -1,0 +1,24 @@
+parent-0.4.38-1.jsonl 10
+parent-0.4.38-2.jsonl 10
+current-0.4.38-1.jsonl 10
+current-0.4.38-2.jsonl 10
+NoneType parent 144 145 current 165 128 p25–75 us [136 154] [123 166] temp bytes {38532} triton {2}
+StateProbability parent 142 175 current 163 156 p25–75 us [142 177] [141 166] temp bytes {42244} triton {2}
+DensityProbability parent 116 142 current 148 181 p25–75 us [117 144] [149 183] temp bytes {42244} triton {2}
+Density parent 134 181 current 136 205 p25–75 us [131 181] [136 205] temp bytes {439940} triton {1}
+PointMass parent 135 178 current 153 176 p25–75 us [134 178] [153 179] temp bytes {38916} triton {2}
+MarginalComponents parent 146 188 current 207 203 p25–75 us [146 188] [194 224] temp bytes {45572} triton {2}
+Tail parent 182 225 current 198 211 p25–75 us [181 226] [190 215] temp bytes {7144} triton {1}
+Full parent 232 224 current 243 217 p25–75 us [223 236] [216 244] temp bytes {162792} triton {1}
+parent-0.7.2-1.jsonl 10
+parent-0.7.2-2.jsonl 10
+current-0.7.2-1.jsonl 10
+current-0.7.2-2.jsonl 10
+NoneType parent 139 125 current 135 130 p25–75 us [121 147] [125 161] temp bytes {39428} triton {2}
+StateProbability parent 115 112 current 124 162 p25–75 us [101 128] [114 162] temp bytes {43268} triton {2}
+DensityProbability parent 142 143 current 162 132 p25–75 us [126 153] [132 165] temp bytes {43268} triton {2}
+Density parent 175 154 current 181 210 p25–75 us [149 181] [181 210] temp bytes {440068} triton {1}
+PointMass parent 109 215 current 154 160 p25–75 us [109 215] [152 164] temp bytes {39940} triton {2}
+MarginalComponents parent 122 189 current 199 192 p25–75 us [122 189] [186 201] temp bytes {46596} triton {2}
+Tail parent 203 241 current 221 189 p25–75 us [193 275] [184 256] temp bytes {360} triton {1}
+Full parent 270 248 current 258 261 p25–75 us [248 350] [244 312] temp bytes {159284} triton {1}

@@ -1,0 +1,23 @@
++ stack=0.7.2
++ source /dev/shm/jact.9VikIFui/cuda-0.7.2/bin/activate
++++ basename /dev/shm/jact.9VikIFui/cuda-0.7.2
++ export JAX_PLATFORMS=cuda,cpu JAX_ENABLE_X64=0
++ JAX_PLATFORMS=cuda,cpu
++ JAX_ENABLE_X64=0
++ python -m pytest -o pythonpath= -q -rs --require-cuda tests/test_pallas.py tests/test_pallas_sharding.py tests/test_execution_plan.py
+........................................................................ [ 30%]
+........................................................................ [ 61%]
+......................................................ss................ [ 92%]
+.................                                                        [100%]
+=========================== short test summary info ============================
+SKIPPED [2] tests/test_pallas_sharding.py:64: requires multiple CPU devices and a tested Pallas interpreter
+231 passed, 2 skipped in 251.00s (0:04:10)
++ JAX_ENABLE_X64=1
++ python -m pytest -o pythonpath= -q --require-cuda tests/test_execution_plan.py tests/test_gpu_precision.py
+...........................................                              [100%]
+43 passed in 37.35s
++ JAX_PLATFORMS=cpu
++ XLA_FLAGS=--xla_force_host_platform_device_count=3
++ python -m pytest -o pythonpath= -q tests/test_pallas_sharding.py -k 'valid_padding or interpreted'
+....                                                                     [100%]
+4 passed, 2 deselected in 4.04s

@@ -7,7 +7,7 @@ import math
 from collections.abc import Mapping, Sequence
 from functools import partial
 from numbers import Integral
-from typing import Any, NamedTuple, TypeAlias, cast
+from typing import Any, Literal, NamedTuple, TypeAlias, cast
 
 import jax
 import jax.numpy as jnp
@@ -15,6 +15,7 @@ import numpy as np
 
 from ._cashflow_ir import (
     CashflowComponentSpecs,
+    CashflowViewSource,
     ComponentSource,
     ComponentSumSource,
     DurationEventSpec,
@@ -134,13 +135,45 @@ class OutputLeaf(NamedTuple):
     """Output axes after batch. Snapshots prepend time zero, streams sum intervals."""
 
     path: tuple[str, ...]
-    emission: str
+    emission: Literal["snapshot", "interval", "terminal"]
     dimensions: tuple[int, ...] = ()
 
     def shape(self, records: int, batch: int) -> tuple[int, ...]:
         if self.emission == "terminal":
             return (batch,)
         return (records + int(self.emission == "snapshot"), batch, *self.dimensions)
+
+
+class PointSource(NamedTuple):
+    """One exact point in reduced state order, including declared zero masses."""
+
+    state_index: int
+
+
+# Continuous mass includes the tail. Density contains only regular cells.
+ProbabilitySource: TypeAlias = (
+    Literal["occupancy", "continuous_mass", "density", "tail_mass", "tail_duration"]
+    | PointSource
+)
+
+
+class OutputRequirement(NamedTuple):
+    """One requested reduction, with a path relative to its result subtree.
+
+    Cashflow sources already encode component selection and grouping.
+    A view weight applies at contribution time, even for terminal output.
+    """
+
+    source: ProbabilitySource | CashflowViewSource
+    leaf: OutputLeaf
+    record_every: int | None
+    weight: Weight | Scalar | None = None
+
+    @property
+    def axes(self) -> tuple[str, ...]:
+        if self.leaf.emission == "terminal":
+            return ("policy",)
+        return ("time", "policy") + ("state", "duration")[: len(self.leaf.dimensions)]
 
 
 class SolverPlan(NamedTuple):
@@ -170,47 +203,80 @@ class SolverPlan(NamedTuple):
     def records(self) -> int:
         return self.config.n_steps // self.record_every
 
-    def probability_leaves(self) -> tuple[OutputLeaf, ...] | None:
-        """A custom reducer determines its own PyTree at trace time."""
+    def probability_requirements(self) -> tuple[OutputRequirement, ...] | None:
+        """An empty tuple disables output. None leaves the full state to JAX."""
         vector = (len(self.rows),)
+
+        def snapshot(
+            source: ProbabilitySource, path: tuple[str, ...] = ()
+        ) -> OutputRequirement:
+            if isinstance(source, PointSource):
+                dimensions: tuple[int, ...] = ()
+            elif source == "density":
+                dimensions = (*vector, self.config.width)
+            else:
+                dimensions = vector
+            return OutputRequirement(
+                source, OutputLeaf(path, "snapshot", dimensions), self.record_every
+            )
+
         if self.output is None:
             return ()
-        if self.output in (StateProbability, DensityProbability):
-            return (OutputLeaf((), "snapshot", vector),)
+        if self.output is StateProbability:
+            return (snapshot("occupancy"),)
+        if self.output is DensityProbability:
+            return (snapshot("continuous_mass"),)
         if self.output is Density:
-            return (OutputLeaf((), "snapshot", (*vector, self.config.width)),)
+            return (snapshot("density"),)
         if self.output not in (Full, MarginalComponents, PointMass, Tail):
             return None
-        leaves: list[OutputLeaf] = []
+        requests: list[OutputRequirement] = []
         if self.output in (Full, MarginalComponents):
-            axes = (*vector, self.config.width) if self.output is Full else vector
-            leaves.append(OutputLeaf(("density",), "snapshot", axes))
+            requests.append(
+                snapshot(
+                    "density" if self.output is Full else "continuous_mass",
+                    ("density",),
+                )
+            )
         if self.output is not Tail:
             prefix = () if self.output is PointMass else ("point_mass",)
-            leaves.extend(
-                OutputLeaf((*prefix, name), "snapshot")
-                for name, row in zip(self.reduced.reachable_states, self.rows)
+            requests.extend(
+                snapshot(PointSource(i), (*prefix, self.reduced.reachable_states[i]))
+                for i, row in enumerate(self.rows)
                 if row.point_index is not None
             )
         if self.output is Tail or (
             self.output is Full and self.config.probability_limit is not None
         ):
             prefix = () if self.output is Tail else ("tail",)
-            leaves.extend(
-                OutputLeaf((*prefix, name), "snapshot", vector)
-                for name in ("mass", "duration")
-            )
-        return tuple(leaves)
+            requests.append(snapshot("tail_mass", (*prefix, "mass")))
+            requests.append(snapshot("tail_duration", (*prefix, "duration")))
+        return tuple(requests)
 
-    def cashflow_leaves(self) -> tuple[OutputLeaf, ...]:
+    def cashflow_requirements(self) -> tuple[OutputRequirement, ...] | None:
+        """Distinguish absent cashflows (None) from an empty view mapping (())."""
+        if not self.has_cashflows:
+            return None
         return tuple(
-            OutputLeaf(
-                (view.name, key) if view.output == "mapping" else (view.name,),
-                "terminal" if view.terminal else "interval",
+            OutputRequirement(
+                source,
+                OutputLeaf(
+                    (view.name, key) if view.output == "mapping" else (view.name,),
+                    "terminal" if view.terminal else "interval",
+                ),
+                None if view.terminal else self.record_every,
+                view.weight,
             )
             for view in self.views
-            for key in view.leaf_names
+            for key, source in zip(view.leaf_names, view.sources, strict=True)
         )
+
+    def probability_leaves(self) -> tuple[OutputLeaf, ...] | None:
+        requests = self.probability_requirements()
+        return None if requests is None else tuple(r.leaf for r in requests)
+
+    def cashflow_leaves(self) -> tuple[OutputLeaf, ...]:
+        return tuple(r.leaf for r in self.cashflow_requirements() or ())
 
 
 class _SolveInputs(NamedTuple):

@@ -1,0 +1,7 @@
+## perf/gpu-solver-throughput...origin/perf/gpu-solver-throughput
+ M notes/design/execution_roadmap.md
+ M notes/design/gpu_execution_plan.md
+?? notes/design/declarative_query_design.md
+?? notes/design/gpu_stabilization_handoff.md
+?? notes/design/jact_architecture_vision.md
+?? notes/design/roadmap.md

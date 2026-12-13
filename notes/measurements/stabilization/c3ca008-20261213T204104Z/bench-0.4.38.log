@@ -1,0 +1,65 @@
+Sun Dec 13 20:52:30 UTC 2026
+/dev/shm/jact.9VikIFui/cuda-0.4.38/lib/python3.12/site-packages/jact/__init__.py
++ set -euo pipefail
++ export JAX_PLATFORMS=cuda,cpu JAX_ENABLE_X64=0
++ JAX_PLATFORMS=cuda,cpu
++ JAX_ENABLE_X64=0
++ out=/home/paperspace/jact/notes/measurements/stabilization/c3ca008-20261213T204104Z/bench-0.4.38
++ mkdir -p /home/paperspace/jact/notes/measurements/stabilization/c3ca008-20261213T204104Z/bench-0.4.38
++ nvidia-smi
++ python -m pip freeze
++ auto=()
+++ python -c 'import jax; print(jax.__version__, jax.devices()[0].device_kind)'
++ stack='0.4.38 NVIDIA RTX A4000'
++ [[ 0.4.38 NVIDIA RTX A4000 == \0\.\4\.\3\8\ \N\V\I\D\I\A\ \R\T\X\ \A\4\0\0\0 ]]
++ auto=(--verify-auto)
++ for run in 1 2
++ python benchmarks/benchmark_gpu.py --batches 8192 --transfers --verify-auto
++ python benchmarks/benchmark_gpu.py --profiles chain compact --batches 17 1024 8192 --variants pallas --scenarios probability --transfers
++ python benchmarks/benchmark_gpu.py --profiles disability --batches 1024 --scenarios raw events compressed --transfers
++ python benchmarks/benchmark_gpu_fitted.py
++ python benchmarks/benchmark_gpu_fitted.py --batches 1025 --hidden 4 32 --policy-block 256
++ python benchmarks/benchmark_gpu_grouped.py
++ python benchmarks/benchmark_gpu_outputs.py
++ JAX_ENABLE_X64=1
++ python benchmarks/benchmark_gpu_outputs.py
++ python benchmarks/benchmark_gpu_scale.py
++ python benchmarks/benchmark_gpu_fitting.py
++ python benchmarks/benchmark_gpu_reducer.py
++ for run in 1 2
++ python benchmarks/benchmark_gpu.py --batches 8192 --transfers --verify-auto
++ python benchmarks/benchmark_gpu.py --profiles chain compact --batches 17 1024 8192 --variants pallas --scenarios probability --transfers
++ python benchmarks/benchmark_gpu.py --profiles disability --batches 1024 --scenarios raw events compressed --transfers
++ python benchmarks/benchmark_gpu_fitted.py
++ python benchmarks/benchmark_gpu_fitted.py --batches 1025 --hidden 4 32 --policy-block 256
++ python benchmarks/benchmark_gpu_grouped.py
++ python benchmarks/benchmark_gpu_outputs.py
++ JAX_ENABLE_X64=1
++ python benchmarks/benchmark_gpu_outputs.py
++ python benchmarks/benchmark_gpu_scale.py
++ python benchmarks/benchmark_gpu_fitting.py
++ python benchmarks/benchmark_gpu_reducer.py
++ for hidden in 4 20
++ for variant in jax pallas time policy lookahead
++ python benchmarks/benchmark_gpu_grouped.py --hidden 4 --peak jax
++ for variant in jax pallas time policy lookahead
++ python benchmarks/benchmark_gpu_grouped.py --hidden 4 --peak pallas
++ for variant in jax pallas time policy lookahead
++ python benchmarks/benchmark_gpu_grouped.py --hidden 4 --peak time
++ for variant in jax pallas time policy lookahead
++ python benchmarks/benchmark_gpu_grouped.py --hidden 4 --peak policy
++ for variant in jax pallas time policy lookahead
++ python benchmarks/benchmark_gpu_grouped.py --hidden 4 --peak lookahead
++ for hidden in 4 20
++ for variant in jax pallas time policy lookahead
++ python benchmarks/benchmark_gpu_grouped.py --hidden 20 --peak jax
++ for variant in jax pallas time policy lookahead
++ python benchmarks/benchmark_gpu_grouped.py --hidden 20 --peak pallas
++ for variant in jax pallas time policy lookahead
++ python benchmarks/benchmark_gpu_grouped.py --hidden 20 --peak time
++ for variant in jax pallas time policy lookahead
++ python benchmarks/benchmark_gpu_grouped.py --hidden 20 --peak policy
++ for variant in jax pallas time policy lookahead
++ python benchmarks/benchmark_gpu_grouped.py --hidden 20 --peak lookahead
+Sun Dec 13 21:12:23 UTC 2026
+Sun Dec 13 21:13:48 UTC 2026

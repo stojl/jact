@@ -1,0 +1,538 @@
++ version=3.10
++ uv venv --python /dev/shm/jact.9VikIFui/python/cpython-3.10-linux-x86_64-gnu/bin/python3.10 /dev/shm/jact.9VikIFui/cpu-3.10
+Using CPython 3.10.22 interpreter at: /dev/shm/jact.9VikIFui/python/cpython-3.10-linux-x86_64-gnu/bin/python3.10
+Creating virtual environment at: /dev/shm/jact.9VikIFui/cpu-3.10
+Activate with: source /dev/shm/jact.9VikIFui/cpu-3.10/bin/activate
++ python -m pip --python /dev/shm/jact.9VikIFui/cpu-3.10/bin/python install --upgrade pip
+Collecting pip
+  Using cached pip-26.3.1-py3-none-any.whl.metadata (4.6 kB)
+Using cached pip-26.3.1-py3-none-any.whl (2.0 MB)
+Installing collected packages: pip
+Successfully installed pip-26.3.1
++ source /dev/shm/jact.9VikIFui/cpu-3.10/bin/activate
++++ basename /dev/shm/jact.9VikIFui/cpu-3.10
++ python -V
+Python 3.10.22
++ python -m pip install -e '.[dev]' setuptools wheel
+Obtaining file:///home/paperspace/jact
+  Installing build dependencies: started
+  Installing build dependencies: finished with status 'done'
+  Checking if build backend supports build_editable: started
+  Checking if build backend supports build_editable: finished with status 'done'
+  Getting requirements to build editable: started
+  Getting requirements to build editable: finished with status 'done'
+  Preparing editable metadata (pyproject.toml): started
+  Preparing editable metadata (pyproject.toml): finished with status 'done'
+Collecting setuptools
+  Using cached setuptools-84.2.1-py3-none-any.whl.metadata (6.6 kB)
+Collecting wheel
+  Using cached wheel-0.48.0-py3-none-any.whl.metadata (2.3 kB)
+Collecting jax>=0.4 (from jact==0.1.18)
+  Using cached jax-0.6.2-py3-none-any.whl.metadata (13 kB)
+Collecting jaxlib>=0.4 (from jact==0.1.18)
+  Using cached jaxlib-0.6.2-cp310-cp310-manylinux2014_x86_64.whl.metadata (1.3 kB)
+Collecting build>=1.2.0 (from jact==0.1.18)
+  Using cached build-1.6.1-py3-none-any.whl.metadata (5.6 kB)
+Collecting pytest>=7.0 (from jact==0.1.18)
+  Using cached pytest-9.2.0-py3-none-any.whl.metadata (7.9 kB)
+Collecting pyright>=1.1.0 (from jact==0.1.18)
+  Using cached pyright-1.1.414-py3-none-any.whl.metadata (6.9 kB)
+Collecting ruff>=0.4.0 (from jact==0.1.18)
+  Using cached ruff-0.17.7-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl.metadata (20 kB)
+Collecting twine>=5.0.0 (from jact==0.1.18)
+  Using cached twine-7.0.0-py3-none-any.whl.metadata (3.5 kB)
+Collecting packaging>=24.0 (from wheel)
+  Using cached packaging-26.4-py3-none-any.whl.metadata (3.5 kB)
+Collecting pyproject_hooks (from build>=1.2.0->jact==0.1.18)
+  Using cached pyproject_hooks-1.3.3-py3-none-any.whl.metadata (1.3 kB)
+Collecting tomli>=1.1.0 (from build>=1.2.0->jact==0.1.18)
+  Downloading tomli-2.5.0-py3-none-any.whl.metadata (10 kB)
+Collecting ml_dtypes>=0.5.0 (from jax>=0.4->jact==0.1.18)
+  Using cached ml_dtypes-0.7.0-cp310-cp310-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl.metadata (11 kB)
+Collecting numpy>=1.26 (from jax>=0.4->jact==0.1.18)
+  Using cached numpy-2.2.6-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl.metadata (62 kB)
+Collecting opt_einsum (from jax>=0.4->jact==0.1.18)
+  Using cached opt_einsum-3.4.0-py3-none-any.whl.metadata (6.3 kB)
+Collecting scipy>=1.12 (from jax>=0.4->jact==0.1.18)
+  Using cached scipy-1.15.3-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl.metadata (61 kB)
+Collecting nodeenv>=1.6.0 (from pyright>=1.1.0->jact==0.1.18)
+  Using cached nodeenv-1.12.0-py3-none-any.whl.metadata (49 kB)
+Collecting typing-extensions>=4.1 (from pyright>=1.1.0->jact==0.1.18)
+  Using cached typing_extensions-4.16.0-py3-none-any.whl.metadata (3.3 kB)
+Collecting exceptiongroup>=1 (from pytest>=7.0->jact==0.1.18)
+  Downloading exceptiongroup-1.3.2-py3-none-any.whl.metadata (7.1 kB)
+Collecting iniconfig>=2 (from pytest>=7.0->jact==0.1.18)
+  Using cached iniconfig-2.3.1-py3-none-any.whl.metadata (2.8 kB)
+Collecting pluggy<2,>=1.6 (from pytest>=7.0->jact==0.1.18)
+  Using cached pluggy-1.7.0-py3-none-any.whl.metadata (5.0 kB)
+Collecting pygments>=2.15 (from pytest>=7.0->jact==0.1.18)
+  Using cached pygments-2.21.0-py3-none-any.whl.metadata (2.5 kB)
+Collecting readme-renderer>=35.0 (from twine>=5.0.0->jact==0.1.18)
+  Using cached readme_renderer-46.0-py3-none-any.whl.metadata (3.0 kB)
+Collecting requests>=2.20 (from twine>=5.0.0->jact==0.1.18)
+  Using cached requests-2.34.2-py3-none-any.whl.metadata (4.8 kB)
+Collecting requests-toolbelt!=0.9.0,>=0.8.0 (from twine>=5.0.0->jact==0.1.18)
+  Using cached requests_toolbelt-1.0.0-py2.py3-none-any.whl.metadata (14 kB)
+Collecting urllib3>=1.26.0 (from twine>=5.0.0->jact==0.1.18)
+  Using cached urllib3-2.8.0-py3-none-any.whl.metadata (7.4 kB)
+Collecting keyring>=21.2.0 (from twine>=5.0.0->jact==0.1.18)
+  Using cached keyring-25.7.0-py3-none-any.whl.metadata (21 kB)
+Collecting rfc3986>=1.4.0 (from twine>=5.0.0->jact==0.1.18)
+  Using cached rfc3986-2.0.0-py2.py3-none-any.whl.metadata (6.6 kB)
+Collecting rich>=14.3.3 (from twine>=5.0.0->jact==0.1.18)
+  Using cached rich-15.0.0-py3-none-any.whl.metadata (18 kB)
+Collecting id (from twine>=5.0.0->jact==0.1.18)
+  Using cached id-1.6.1-py3-none-any.whl.metadata (5.1 kB)
+Collecting SecretStorage>=3.2 (from keyring>=21.2.0->twine>=5.0.0->jact==0.1.18)
+  Using cached secretstorage-3.5.0-py3-none-any.whl.metadata (4.0 kB)
+Collecting jeepney>=0.4.2 (from keyring>=21.2.0->twine>=5.0.0->jact==0.1.18)
+  Using cached jeepney-0.9.0-py3-none-any.whl.metadata (1.2 kB)
+Collecting importlib_metadata>=4.11.4 (from keyring>=21.2.0->twine>=5.0.0->jact==0.1.18)
+  Downloading importlib_metadata-9.0.1-py3-none-any.whl.metadata (4.5 kB)
+Collecting jaraco.classes (from keyring>=21.2.0->twine>=5.0.0->jact==0.1.18)
+  Using cached jaraco.classes-3.4.0-py3-none-any.whl.metadata (2.6 kB)
+Collecting jaraco.functools (from keyring>=21.2.0->twine>=5.0.0->jact==0.1.18)
+  Using cached jaraco_functools-4.6.0-py3-none-any.whl.metadata (2.9 kB)
+Collecting jaraco.context (from keyring>=21.2.0->twine>=5.0.0->jact==0.1.18)
+  Using cached jaraco_context-6.1.2-py3-none-any.whl.metadata (4.2 kB)
+Collecting zipp>=3.20 (from importlib_metadata>=4.11.4->keyring>=21.2.0->twine>=5.0.0->jact==0.1.18)
+  Downloading zipp-4.1.2-py3-none-any.whl.metadata (3.6 kB)
+Collecting nh3>=0.2.14 (from readme-renderer>=35.0->twine>=5.0.0->jact==0.1.18)
+  Using cached nh3-0.3.8-cp39-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl.metadata (2.0 kB)
+Collecting docutils>=0.21.2 (from readme-renderer>=35.0->twine>=5.0.0->jact==0.1.18)
+  Using cached docutils-0.23.1-py3-none-any.whl.metadata (15 kB)
+Collecting charset_normalizer<4,>=2 (from requests>=2.20->twine>=5.0.0->jact==0.1.18)
+  Downloading charset_normalizer-3.5.3-cp310-cp310-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl.metadata (43 kB)
+Collecting idna<4,>=2.5 (from requests>=2.20->twine>=5.0.0->jact==0.1.18)
+  Using cached idna-3.22-py3-none-any.whl.metadata (7.2 kB)
+Collecting certifi>=2023.5.7 (from requests>=2.20->twine>=5.0.0->jact==0.1.18)
+  Using cached certifi-2026.11.20-py3-none-any.whl.metadata (2.5 kB)
+Collecting markdown-it-py>=2.2.0 (from rich>=14.3.3->twine>=5.0.0->jact==0.1.18)
+  Using cached markdown_it_py-4.3.0-py3-none-any.whl.metadata (7.9 kB)
+Collecting mdurl~=0.1 (from markdown-it-py>=2.2.0->rich>=14.3.3->twine>=5.0.0->jact==0.1.18)
+  Using cached mdurl-0.1.2-py3-none-any.whl.metadata (1.6 kB)
+Collecting cryptography>=2.0 (from SecretStorage>=3.2->keyring>=21.2.0->twine>=5.0.0->jact==0.1.18)
+  Downloading cryptography-51.0.1-cp39-abi3-manylinux_2_28_x86_64.whl.metadata (4.5 kB)
+Collecting cffi>=2.0.0 (from cryptography>=2.0->SecretStorage>=3.2->keyring>=21.2.0->twine>=5.0.0->jact==0.1.18)
+  Downloading cffi-2.1.1-cp310-cp310-manylinux2014_x86_64.manylinux_2_17_x86_64.whl.metadata (2.5 kB)
+Collecting pycparser (from cffi>=2.0.0->cryptography>=2.0->SecretStorage>=3.2->keyring>=21.2.0->twine>=5.0.0->jact==0.1.18)
+  Downloading pycparser-3.11-py3-none-any.whl.metadata (8.2 kB)
+Collecting more-itertools (from jaraco.classes->keyring>=21.2.0->twine>=5.0.0->jact==0.1.18)
+  Downloading more_itertools-11.1.0-py3-none-any.whl.metadata (41 kB)
+Collecting backports.tarfile (from jaraco.context->keyring>=21.2.0->twine>=5.0.0->jact==0.1.18)
+  Downloading backports.tarfile-1.2.0-py3-none-any.whl.metadata (2.0 kB)
+Using cached setuptools-84.2.1-py3-none-any.whl (876 kB)
+Using cached wheel-0.48.0-py3-none-any.whl (33 kB)
+Using cached build-1.6.1-py3-none-any.whl (31 kB)
+Using cached jax-0.6.2-py3-none-any.whl (2.7 MB)
+Using cached jaxlib-0.6.2-cp310-cp310-manylinux2014_x86_64.whl (89.9 MB)
+Using cached ml_dtypes-0.7.0-cp310-cp310-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl (467 kB)
+Using cached numpy-2.2.6-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (16.8 MB)
+Using cached packaging-26.4-py3-none-any.whl (140 kB)
+Using cached pyright-1.1.414-py3-none-any.whl (6.2 MB)
+Using cached nodeenv-1.12.0-py3-none-any.whl (39 kB)
+Using cached pytest-9.2.0-py3-none-any.whl (411 kB)
+Using cached pluggy-1.7.0-py3-none-any.whl (27 kB)
+Downloading exceptiongroup-1.3.2-py3-none-any.whl (16 kB)
+Using cached iniconfig-2.3.1-py3-none-any.whl (7.6 kB)
+Using cached pygments-2.21.0-py3-none-any.whl (1.3 MB)
+Using cached ruff-0.17.7-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl (10.7 MB)
+Using cached scipy-1.15.3-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (37.7 MB)
+Downloading tomli-2.5.0-py3-none-any.whl (14 kB)
+Using cached twine-7.0.0-py3-none-any.whl (43 kB)
+Using cached keyring-25.7.0-py3-none-any.whl (39 kB)
+Downloading importlib_metadata-9.0.1-py3-none-any.whl (27 kB)
+Using cached jeepney-0.9.0-py3-none-any.whl (49 kB)
+Using cached readme_renderer-46.0-py3-none-any.whl (14 kB)
+Using cached docutils-0.23.1-py3-none-any.whl (634 kB)
+Using cached nh3-0.3.8-cp39-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl (837 kB)
+Using cached requests-2.34.2-py3-none-any.whl (73 kB)
+Downloading charset_normalizer-3.5.3-cp310-cp310-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl (263 kB)
+Using cached idna-3.22-py3-none-any.whl (70 kB)
+Using cached urllib3-2.8.0-py3-none-any.whl (135 kB)
+Using cached certifi-2026.11.20-py3-none-any.whl (127 kB)
+Using cached requests_toolbelt-1.0.0-py2.py3-none-any.whl (54 kB)
+Using cached rfc3986-2.0.0-py2.py3-none-any.whl (31 kB)
+Using cached rich-15.0.0-py3-none-any.whl (310 kB)
+Using cached markdown_it_py-4.3.0-py3-none-any.whl (96 kB)
+Using cached mdurl-0.1.2-py3-none-any.whl (10.0 kB)
+Using cached secretstorage-3.5.0-py3-none-any.whl (15 kB)
+Downloading cryptography-51.0.1-cp39-abi3-manylinux_2_28_x86_64.whl (5.0 MB)
+   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 5.0/5.0 MB 158.2 MB/s  0:00:00
+Downloading cffi-2.1.1-cp310-cp310-manylinux2014_x86_64.manylinux_2_17_x86_64.whl (218 kB)
+Using cached typing_extensions-4.16.0-py3-none-any.whl (45 kB)
+Downloading zipp-4.1.2-py3-none-any.whl (10 kB)
+Using cached id-1.6.1-py3-none-any.whl (14 kB)
+Using cached jaraco.classes-3.4.0-py3-none-any.whl (6.8 kB)
+Using cached jaraco_context-6.1.2-py3-none-any.whl (7.9 kB)
+Downloading backports.tarfile-1.2.0-py3-none-any.whl (30 kB)
+Using cached jaraco_functools-4.6.0-py3-none-any.whl (11 kB)
+Downloading more_itertools-11.1.0-py3-none-any.whl (72 kB)
+Using cached opt_einsum-3.4.0-py3-none-any.whl (71 kB)
+Downloading pycparser-3.11-py3-none-any.whl (51 kB)
+Using cached pyproject_hooks-1.3.3-py3-none-any.whl (10 kB)
+Building wheels for collected packages: jact
+  Building editable for jact (pyproject.toml): started
+  Building editable for jact (pyproject.toml): finished with status 'done'
+  Created wheel for jact: filename=jact-0.1.18-0.editable-py3-none-any.whl size=10759 sha256=d0e8ca60c783ff3c7001472a8466a535f3c9b835ee4630b524c6c4e6406b2111
+  Stored in directory: /dev/shm/jact.9VikIFui/tmp/pip-ephem-wheel-cache-ixcd186l/wheels/f9/03/19/e470ffc263cb7afb9b7d787db53dad218d04195d7ebfd27460
+Successfully built jact
+Installing collected packages: zipp, urllib3, typing-extensions, tomli, setuptools, ruff, rfc3986, pyproject_hooks, pygments, pycparser, pluggy, packaging, opt_einsum, numpy, nodeenv, nh3, more-itertools, mdurl, jeepney, iniconfig, idna, docutils, charset_normalizer, certifi, backports.tarfile, wheel, scipy, requests, readme-renderer, pyright, ml_dtypes, markdown-it-py, jaraco.functools, jaraco.context, jaraco.classes, importlib_metadata, id, exceptiongroup, cffi, build, rich, requests-toolbelt, pytest, jaxlib, cryptography, SecretStorage, jax, keyring, jact, twine
+
+Successfully installed SecretStorage-3.5.0 backports.tarfile-1.2.0 build-1.6.1 certifi-2026.11.20 cffi-2.1.1 charset_normalizer-3.5.3 cryptography-51.0.1 docutils-0.23.1 exceptiongroup-1.3.2 id-1.6.1 idna-3.22 importlib_metadata-9.0.1 iniconfig-2.3.1 jact-0.1.18 jaraco.classes-3.4.0 jaraco.context-6.1.2 jaraco.functools-4.6.0 jax-0.6.2 jaxlib-0.6.2 jeepney-0.9.0 keyring-25.7.0 markdown-it-py-4.3.0 mdurl-0.1.2 ml_dtypes-0.7.0 more-itertools-11.1.0 nh3-0.3.8 nodeenv-1.12.0 numpy-2.2.6 opt_einsum-3.4.0 packaging-26.4 pluggy-1.7.0 pycparser-3.11 pygments-2.21.0 pyproject_hooks-1.3.3 pyright-1.1.414 pytest-9.2.0 readme-renderer-46.0 requests-2.34.2 requests-toolbelt-1.0.0 rfc3986-2.0.0 rich-15.0.0 ruff-0.17.7 scipy-1.15.3 setuptools-84.2.1 tomli-2.5.0 twine-7.0.0 typing-extensions-4.16.0 urllib3-2.8.0 wheel-0.48.0 zipp-4.1.2
++ python -m pip freeze
++ python -m pip check
+No broken requirements found.
++ flock /dev/shm/jact.9VikIFui/build.lock python -m build --outdir /dev/shm/jact.9VikIFui/dist-3.10
+* Creating isolated environment: venv+pip...
+* Installing packages in isolated environment:
+  - setuptools>=68.0
+  - wheel
+* Getting build dependencies for sdist...
+running egg_info
+writing src/jact.egg-info/PKG-INFO
+writing dependency_links to src/jact.egg-info/dependency_links.txt
+writing entry points to src/jact.egg-info/entry_points.txt
+writing requirements to src/jact.egg-info/requires.txt
+writing top-level names to src/jact.egg-info/top_level.txt
+reading manifest file 'src/jact.egg-info/SOURCES.txt'
+reading manifest template 'MANIFEST.in'
+no previously-included directories found matching 'docs'
+no previously-included directories found matching 'notes'
+no previously-included directories found matching 'archive'
+no previously-included directories found matching 'tools'
+no previously-included directories found matching 'benchmarks'
+no previously-included directories found matching '.claude'
+warning: no previously-included files matching '__pycache__/*' found anywhere in distribution
+warning: no previously-included files matching '*.py[cod]' found anywhere in distribution
+adding license file 'LICENSE'
+writing manifest file 'src/jact.egg-info/SOURCES.txt'
+* Installed build dependency versions:
+  - setuptools==84.2.1
+  - wheel==0.48.0
+* Building sdist...
+running sdist
+running egg_info
+writing src/jact.egg-info/PKG-INFO
+writing dependency_links to src/jact.egg-info/dependency_links.txt
+writing entry points to src/jact.egg-info/entry_points.txt
+writing requirements to src/jact.egg-info/requires.txt
+writing top-level names to src/jact.egg-info/top_level.txt
+reading manifest file 'src/jact.egg-info/SOURCES.txt'
+reading manifest template 'MANIFEST.in'
+no previously-included directories found matching 'docs'
+no previously-included directories found matching 'notes'
+no previously-included directories found matching 'archive'
+no previously-included directories found matching 'tools'
+no previously-included directories found matching 'benchmarks'
+no previously-included directories found matching '.claude'
+warning: no previously-included files matching '__pycache__/*' found anywhere in distribution
+warning: no previously-included files matching '*.py[cod]' found anywhere in distribution
+adding license file 'LICENSE'
+writing manifest file 'src/jact.egg-info/SOURCES.txt'
+running check
+creating jact-0.1.18
+creating jact-0.1.18/src/jact
+creating jact-0.1.18/src/jact.egg-info
+creating jact-0.1.18/src/jact/agents
+creating jact-0.1.18/src/jact/agents/jact
+copying files to jact-0.1.18...
+copying CHANGELOG.md -> jact-0.1.18
+copying LICENSE -> jact-0.1.18
+copying MANIFEST.in -> jact-0.1.18
+copying README.md -> jact-0.1.18
+copying pyproject.toml -> jact-0.1.18
+copying src/jact/__init__.py -> jact-0.1.18/src/jact
+copying src/jact/_cashflow_ir.py -> jact-0.1.18/src/jact
+copying src/jact/_derived.py -> jact-0.1.18/src/jact
+copying src/jact/_field_values.py -> jact-0.1.18/src/jact
+copying src/jact/_gpu_callbacks.py -> jact-0.1.18/src/jact
+copying src/jact/_gpu_compat.py -> jact-0.1.18/src/jact
+copying src/jact/_gpu_resources.py -> jact-0.1.18/src/jact
+copying src/jact/_gpu_sharding.py -> jact-0.1.18/src/jact
+copying src/jact/_pallas.py -> jact-0.1.18/src/jact
+copying src/jact/_physical.py -> jact-0.1.18/src/jact
+copying src/jact/_planning.py -> jact-0.1.18/src/jact
+copying src/jact/_sampling.py -> jact-0.1.18/src/jact
+copying src/jact/_tracing.py -> jact-0.1.18/src/jact
+copying src/jact/cashflows.py -> jact-0.1.18/src/jact
+copying src/jact/experimental.py -> jact-0.1.18/src/jact
+copying src/jact/initial_distribution.py -> jact-0.1.18/src/jact
+copying src/jact/model.py -> jact-0.1.18/src/jact
+copying src/jact/probability.py -> jact-0.1.18/src/jact
+copying src/jact/py.typed -> jact-0.1.18/src/jact
+copying src/jact/result.py -> jact-0.1.18/src/jact
+copying src/jact/solver.py -> jact-0.1.18/src/jact
+copying src/jact/state_space.py -> jact-0.1.18/src/jact
+copying src/jact/typing.py -> jact-0.1.18/src/jact
+copying src/jact/wrappers.py -> jact-0.1.18/src/jact
+copying src/jact.egg-info/PKG-INFO -> jact-0.1.18/src/jact.egg-info
+copying src/jact.egg-info/SOURCES.txt -> jact-0.1.18/src/jact.egg-info
+copying src/jact.egg-info/dependency_links.txt -> jact-0.1.18/src/jact.egg-info
+copying src/jact.egg-info/entry_points.txt -> jact-0.1.18/src/jact.egg-info
+copying src/jact.egg-info/requires.txt -> jact-0.1.18/src/jact.egg-info
+copying src/jact.egg-info/top_level.txt -> jact-0.1.18/src/jact.egg-info
+copying src/jact/agents/__init__.py -> jact-0.1.18/src/jact/agents
+copying src/jact/agents/__main__.py -> jact-0.1.18/src/jact/agents
+copying src/jact/agents/installer.py -> jact-0.1.18/src/jact/agents
+copying src/jact/agents/jact/SKILL.md -> jact-0.1.18/src/jact/agents/jact
+Writing jact-0.1.18/setup.cfg
+Creating tar archive
+removing 'jact-0.1.18' (and everything under it)
+* Building wheel from sdist
+* Creating isolated environment: venv+pip...
+* Installing packages in isolated environment:
+  - setuptools>=68.0
+  - wheel
+* Getting build dependencies for wheel...
+running egg_info
+writing src/jact.egg-info/PKG-INFO
+writing dependency_links to src/jact.egg-info/dependency_links.txt
+writing entry points to src/jact.egg-info/entry_points.txt
+writing requirements to src/jact.egg-info/requires.txt
+writing top-level names to src/jact.egg-info/top_level.txt
+reading manifest file 'src/jact.egg-info/SOURCES.txt'
+reading manifest template 'MANIFEST.in'
+no previously-included directories found matching 'tests'
+no previously-included directories found matching 'docs'
+no previously-included directories found matching 'notes'
+no previously-included directories found matching 'archive'
+no previously-included directories found matching 'tools'
+no previously-included directories found matching 'benchmarks'
+no previously-included directories found matching '.claude'
+warning: no previously-included files matching '__pycache__/*' found anywhere in distribution
+warning: no previously-included files matching '*.py[cod]' found anywhere in distribution
+adding license file 'LICENSE'
+writing manifest file 'src/jact.egg-info/SOURCES.txt'
+* Installed build dependency versions:
+  - setuptools==84.2.1
+  - wheel==0.48.0
+* Building wheel...
+running bdist_wheel
+running build
+running build_py
+creating build/lib/jact
+copying src/jact/wrappers.py -> build/lib/jact
+copying src/jact/typing.py -> build/lib/jact
+copying src/jact/state_space.py -> build/lib/jact
+copying src/jact/solver.py -> build/lib/jact
+copying src/jact/result.py -> build/lib/jact
+copying src/jact/probability.py -> build/lib/jact
+copying src/jact/model.py -> build/lib/jact
+copying src/jact/initial_distribution.py -> build/lib/jact
+copying src/jact/experimental.py -> build/lib/jact
+copying src/jact/cashflows.py -> build/lib/jact
+copying src/jact/_tracing.py -> build/lib/jact
+copying src/jact/_sampling.py -> build/lib/jact
+copying src/jact/_planning.py -> build/lib/jact
+copying src/jact/_physical.py -> build/lib/jact
+copying src/jact/_pallas.py -> build/lib/jact
+copying src/jact/_gpu_sharding.py -> build/lib/jact
+copying src/jact/_gpu_resources.py -> build/lib/jact
+copying src/jact/_gpu_compat.py -> build/lib/jact
+copying src/jact/_gpu_callbacks.py -> build/lib/jact
+copying src/jact/_field_values.py -> build/lib/jact
+copying src/jact/_derived.py -> build/lib/jact
+copying src/jact/_cashflow_ir.py -> build/lib/jact
+copying src/jact/__init__.py -> build/lib/jact
+creating build/lib/jact/agents
+copying src/jact/agents/installer.py -> build/lib/jact/agents
+copying src/jact/agents/__main__.py -> build/lib/jact/agents
+copying src/jact/agents/__init__.py -> build/lib/jact/agents
+copying src/jact/py.typed -> build/lib/jact
+creating build/lib/jact/agents/jact
+copying src/jact/agents/jact/SKILL.md -> build/lib/jact/agents/jact
+installing to build/bdist.linux-x86_64/wheel
+running install
+running install_lib
+creating build/bdist.linux-x86_64/wheel
+creating build/bdist.linux-x86_64/wheel/jact
+copying build/lib/jact/py.typed -> build/bdist.linux-x86_64/wheel/./jact
+creating build/bdist.linux-x86_64/wheel/jact/agents
+creating build/bdist.linux-x86_64/wheel/jact/agents/jact
+copying build/lib/jact/agents/jact/SKILL.md -> build/bdist.linux-x86_64/wheel/./jact/agents/jact
+copying build/lib/jact/agents/__init__.py -> build/bdist.linux-x86_64/wheel/./jact/agents
+copying build/lib/jact/agents/__main__.py -> build/bdist.linux-x86_64/wheel/./jact/agents
+copying build/lib/jact/agents/installer.py -> build/bdist.linux-x86_64/wheel/./jact/agents
+copying build/lib/jact/__init__.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/_cashflow_ir.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/_derived.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/_field_values.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/_gpu_callbacks.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/_gpu_compat.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/_gpu_resources.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/_gpu_sharding.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/_pallas.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/_physical.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/_planning.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/_sampling.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/_tracing.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/cashflows.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/experimental.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/initial_distribution.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/model.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/probability.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/result.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/solver.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/state_space.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/typing.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/wrappers.py -> build/bdist.linux-x86_64/wheel/./jact
+running install_egg_info
+running egg_info
+writing src/jact.egg-info/PKG-INFO
+writing dependency_links to src/jact.egg-info/dependency_links.txt
+writing entry points to src/jact.egg-info/entry_points.txt
+writing requirements to src/jact.egg-info/requires.txt
+writing top-level names to src/jact.egg-info/top_level.txt
+reading manifest file 'src/jact.egg-info/SOURCES.txt'
+reading manifest template 'MANIFEST.in'
+no previously-included directories found matching 'tests'
+no previously-included directories found matching 'docs'
+no previously-included directories found matching 'notes'
+no previously-included directories found matching 'archive'
+no previously-included directories found matching 'tools'
+no previously-included directories found matching 'benchmarks'
+no previously-included directories found matching '.claude'
+warning: no previously-included files matching '__pycache__/*' found anywhere in distribution
+warning: no previously-included files matching '*.py[cod]' found anywhere in distribution
+adding license file 'LICENSE'
+writing manifest file 'src/jact.egg-info/SOURCES.txt'
+Copying src/jact.egg-info to build/bdist.linux-x86_64/wheel/./jact-0.1.18-py3.10.egg-info
+running install_scripts
+creating build/bdist.linux-x86_64/wheel/jact-0.1.18.dist-info/WHEEL
+creating '/dev/shm/jact.9VikIFui/dist-3.10/.tmp-iod2p9me/jact-0.1.18-py3-none-any.whl' and adding 'build/bdist.linux-x86_64/wheel' to it
+adding 'jact/__init__.py'
+adding 'jact/_cashflow_ir.py'
+adding 'jact/_derived.py'
+adding 'jact/_field_values.py'
+adding 'jact/_gpu_callbacks.py'
+adding 'jact/_gpu_compat.py'
+adding 'jact/_gpu_resources.py'
+adding 'jact/_gpu_sharding.py'
+adding 'jact/_pallas.py'
+adding 'jact/_physical.py'
+adding 'jact/_planning.py'
+adding 'jact/_sampling.py'
+adding 'jact/_tracing.py'
+adding 'jact/cashflows.py'
+adding 'jact/experimental.py'
+adding 'jact/initial_distribution.py'
+adding 'jact/model.py'
+adding 'jact/probability.py'
+adding 'jact/py.typed'
+adding 'jact/result.py'
+adding 'jact/solver.py'
+adding 'jact/state_space.py'
+adding 'jact/typing.py'
+adding 'jact/wrappers.py'
+adding 'jact/agents/__init__.py'
+adding 'jact/agents/__main__.py'
+adding 'jact/agents/installer.py'
+adding 'jact/agents/jact/SKILL.md'
+adding 'jact-0.1.18.dist-info/licenses/LICENSE'
+adding 'jact-0.1.18.dist-info/METADATA'
+adding 'jact-0.1.18.dist-info/WHEEL'
+adding 'jact-0.1.18.dist-info/entry_points.txt'
+adding 'jact-0.1.18.dist-info/top_level.txt'
+adding 'jact-0.1.18.dist-info/RECORD'
+removing build/bdist.linux-x86_64/wheel
+Successfully built jact-0.1.18.tar.gz and jact-0.1.18-py3-none-any.whl
++ python -m twine check /dev/shm/jact.9VikIFui/dist-3.10/jact-0.1.18-py3-none-any.whl /dev/shm/jact.9VikIFui/dist-3.10/jact-0.1.18.tar.gz
+Checking /dev/shm/jact.9VikIFui/dist-3.10/jact-0.1.18-py3-none-any.whl: PASSED
+Checking /dev/shm/jact.9VikIFui/dist-3.10/jact-0.1.18.tar.gz: PASSED
++ touch /dev/shm/jact.9VikIFui/built-3.10
++ python tools/check_installed_typing.py --python-version 3.10 /dev/shm/jact.9VikIFui/dist-3.10/jact-0.1.18-py3-none-any.whl
+Processing /dev/shm/jact.9VikIFui/dist-3.10/jact-0.1.18-py3-none-any.whl
+Collecting pyright>=1.1.0
+  Using cached pyright-1.1.414-py3-none-any.whl.metadata (6.9 kB)
+Collecting typing_extensions>=4.0
+  Using cached typing_extensions-4.16.0-py3-none-any.whl.metadata (3.3 kB)
+Collecting jax>=0.4 (from jact==0.1.18)
+  Using cached jax-0.6.2-py3-none-any.whl.metadata (13 kB)
+Collecting jaxlib>=0.4 (from jact==0.1.18)
+  Using cached jaxlib-0.6.2-cp310-cp310-manylinux2014_x86_64.whl.metadata (1.3 kB)
+Collecting nodeenv>=1.6.0 (from pyright>=1.1.0)
+  Using cached nodeenv-1.12.0-py3-none-any.whl.metadata (49 kB)
+Collecting ml_dtypes>=0.5.0 (from jax>=0.4->jact==0.1.18)
+  Using cached ml_dtypes-0.7.0-cp310-cp310-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl.metadata (11 kB)
+Collecting numpy>=1.26 (from jax>=0.4->jact==0.1.18)
+  Using cached numpy-2.2.6-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl.metadata (62 kB)
+Collecting opt_einsum (from jax>=0.4->jact==0.1.18)
+  Using cached opt_einsum-3.4.0-py3-none-any.whl.metadata (6.3 kB)
+Collecting scipy>=1.12 (from jax>=0.4->jact==0.1.18)
+  Using cached scipy-1.15.3-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl.metadata (61 kB)
+Using cached pyright-1.1.414-py3-none-any.whl (6.2 MB)
+Using cached typing_extensions-4.16.0-py3-none-any.whl (45 kB)
+Using cached jax-0.6.2-py3-none-any.whl (2.7 MB)
+Using cached jaxlib-0.6.2-cp310-cp310-manylinux2014_x86_64.whl (89.9 MB)
+Using cached ml_dtypes-0.7.0-cp310-cp310-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl (467 kB)
+Using cached nodeenv-1.12.0-py3-none-any.whl (39 kB)
+Using cached numpy-2.2.6-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (16.8 MB)
+Using cached scipy-1.15.3-cp310-cp310-manylinux_2_17_x86_64.manylinux2014_x86_64.whl (37.7 MB)
+Using cached opt_einsum-3.4.0-py3-none-any.whl (71 kB)
+Installing collected packages: typing_extensions, opt_einsum, numpy, nodeenv, scipy, pyright, ml_dtypes, jaxlib, jax, jact
+
+Successfully installed jact-0.1.18 jax-0.6.2 jaxlib-0.6.2 ml_dtypes-0.7.0 nodeenv-1.12.0 numpy-2.2.6 opt_einsum-3.4.0 pyright-1.1.414 scipy-1.15.3 typing_extensions-4.16.0
+checking installed package: /dev/shm/jact.9VikIFui/tmp/jact-wheel-typing-gviu3okm/venv/lib/python3.10/site-packages/jact/__init__.py
+0 errors, 0 warnings, 0 informations
++ [[ 3.10 == 3.12 ]]
++ JAX_PLATFORMS=cpu
++ python -m pytest -q -rs
+........................................................................ [ 11%]
+........................................................................ [ 23%]
+.......................ssssssssssss..................................... [ 35%]
+..................................................sssssssssss......sss.. [ 47%]
+s..s......ssssss..ssssssss..s................ssssssss....ss....sssssssss [ 59%]
+ssssssssssssssssssssss..sssssssssss..s..sssss........ssss....ss..s..s..s [ 70%]
+..ssssss..ssss.......................................................... [ 82%]
+........................................................................ [ 94%]
+.................................                                        [100%]
+=========================== short test summary info ============================
+SKIPPED [9] tests/test_gpu_precision.py:20: requires CUDA and x64
+SKIPPED [1] tests/test_gpu_precision.py:94: requires CUDA and x64
+SKIPPED [1] tests/test_gpu_precision.py:114: requires CUDA and x64
+SKIPPED [1] tests/test_gpu_precision.py:126: requires CUDA and x64
+SKIPPED [11] tests/test_pallas.py:79: requires CUDA
+SKIPPED [3] tests/test_pallas.py:136: requires CUDA
+SKIPPED [1] tests/test_pallas.py:172: requires CUDA
+SKIPPED [1] tests/test_pallas.py:214: requires CUDA
+SKIPPED [3] tests/test_pallas.py:244: requires CUDA
+SKIPPED [1] tests/test_pallas.py:253: requires CUDA
+SKIPPED [1] tests/test_pallas.py:288: requires CUDA
+SKIPPED [1] tests/test_pallas.py:300: requires CUDA
+SKIPPED [1] tests/test_pallas.py:347: requires CUDA
+SKIPPED [3] tests/test_pallas.py:376: requires CUDA
+SKIPPED [4] tests/test_pallas.py:414: requires CUDA
+SKIPPED [1] tests/test_pallas.py:458: requires CUDA
+SKIPPED [8] tests/test_pallas.py:484: requires CUDA
+SKIPPED [2] tests/test_pallas.py:511: requires CUDA
+SKIPPED [2] tests/test_pallas.py:616: requires CUDA
+SKIPPED [2] tests/test_pallas.py:622: requires CUDA
+SKIPPED [6] tests/test_pallas.py:642: requires CUDA
+SKIPPED [6] tests/test_pallas.py:678: requires CUDA
+SKIPPED [2] tests/test_pallas.py:703: requires CUDA
+SKIPPED [11] tests/test_pallas.py:762: requires CUDA
+SKIPPED [1] tests/test_pallas.py:805: requires CUDA
+SKIPPED [1] tests/test_pallas.py:842: requires CUDA
+SKIPPED [1] tests/test_pallas.py:864: requires CUDA
+SKIPPED [1] tests/test_pallas.py:903: requires CUDA
+SKIPPED [1] tests/test_pallas.py:930: requires CUDA
+SKIPPED [1] tests/test_pallas.py:953: requires CUDA
+SKIPPED [3] tests/test_pallas.py:965: requires CUDA
+SKIPPED [2] tests/test_pallas.py:1001: requires CUDA
+SKIPPED [2] tests/test_pallas.py:1025: requires CUDA
+SKIPPED [1] tests/test_pallas.py:1050: requires CUDA
+SKIPPED [1] tests/test_pallas.py:1094: requires CUDA
+SKIPPED [2] tests/test_pallas.py:1121: requires CUDA
+SKIPPED [2] tests/test_pallas.py:1136: requires CUDA
+SKIPPED [4] tests/test_pallas.py:1157: requires CUDA
+SKIPPED [2] tests/test_pallas.py:1195: requires CUDA
+SKIPPED [1] tests/test_pallas.py:1220: requires CUDA
+SKIPPED [1] tests/test_pallas.py:1250: requires CUDA
+SKIPPED [1] tests/test_pallas.py:1267: requires CUDA
+SKIPPED [1] tests/test_pallas.py:1293: requires CUDA
+SKIPPED [1] tests/test_pallas.py:1329: requires CUDA
+SKIPPED [4] tests/test_pallas.py:1345: requires CUDA
+SKIPPED [2] tests/test_pallas_sharding.py:64: requires multiple CPU devices and a tested Pallas interpreter
+SKIPPED [2] tests/test_pallas_sharding.py:86: requires CUDA
+489 passed, 120 skipped in 182.93s (0:03:02)

@@ -1,6 +1,10 @@
 # Jact execution architecture and feature parity roadmap
 
-**Continue with resource planning, multi-GPU verification and differentiation.**
+Follow the [Jact development roadmap](roadmap.md) for delivery order.
+Stabilize single-GPU execution first, then begin private query and
+contribution planning. This checklist tracks execution coverage and
+evidence. F2–F7 can proceed independently of query planning.
+
 The [callback and scale report](../reflections/callback_execution.md) covers
 shared sampling, fitted inference, precision and the new resource checks.
 The [forward execution report](../reflections/forward_execution.md) covers
@@ -62,7 +66,7 @@ with 8,192 policies and 360 monthly steps. See
 [kernel](../../src/jact/_pallas.py) and
 [callback lowering](../../src/jact/_gpu_callbacks.py).
 
-## Delivery order
+## Execution milestones
 
 | Milestone | Work items | Demonstration |
 |---|---|---|
@@ -74,8 +78,8 @@ with 8,192 policies and 360 monthly steps. See
 | Multicore execution | CPU1–CPU5, deferred | Measure the same solves with explicit workers and tuned policy blocks. |
 | Release readiness | R1–R6, throughout | Publish coverage, measured eligibility and unresolved gaps for each release. |
 
-The milestone order sets priorities. Independent work can start once its
-dependencies are ready. Keep a working reference solver after each merge.
+The table groups execution work by capability. Keep a working reference
+solver after each merge.
 
 ## Architecture
 

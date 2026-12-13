@@ -1,0 +1,142 @@
+* Getting build dependencies for wheel...
+running egg_info
+creating src/jact.egg-info
+writing src/jact.egg-info/PKG-INFO
+writing dependency_links to src/jact.egg-info/dependency_links.txt
+writing entry points to src/jact.egg-info/entry_points.txt
+writing requirements to src/jact.egg-info/requires.txt
+writing top-level names to src/jact.egg-info/top_level.txt
+writing manifest file 'src/jact.egg-info/SOURCES.txt'
+reading manifest file 'src/jact.egg-info/SOURCES.txt'
+reading manifest template 'MANIFEST.in'
+no previously-included directories found matching 'docs'
+no previously-included directories found matching 'notes'
+no previously-included directories found matching 'archive'
+no previously-included directories found matching 'tools'
+no previously-included directories found matching 'benchmarks'
+no previously-included directories found matching '.claude'
+warning: no previously-included files matching '__pycache__/*' found anywhere in distribution
+warning: no previously-included files matching '*.py[cod]' found anywhere in distribution
+adding license file 'LICENSE'
+writing manifest file 'src/jact.egg-info/SOURCES.txt'
+* Building wheel...
+running bdist_wheel
+running build
+running build_py
+creating build/lib/jact
+copying src/jact/wrappers.py -> build/lib/jact
+copying src/jact/typing.py -> build/lib/jact
+copying src/jact/state_space.py -> build/lib/jact
+copying src/jact/solver.py -> build/lib/jact
+copying src/jact/result.py -> build/lib/jact
+copying src/jact/probability.py -> build/lib/jact
+copying src/jact/model.py -> build/lib/jact
+copying src/jact/initial_distribution.py -> build/lib/jact
+copying src/jact/experimental.py -> build/lib/jact
+copying src/jact/cashflows.py -> build/lib/jact
+copying src/jact/_tracing.py -> build/lib/jact
+copying src/jact/_planning.py -> build/lib/jact
+copying src/jact/_physical.py -> build/lib/jact
+copying src/jact/_pallas.py -> build/lib/jact
+copying src/jact/_gpu_compat.py -> build/lib/jact
+copying src/jact/_gpu_callbacks.py -> build/lib/jact
+copying src/jact/_field_values.py -> build/lib/jact
+copying src/jact/_derived.py -> build/lib/jact
+copying src/jact/_cashflow_ir.py -> build/lib/jact
+copying src/jact/__init__.py -> build/lib/jact
+creating build/lib/jact/agents
+copying src/jact/agents/installer.py -> build/lib/jact/agents
+copying src/jact/agents/__main__.py -> build/lib/jact/agents
+copying src/jact/agents/__init__.py -> build/lib/jact/agents
+copying src/jact/py.typed -> build/lib/jact
+creating build/lib/jact/agents/jact
+copying src/jact/agents/jact/SKILL.md -> build/lib/jact/agents/jact
+installing to build/bdist.linux-x86_64/wheel
+running install
+running install_lib
+creating build/bdist.linux-x86_64/wheel
+creating build/bdist.linux-x86_64/wheel/jact
+copying build/lib/jact/py.typed -> build/bdist.linux-x86_64/wheel/./jact
+creating build/bdist.linux-x86_64/wheel/jact/agents
+creating build/bdist.linux-x86_64/wheel/jact/agents/jact
+copying build/lib/jact/agents/jact/SKILL.md -> build/bdist.linux-x86_64/wheel/./jact/agents/jact
+copying build/lib/jact/agents/__init__.py -> build/bdist.linux-x86_64/wheel/./jact/agents
+copying build/lib/jact/agents/__main__.py -> build/bdist.linux-x86_64/wheel/./jact/agents
+copying build/lib/jact/agents/installer.py -> build/bdist.linux-x86_64/wheel/./jact/agents
+copying build/lib/jact/__init__.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/_cashflow_ir.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/_derived.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/_field_values.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/_gpu_callbacks.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/_gpu_compat.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/_pallas.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/_physical.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/_planning.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/_tracing.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/cashflows.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/experimental.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/initial_distribution.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/model.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/probability.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/result.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/solver.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/state_space.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/typing.py -> build/bdist.linux-x86_64/wheel/./jact
+copying build/lib/jact/wrappers.py -> build/bdist.linux-x86_64/wheel/./jact
+running install_egg_info
+running egg_info
+writing src/jact.egg-info/PKG-INFO
+writing dependency_links to src/jact.egg-info/dependency_links.txt
+writing entry points to src/jact.egg-info/entry_points.txt
+writing requirements to src/jact.egg-info/requires.txt
+writing top-level names to src/jact.egg-info/top_level.txt
+reading manifest file 'src/jact.egg-info/SOURCES.txt'
+reading manifest template 'MANIFEST.in'
+no previously-included directories found matching 'docs'
+no previously-included directories found matching 'notes'
+no previously-included directories found matching 'archive'
+no previously-included directories found matching 'tools'
+no previously-included directories found matching 'benchmarks'
+no previously-included directories found matching '.claude'
+warning: no previously-included files matching '__pycache__/*' found anywhere in distribution
+warning: no previously-included files matching '*.py[cod]' found anywhere in distribution
+adding license file 'LICENSE'
+writing manifest file 'src/jact.egg-info/SOURCES.txt'
+Copying src/jact.egg-info to build/bdist.linux-x86_64/wheel/./jact-0.1.18-py3.12.egg-info
+running install_scripts
+creating build/bdist.linux-x86_64/wheel/jact-0.1.18.dist-info/WHEEL
+creating '/dev/shm/jact.9VikIFui/parent/dist/.tmp-fbp_dqfe/jact-0.1.18-py3-none-any.whl' and adding 'build/bdist.linux-x86_64/wheel' to it
+adding 'jact/__init__.py'
+adding 'jact/_cashflow_ir.py'
+adding 'jact/_derived.py'
+adding 'jact/_field_values.py'
+adding 'jact/_gpu_callbacks.py'
+adding 'jact/_gpu_compat.py'
+adding 'jact/_pallas.py'
+adding 'jact/_physical.py'
+adding 'jact/_planning.py'
+adding 'jact/_tracing.py'
+adding 'jact/cashflows.py'
+adding 'jact/experimental.py'
+adding 'jact/initial_distribution.py'
+adding 'jact/model.py'
+adding 'jact/probability.py'
+adding 'jact/py.typed'
+adding 'jact/result.py'
+adding 'jact/solver.py'
+adding 'jact/state_space.py'
+adding 'jact/typing.py'
+adding 'jact/wrappers.py'
+adding 'jact/agents/__init__.py'
+adding 'jact/agents/__main__.py'
+adding 'jact/agents/installer.py'
+adding 'jact/agents/jact/SKILL.md'
+adding 'jact-0.1.18.dist-info/licenses/LICENSE'
+adding 'jact-0.1.18.dist-info/METADATA'
+adding 'jact-0.1.18.dist-info/WHEEL'
+adding 'jact-0.1.18.dist-info/entry_points.txt'
+adding 'jact-0.1.18.dist-info/top_level.txt'
+adding 'jact-0.1.18.dist-info/RECORD'
+removing build/bdist.linux-x86_64/wheel
+Successfully built jact-0.1.18-py3-none-any.whl
+Checking dist/jact-0.1.18-py3-none-any.whl: [32mPASSED[0m
