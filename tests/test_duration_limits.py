@@ -149,7 +149,7 @@ def test_none_and_beyond_sample_limits_preserve_default():
     disabled = model.solve("a", 1, 2, probability=pr.Tail()).probability
     assert set(disabled) == {"mass", "duration"}
     for value in disabled.values():
-        np.testing.assert_array_equal(value, np.zeros((3, 1, 2)))
+        np.testing.assert_array_equal(np.asarray(value), np.zeros((3, 1, 2)))
 
 
 @pytest.mark.parametrize(

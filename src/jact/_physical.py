@@ -8,14 +8,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast
 import jax
 
 from ._cashflow_ir import DurationEventSpec, ScheduledEventSpec
-from .probability import (
-    Density,
-    DensityProbability,
-    Full,
-    MarginalComponents,
-    PointMass,
-    StateProbability,
-)
+from .probability import Density, Full
 
 if TYPE_CHECKING:
     from ._planning import SolverPlan
@@ -105,16 +98,14 @@ class _DurationConfig(NamedTuple):
     uniform_states: frozenset[int] = frozenset()
     pair_steps: bool = False
     progressive: bool = False
+    interval_views: tuple[bool, ...] = ()
 
 
 def storage(plan: SolverPlan) -> _DurationConfig:
     grid = plan.config
-    compact = plan.output in (
-        None,
-        StateProbability,
-        DensityProbability,
-        MarginalComponents,
-        PointMass,
+    requests = plan.probability_requirements()
+    compact = requests is not None and all(
+        r.source not in ("density", "tail_mass", "tail_duration") for r in requests
     )
     empty, marginal = set[int](), set[int]()
     if compact:
@@ -147,4 +138,8 @@ def scan_config(plan: SolverPlan, placement: Placement) -> _DurationConfig:
     # The reference scan uses two cells for a compensated marginal.
     if config.width <= 2:
         config = _DurationConfig(*plan.config)
-    return config._replace(pair_steps=placement.pair, progressive=placement.grow)
+    return config._replace(
+        pair_steps=placement.pair,
+        progressive=placement.grow,
+        interval_views=plan.streamed(),
+    )

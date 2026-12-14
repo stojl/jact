@@ -39,7 +39,14 @@ from ._cashflow_ir import (
 )
 from ._derived import FieldGraph, FieldRuntime
 from ._physical import Placement, _DurationConfig, _local_devices, scan_config
-from ._planning import SolverPlan, _SolveInputs, prepare_solve, seed_point_mass
+from ._planning import (
+    SolverPlan,
+    StateRow,
+    _SolveInputs,
+    payment_samples,
+    prepare_solve,
+    seed_point_mass,
+)
 from ._sampling import Context, GridSamples, Phase, SamplingPlan
 from ._tracing import transformed
 from .cashflows import (
@@ -1235,12 +1242,17 @@ def _compute_cashflow_views(
 
 
 def _zero_view_values(
+    enabled: tuple[bool, ...],
     cashflow_views: PreparedCashflowViews,
     template: jnp.ndarray,
 ) -> CashflowViewValues:
     return tuple(
-        tuple(jnp.zeros_like(template) for _source in view.sources)
-        for view in cashflow_views
+        tuple(
+            jnp.zeros_like(template)
+            for _source in view.sources
+            if active
+        )
+        for view, active in zip(cashflow_views, enabled, strict=True)
     )
 
 
@@ -1340,18 +1352,14 @@ def _unshard_batch_tree(
 
 
 def _add_selected_view_values(
-    left: CashflowViewValues,
-    right: CashflowViewValues,
-    cashflow_views: PreparedCashflowViews,
-    *,
-    terminal: bool,
+    left: CashflowViewValues, right: CashflowViewValues
 ) -> CashflowViewValues:
+    # Empty tuples occupy the slots belonging to the other lifetime.
     return tuple(
-        tuple(
-            left_leaf + right_leaf if view.terminal is terminal else left_leaf
-            for left_leaf, right_leaf in zip(left_values, right_values)
-        )
-        for view, left_values, right_values in zip(cashflow_views, left, right)
+        tuple(a + b for a, b in zip(values, contributions, strict=True))
+        if values
+        else ()
+        for values, contributions in zip(left, right, strict=True)
     )
 
 
@@ -1412,22 +1420,14 @@ def _plan_uniform_densities(
         for fn in row
         if fn is not None
     ]
+    domains = payment_samples(cashflow_components, sampling)
     for component in cashflow_components:
-        if isinstance(component, (StateRateSpec, ScheduledEventSpec)):
-            grid = (
-                sampling.event
-                if isinstance(component, ScheduledEventSpec)
-                else sampling.payment
-            )
-            calls.extend(
-                (payment.state_index, payment.payment, grid)
-                for payment in component.payments
-            )
-        elif isinstance(component, TransitionLumpSpec):
-            calls.extend(
-                (payment.source_index, payment.payment, sampling.payment)
-                for payment in component.payments
-            )
+        if isinstance(component, DurationEventSpec):
+            continue
+        for payment in component.payments:
+            domain = domains[payment.task_id]
+            assert domain.grid is not None
+            calls.append((domain.state, payment.payment, domain.grid))
 
     state_calls = tuple((i, _grid_output_key(fn, grid)) for i, fn, grid in calls)
     grid_calls = {
@@ -1445,7 +1445,9 @@ def _plan_uniform_densities(
             result.append(fields.evaluate(fn, grid.context, sample_t, grid.durations))
         return tuple(result)
 
-    time_shape = jax.ShapeDtypeStruct((), sampling.intensity.durations.dtype)
+    time_shape = jax.ShapeDtypeStruct(
+        (), cast(_DType, sampling.intensity.durations.dtype)
+    )
     flags = _uniform_grid_outputs(samples, time_shape)
     uniform = dict(zip(grid_calls, flags, strict=True))
     for state_index, key in state_calls:
@@ -1613,8 +1615,13 @@ def _midpoint_impl(
     n_records = n_steps // record_every
     has_cashflows = bool(cashflow_components)
     value_template = state_0[0].density[:, 0]
-    initial_interval_totals = _zero_view_values(cashflow_views, value_template)
-    initial_terminal_totals = _zero_view_values(cashflow_views, value_template)
+    interval = config.interval_views or tuple(not v.terminal for v in cashflow_views)
+    initial_interval_totals = _zero_view_values(
+        interval, cashflow_views, value_template
+    )
+    initial_terminal_totals = _zero_view_values(
+        tuple(not flag for flag in interval), cashflow_views, value_template
+    )
     input_fields = field_graph.input_only(intensity_kwargs)
     grid_fields: dict[Context, dict[str, Any]] = {}
     if any(node.needs_duration and not node.needs_time for node in field_graph.nodes):
@@ -1751,14 +1758,10 @@ def _midpoint_impl(
             interval_totals = _add_selected_view_values(
                 interval_totals,
                 step_cashflows,
-                cashflow_views,
-                terminal=False,
             )
             terminal_totals = _add_selected_view_values(
                 terminal_totals,
                 step_cashflows,
-                cashflow_views,
-                terminal=True,
             )
             next_state = _advance_solver_step_from_dynamics(
                 *dynamics,
@@ -1774,8 +1777,8 @@ def _midpoint_impl(
             unroll=2 if config.pair_steps and record_every % 2 == 0 else 1,
         )
         stream_output = tuple(
-            None if view.terminal else values
-            for view, values in zip(cashflow_views, interval_totals)
+            values if stream else None
+            for stream, values in zip(interval, interval_totals, strict=True)
         )
         return (interval_state, terminal_totals), (
             prob_callback(interval_state),
@@ -1876,17 +1879,16 @@ def _split_scalar_and_batch_kwargs(
 
 def _build_initial_carries(
     canonical: _CanonicalDistribution,
-    reachable_states: tuple[str, ...],
+    rows: tuple[StateRow, ...],
     batch_size: int,
-    value_dtype: jnp.dtype,
+    value_dtype: _DType,
     config: _DurationConfig,
 ) -> tuple[StateCarry, ...]:
-    declared_index = {state: index for index, state in enumerate(canonical.states)}
     # All initial continuous densities are zero. Share their immutable buffers
     # across states of the same width, including grids elided during tracing.
     zeros: dict[int, jnp.ndarray] = {}
     state_0: list[StateCarry] = []
-    for state_index, state_name in enumerate(reachable_states):
+    for state_index, row in enumerate(rows):
         if state_index in config.empty_density_states:
             density_width = 1
         elif state_index in config.marginal_states:
@@ -1900,8 +1902,8 @@ def _build_initial_carries(
             )
         density = zeros[density_width]
         point_mass = None
-        if state_name in declared_index:
-            initial_index = declared_index[state_name]
+        if row.point_index is not None:
+            initial_index = row.point_index
             point_mass = seed_point_mass(
                 canonical.masses[initial_index],
                 canonical.durations[initial_index],
@@ -2355,7 +2357,7 @@ def _run_jax(
     config = scan_config(plan, placement)
     initial_state = _build_initial_carries(
         inputs.initial,
-        plan.reduced.reachable_states,
+        plan.rows,
         inputs.batch_size,
         inputs.dtype,
         config,

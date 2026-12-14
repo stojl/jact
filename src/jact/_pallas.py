@@ -3,24 +3,27 @@
 from __future__ import annotations
 
 from functools import partial
+from typing import cast
 
 import jax
 import jax.numpy as jnp
 
 from . import _gpu_callbacks as callbacks
 from . import _gpu_compat as compat
+from ._callback_trace import trace_callbacks
 from ._cashflow_ir import (
-    DurationEventSpec,
-    ScheduledEventSpec,
     StateRateSpec,
     TotalSource,
     TransitionLumpSpec,
-    TransitionPayment,
 )
-from ._derived import FieldRuntime
 from ._gpu_resources import Layout, plan_resources
-from ._physical import storage
-from ._planning import OutputLeaf, SolverPlan, _SolveInputs, seed_point_mass
+from ._planning import (
+    OutputLeaf,
+    PointSource,
+    SolverPlan,
+    _SolveInputs,
+    seed_point_mass,
+)
 from ._sampling import Context, SamplingPlan
 from ._tracing import transformed
 from .initial_distribution import _CanonicalDistribution
@@ -29,22 +32,16 @@ from .probability import (
     DensityProbability,
     Full,
     MarginalComponents,
-    PointMass,
     Tail,
 )
 from .solver import (
     _KIND_DURATION_EVENT,
     _KIND_SCHEDULED_EVENT,
-    _KIND_STATE_RATE,
-    _KIND_TRANSITION_LUMP,
     _add_cashflow_contribution,
     _add_inflow,
-    _broadcast_grid_output,
-    _broadcast_point_output,
     _broadcast_vector_output,
     _compute_duration_events,
     _compute_scheduled_events,
-    _evaluate_weight,
     _point_event_index,
     _SolverResult,
     _source_value,
@@ -52,15 +49,12 @@ from .solver import (
     _survive_density,
     _survive_marginal,
     _transfer_factor,
-    _uniform_grid_outputs,
 )
 
-_KINDS = {
-    StateRateSpec: _KIND_STATE_RATE,
-    TransitionLumpSpec: _KIND_TRANSITION_LUMP,
-    ScheduledEventSpec: _KIND_SCHEDULED_EVENT,
-    DurationEventSpec: _KIND_DURATION_EVENT,
-}
+
+def _where(condition, yes, no):
+    # JAX 0.7.2 also includes the one-argument tuple in the return type.
+    return cast(jax.Array, jnp.where(condition, yes, no))
 
 
 def _event_operands(plan, inputs, points):
@@ -78,7 +72,7 @@ def _event_operands(plan, inputs, points):
         if clock is not None:
             time = vector(clock.event_time, "Scheduled event time")
             index = vector(clock.event_index, "Scheduled event index")
-            trigger = jnp.where((time >= 0) & (index < steps), index, -1)
+            trigger = _where((time >= 0) & (index < steps), index, -1)
             for payment in component.payments:
                 result[payment.task_id] = trigger
         if event is not None:
@@ -93,152 +87,12 @@ def _event_operands(plan, inputs, points):
                 trigger = None
                 if target.state_index in points:
                     initial = points[target.state_index][1]
-                    trigger = jnp.where(
+                    trigger = _where(
                         valid, _point_event_index(duration, initial, dt), -1
                     )
-                cell = jnp.where(valid & (index < plan.config.width), index, -1)
+                cell = _where(valid & (index < plan.config.width), index, -1)
                 result[target.task_id] = cell, duration, trigger
     return result
-
-
-def _specialize(plan, inputs, sampling):
-    """Trace the logical grid for validation, then lower one policy and cell."""
-    matrix = plan.reduced.solver_matrix
-    config = storage(plan)
-    empty, marginal = config.empty_density_states, config.marginal_states
-    rows = []
-    calls = []
-    labels = []
-    names = plan.reduced.reachable_states
-    for i, row in enumerate(plan.rows):
-        edges = []
-        for target in row.targets:
-            edges.append((target, len(calls)))
-            calls.append((i, matrix[i][target], None, None))
-            labels.append(f"Intensity {names[i]!r} -> {names[target]!r}")
-        rows.append(tuple(edges))
-
-    # A task identifies a payment core at one state or transition. Components
-    # sharing a task differ only by their duration-independent weights.
-    tasks = {}
-    weights = []
-    phases = []
-    components = []
-    for component in plan.components:
-        terms = []
-        kind = _KINDS[type(component)]
-        attachments = (
-            component.targets
-            if isinstance(component, DurationEventSpec)
-            else component.payments
-        )
-        for a in attachments:
-            if a.task_id not in tasks:
-                if not isinstance(a, TransitionPayment):
-                    source, edge = a.state_index, None
-                else:
-                    source, edge = a.source_index, a.hazard_slot
-                tasks[a.task_id] = (source, edge, len(calls))
-                calls.append((source, a.payment, kind, a.task_id))
-                labels.append(a.label)
-            terms.append((a.task_id, len(weights)))
-            weights.append(a.weight)
-            phases.append("left" if kind >= _KIND_SCHEDULED_EVENT else "mid")
-        components.append((kind, terms))
-    weights.extend(view.weight for view in plan.views)
-
-    scalar = jax.ShapeDtypeStruct((), inputs.dtype)
-
-    @jax.jit
-    def grid(t):
-        # Trace the shapes visible to ordinary solve before specializing to
-        # singleton cells. A target payment sees (batch, 1), never (1, D).
-        fields = FieldRuntime(plan.fields, plan.fields.input_only(inputs.covariates))
-        batch = inputs.batch_size
-        template = jnp.zeros(batch, inputs.dtype)
-        results = []
-        for (source, fn, kind, task), label in zip(calls, labels, strict=True):
-
-            def check_point(context):
-                clock = context.clock(t, plan.step_size)
-                d = context.clamp(template[:, None])
-                value = fields.evaluate(fn, context, clock, d)
-                return _broadcast_point_output(value, batch, label)
-
-            if kind == _KIND_DURATION_EVENT:
-                check_point(sampling.target(source, task))
-                # Duration targets already force retained cells.
-                results.append(t)
-                continue
-            if kind is None:
-                samples = sampling.intensity
-            elif kind == _KIND_SCHEDULED_EVENT:
-                samples = sampling.event
-            else:
-                samples = sampling.payment
-            clock = samples.context.clock(t, plan.step_size)
-            d = samples.durations
-            value = fields.evaluate(fn, samples.context, clock, d)
-            _broadcast_grid_output(value, (batch, d.shape[-1]), label)
-            results.append(value)
-            if plan.rows[source].point_index is not None:
-                check_point(samples.point(source))
-            if plan.rows[source].incoming:
-                if kind == _KIND_STATE_RATE:
-                    arrival = sampling.arrival(source)
-                    if arrival.kind == "arrival":
-                        check_point(arrival)
-                elif kind == _KIND_TRANSITION_LUMP:
-                    check_point(sampling.chained(source))
-
-        mid = sampling.payment.context.clock(t, plan.step_size)
-        for w, phase in zip(weights, phases):
-            _evaluate_weight(w, t if phase == "left" else mid, fields, template, phase)
-        for view in plan.views:
-            _evaluate_weight(view.weight, mid, fields, template, "mid")
-            _evaluate_weight(view.weight, t, fields, template, "left")
-        return tuple(results)
-
-    uniform = _uniform_grid_outputs(grid, scalar)
-    varying = {call[0] for call, flag in zip(calls, uniform, strict=True) if not flag}
-    if config.allow_uniform_states:
-        marginal |= frozenset(
-            i
-            for i, row in enumerate(plan.rows)
-            if not row.duration_targets and i not in varying and i not in empty
-        )
-    leaves, structure = jax.tree.flatten(inputs.covariates)
-    singleton = [
-        jax.ShapeDtypeStruct(
-            (1, *x.shape[1:]) if x.ndim else (), x.dtype, weak_type=x.weak_type
-        )
-        for x in leaves
-    ]
-
-    def cell(t, d, *args):
-        # All outputs of this expression are functions of the same (t, d).
-        # The kernel selects only the outputs belonging to each invocation.
-        fields = FieldRuntime(
-            plan.fields, plan.fields.input_only(structure.unflatten(args))
-        )
-        context = Context("cell", "mid")
-        results = tuple(fields.evaluate(fn, context, t, d) for _, fn, _, _ in calls)
-        for value, label in zip(results, labels, strict=True):
-            _broadcast_grid_output(value, (1, 1), label)
-        template = jnp.zeros(1, inputs.dtype)
-        return results + tuple(
-            _evaluate_weight(w, t, fields, template, "mid") for w in weights
-        )
-
-    expr = jax.make_jaxpr(cell)(
-        scalar, jax.ShapeDtypeStruct((1, 1), inputs.dtype), *singleton
-    )
-    labels.extend(
-        f"Weight for task {task}" for _, terms in components for task, _ in terms
-    )
-    labels.extend(f"View {view.name!r} weight" for view in plan.views)
-    callbacks.validate(expr.jaxpr, labels)
-    return rows, empty, marginal, expr, tasks, components, len(calls)
 
 
 def _assemble_probability(plan, buffers):
@@ -271,9 +125,11 @@ def solve(
         plan.config.payment_limit,
         plan.config.probability_limit,
     )
-    rows, empty, marginal, expr, tasks, components, weight_start = _specialize(
-        plan, inputs, sampling
+    rows, empty, marginal, expr, tasks, components, weight_start, prepared, labels = (
+        trace_callbacks(plan, inputs, sampling)
     )
+    kinds, prepared = prepared
+    callbacks.validate(expr.jaxpr, labels)
     pl, params = compat.pallas_api()
     program = expr.jaxpr
     steps, record = plan.config.n_steps, plan.record_every
@@ -300,10 +156,11 @@ def solve(
             )
             points[i] = (point.initial_value, point.d_0)
     point_keys = {
-        i: (states[i],) if plan.output is PointMass else ("point_mass", states[i])
-        for i in points
-        if plan.output in (PointMass, Full, MarginalComponents)
+        r.source.state_index: r.leaf.path
+        for r in plan.probability_requirements() or ()
+        if isinstance(r.source, PointSource)
     }
+    interval = plan.streamed()
     moving = tuple(i for i in range(len(rows)) if i not in empty | marginal)
 
     if automatic:
@@ -328,6 +185,7 @@ def solve(
     def kernel(
         fields,
         constants,
+        tables,
         seeds,
         grid,
         payment_grid,
@@ -344,7 +202,7 @@ def solve(
         width,
     ):
         p = pl.program_id(0)
-        sample = callbacks.bind(program, p, fields, constants)
+        evaluate = callbacks.bind(program, p, fields, constants)
         slot = jnp.arange(width, dtype=jnp.int32)
         zero = jnp.zeros((), inputs.dtype)
         seeds = {i: (a[p], d[p]) for i, (a, d) in seeds.items()}
@@ -359,7 +217,7 @@ def solve(
         def restore(ref):
             if ref.ndim == 1:
                 return ref[p]
-            return jnp.where(slot <= start, ref[p, jnp.minimum(slot, start)], zero)
+            return _where(slot <= start, ref[p, jnp.minimum(slot, start)], zero)
 
         init = (
             jax.tree.map(restore, previous)
@@ -380,10 +238,27 @@ def solve(
             age = ((i - slot) & (width - 1)) if compressed else i - slot
             grid_index = jnp.minimum(age, cells) if compressed else jnp.maximum(age, 0)
 
+            def sample(t, d, index=0, point=False, fixed=None):
+                def load(kind, refs):
+                    if kind == "policy":
+                        return refs[0][p]
+                    if kind == "policy_time":
+                        return refs[0][p, i]
+                    if point:
+                        return refs[1][p, i]
+                    if fixed is not None and len(refs) == 3:
+                        return refs[2][fixed]
+                    return refs[0][index]
+
+                operands = tuple(
+                    load(kind, refs) for kind, refs in zip(kinds, tables, strict=True)
+                )
+                return evaluate(t, d, operands)
+
             def at_grid(index):
-                values = sample(tm, grid[index])
+                values = sample(tm, grid[index], index)
                 if split:
-                    payments = sample(tm, payment_grid[index])
+                    payments = sample(tm, payment_grid[index], index)
                     return values[:n_hazards] + payments[n_hazards:]
                 return values
 
@@ -391,7 +266,7 @@ def solve(
             # from the cast cutoff. Reuse the grid result for older points,
             # including when the callback jumps exactly at this duration.
             def threshold(t, samples, index):
-                return None if index is None else sample(t, samples[index])
+                return None if index is None else sample(t, samples[index], index)
 
             hazard_cut = threshold(tm, grid, hazard_index)
             payment_cut = (
@@ -400,11 +275,11 @@ def solve(
             left_cut = threshold(t, left_grid, left_index)
 
             def point_sample(t, d, context, cutoff):
-                values = sample(t, context.clamp(d))
+                values = sample(t, context.clamp(d), point=True)
                 if cutoff is None:
                     return values
                 return tuple(
-                    jnp.where(d >= context.limit, at_limit, value)
+                    _where(d >= context.limit, at_limit, value)
                     for at_limit, value in zip(cutoff, values)
                 )
 
@@ -487,9 +362,9 @@ def solve(
                 entry = (
                     first
                     if sampling.arrival_uses_grid
-                    else sample(tm, grid[grid.shape[0] - 2])
+                    else sample(tm, grid[grid.shape[0] - 2], fixed=0)
                 )
-                exit_values = sample(tm, grid[grid.shape[0] - 1])
+                exit_values = sample(tm, grid[grid.shape[0] - 1], fixed=1)
                 for task, (s, edge, k) in tasks.items():
                     value = zero
                     if event_kinds.get(task) == _KIND_SCHEDULED_EVENT:
@@ -506,16 +381,16 @@ def solve(
                                     left_cut,
                                 )[k]
                             )
-                        contributions[task] = jnp.where(timings[task] == i, value, zero)
+                        contributions[task] = _where(timings[task] == i, value, zero)
                         continue
                     if event_kinds.get(task) == _KIND_DURATION_EVENT:
                         cell, target, trigger = timings[task]
                         if s in moving:
                             value = jnp.sum(
-                                jnp.where((cell >= 0) & (age == cell), cohorts[s], zero)
+                                _where((cell >= 0) & (age == cell), cohorts[s], zero)
                             )
                         if s in point_flows:
-                            value += jnp.where(trigger == i, point_flows[s][0], zero)
+                            value += _where(trigger == i, point_flows[s][0], zero)
                         context = sampling.target(s, task)
                         contributions[task] = (
                             value * sample(t, context.clamp(target))[k]
@@ -591,13 +466,13 @@ def solve(
                 if compressed:
                     # Keep age K as the tail. Its survivors join the next
                     # oldest cohort before the ring advances to the next step.
-                    old_tail = jnp.sum(jnp.where(age == cells, alive, zero))
-                    alive = jnp.where(age < cells, alive, zero)
-                    alive += jnp.where(age == cells - 1, old_tail, zero)
-                survivors[s] = jnp.where(
+                    old_tail = jnp.sum(_where(age == cells, alive, zero))
+                    alive = _where(age < cells, alive, zero)
+                    alive += _where(age == cells - 1, old_tail, zero)
+                survivors[s] = _where(
                     slot == ((i + 1) & (width - 1)),
                     left + chained[s],
-                    jnp.where(age == 0, alive + right, alive),
+                    _where(age == 0, alive + right, alive),
                 )
             for s in marginal:
                 remaining[s] = _add_inflow(
@@ -616,9 +491,9 @@ def solve(
 
                 amounts = tuple(
                     leaves
-                    if view.terminal
-                    else tuple(jnp.where(emit, zero, amount) for amount in leaves)
-                    for leaves, view in zip(amounts, plan.views)
+                    if not stream
+                    else tuple(_where(emit, zero, amount) for amount in leaves)
+                    for leaves, stream in zip(amounts, interval)
                 )
             if out:
 
@@ -640,9 +515,9 @@ def solve(
                                 # The last step can leave an extra cohort at
                                 # age n_steps. Merge it into the final cell.
                                 overflow = jnp.sum(
-                                    jnp.where(duration == cells, values, zero)
+                                    _where(duration == cells, values, zero)
                                 )
-                                values += jnp.where(
+                                values += _where(
                                     duration == cells - 1, overflow, zero
                                 )
                             compat.masked_store(
@@ -666,7 +541,7 @@ def solve(
                         if write_tail:
                             out[tail_key][k, p, s] = (
                                 jnp.sum(
-                                    jnp.where(duration == cells, survivors[s], zero)
+                                    _where(duration == cells, survivors[s], zero)
                                 )
                                 if compressed
                                 else zero
@@ -735,7 +610,7 @@ def solve(
     scalar = jax.ShapeDtypeStruct((n,), inputs.dtype)
     previous = None
     pv = {}
-    streamed = {i: [] for i, v in enumerate(plan.views) if not v.terminal}
+    streamed = {i: [] for i, stream in enumerate(interval) if stream}
     accumulators = tuple((scalar,) * len(v.sources) for v in plan.views)
     for start, end, width, count, warps in physical.stages:
         output = {
@@ -757,8 +632,8 @@ def solve(
         }
         terminal_shape = {
             i: accumulators[i]
-            for i, v in enumerate(plan.views)
-            if v.terminal and end == steps
+            for i, stream in enumerate(interval)
+            if not stream and end == steps
         }
         prob, streams, previous, pv = pl.pallas_call(
             partial(kernel, start=start, end=end, width=width),
@@ -773,6 +648,7 @@ def solve(
         )(
             fields,
             constants,
+            compat.forward(prepared),
             points,
             grid_samples,
             payment_samples,
@@ -805,7 +681,7 @@ def solve(
 
 def auto_exclusion(plan: SolverPlan, inputs: _SolveInputs) -> str | None:
     config = plan.config
-    if jax.config.x64_enabled:
+    if jax.config.read("jax_enable_x64"):
         return "Automatic Pallas selection requires JAX_ENABLE_X64=0."
     if any(
         limit is not None

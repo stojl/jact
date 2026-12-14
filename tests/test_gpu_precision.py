@@ -12,7 +12,7 @@ from jact import cashflows as cf
 from jact.experimental import pointwise_solver
 
 pytestmark = pytest.mark.skipif(
-    jax.default_backend() != "gpu" or not jax.config.x64_enabled,
+    jax.default_backend() != "gpu" or not jax.config.read("jax_enable_x64"),
     reason="requires CUDA and x64",
 )
 

@@ -97,7 +97,7 @@ def test_stages_and_waiting_boundaries(compare, steps, record):
         return kw["scale"][:, None] * jnp.where(d >= kw["wait"], 1.2, 0.3)
 
     def pay(t, d, **kw):
-        return jnp.where(d >= kw["wait"], 1 + t, 0.0)
+        return jnp.asarray(jnp.where(d >= kw["wait"], 1 + t, 0.0))
 
     model = jact.Model(
         states=("up", "down", "out"),

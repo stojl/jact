@@ -1,185 +1,134 @@
 # Jact development roadmap
 
-**December 2026 · Baseline `c3ca008` on `perf/gpu-solver-throughput`**
+**14 December 2026 · Single-GPU baseline `c3ca008` · Output planning `4fe41de`**
 
-Stabilize the opt-in GPU forward solver first. Next, make the existing
-probability reducers and cashflow views describe the contributions they
-need. Use that information to avoid unnecessary work in both engines
-before designing a public query API.
+**Items 1 and 2 — [experiment results](../measurements/shared/README.md).**
+The private compiler shares calculations across three transitions and an
+income payment. Preparing 1,024 policies at a time reduced peak memory on
+the first valuation from 132.19 to 68.19 MiB. Public dispatch is unchanged.
 
-This document sets delivery order across the [architecture vision](jact_architecture_vision.md),
-[query design](declarative_query_design.md) and [GPU execution plan](gpu_execution_plan.md).
-The [execution checklist](execution_roadmap.md) retains the detailed engineering
-tasks and evidence. The [API specification](../../docs/api_spec.md) remains
-the public contract.
+## What the first valuation established
 
-| Order | Milestone | Evidence needed to move on |
-|---|---|---|
-| 1 · Verified | Stabilize single-GPU forward execution | Installed wheels pass on both supported CUDA stacks and the exact source has a reproducible performance baseline. |
-| 2 · In progress | Plan existing outputs and numerical contributions privately | Both engines consume the same requirements and reproduce existing results without changing call sites. |
-| 3 | Eliminate unused payment work | Selecting a subset demonstrably reduces work while preserving dynamics, validation and results. |
-| 4 | Add explicit pointwise functions and dependency-aware evaluation | Equivalent scalar and vectorized models agree, and measured reuse justifies specialization. |
-| 5 | Introduce actuarial queries incrementally | One recurrent disability valuation answers several questions on independent schedules and reconciles with reference solves. |
+The [recurrent disability benchmark](../measurements/disability/README.md)
+ran 8,192 float32 policies over 360 monthly steps on one RTX A4000. Warm
+medians include preparation and dispatch.
 
-## 1. Stabilize the GPU forward solver
+| Execution | Warm time | Peak device memory |
+| --- | ---: | ---: |
+| Ordinary JAX | 97.74 ms | 36.19 MiB |
+| Manually prepared JAX | 77.23 ms | 132.19 MiB |
+| Automatically prepared JAX | 77.54 ms | 132.19 MiB |
+| Manually prepared Pallas | 15.14 ms | 132.19 MiB |
+| Automatically prepared Pallas | 15.19 ms | 132.19 MiB |
 
-**Ready for Phase 2.** The [stabilization report](../reflections/gpu_stabilization.md)
-qualifies `c3ca008` on one RTX A4000 after the resource, sharding and
-batching changes. It supersedes the [earlier runs](../reflections/callback_execution.md#validation-handoff)
-for this milestone. Both repeats on both stacks cleared the targets.
-The lowest resident speedups over ordinary JAX were 6.11× for probability
-and 4.16× for combined solves. Automatic dispatch is unchanged.
+Automatic Pallas came within 0.4% of manual Pallas on this model. The
+original private implementation recognized a specific combination of
+policy, attained-age and duration calculations on an uncompressed grid.
+The prepared arrays occupied about 22.5 MiB. The [current compiler](../../src/jact/_pointwise.py)
+also supports shared expressions and compressed midpoint grids.
 
-- [x] Run the [CPU suites and installed-wheel typing](../../.github/workflows/ci.yml)
-  on Python 3.10 and 3.12. Run Pyright and Ruff on Python 3.12.
-  Check the distribution against the [release checklist](../../RELEASING.md).
-- [x] Run the [installed-wheel CUDA matrix](../../.github/workflows/cuda.yml)
-  on matching JAX, jaxlib, plugin and PJRT versions 0.4.38 and 0.7.2 with
-  CUDA 12. Require forced Pallas execution, separate x64 checks, and tests
-  of explicit rejection and whole-solve JAX fallback.
-- [x] Repeat the [benchmarks](../../tools/benchmark_cuda.sh) in fresh
-  processes. Retain revision, source hashes, environment and raw results.
-  Verify every leaf before timing. Include compilation, first call, warmed
-  median and p95, peak memory, transfers, assembly and break-even calls.
-- [x] Publish the supported combinations, regressions and gaps alongside
-  the new results. Investigate any missed [performance targets](gpu_execution_plan.md#proposed-acceptance-gates)
-  before accepting the baseline.
+[Output planning](../../src/jact/_planning.py) now connects existing
+outputs to payment tasks, sampling, exact points, storage and accumulator
+lifetimes. All 864 [output schemas](../measurements/output_planning/c3ca008-20261213T215200Z/)
+matched the baseline. The [premium-only test](../../tests/test_pallas_preparation.py)
+also verifies that selecting a retirement benefit restores its duration
+grid and pays at the correct crossing. Keep these as regression checks.
 
-For 8,192 policies over 360 monthly steps on the A4000, retain the targets
-of **3×** over ordinary JAX for probability and **2×** for combined solves
-on both disability and asymmetric profiles. Also compare with the fastest
-eligible JAX variant. Keep automatic dispatch unchanged during stabilization.
-Widen it only after repeated runs show at least a 20% advantage over the
-best eligible alternative on the proposed workload.
+## 1. Generalize preparation on a second valuation
 
-Physical multi-GPU scaling, calibrated spill estimates and accelerated
-derivatives remain separate investigations. Completing them is unnecessary
-for the single-GPU milestone.
+1. **Build the comparison first.** Extend the [existing model](../../benchmarks/benchmark_disability.py)
+   with a policy risk predictor shared by disability onset and recovery,
+   attained-age interpolations used by several transitions, and duration
+   effects on recovery and disabled mortality. Include a shared calculation
+   used by a payment. Keep the original monthly discretization, annual
+   occupancy and discounted terminal total. Establish ordinary JAX and
+   hand-prepared JAX and Pallas results before changing the compiler.
+2. **Share calculations across callbacks.** Trace the pointwise model
+   together. Identify common pure expressions by their inputs, runtime
+   parameters and [sampling context](../../src/jact/_sampling.py). Verify
+   reuse with evaluation counts. Distinguish shared duration cells from
+   each source's initial duration plus elapsed time. Keep the final hazard
+   calculation in the loop.
+3. **Support compression.** Add a compressed tail and independent intensity,
+   payment and probability limits. Test jumps at cutoffs and different
+   initial durations. Compare engines at identical limits, then measure
+   compression error separately against full history.
+4. **Reduce peak memory.** Measure live arrays and interpolation temporaries.
+   Compare computing in the loop, preparing entire arrays and preparing
+   blocks of policies. Use measured reuse, execution time and memory to
+   choose placement. Avoid a policy × time × duration table.
 
-## 2. Plan existing outputs and contributions privately
+**Decision to advance.** Show numerical agreement and executable reuse on
+both valuations. Compare automatic and manual preparation on each engine
+across repeated runs. Demonstrate a lower peak on the first valuation and
+report the throughput cost. Investigate any persistent gap to manual
+preparation or case where preparation costs more than it saves. Keep
+the simpler execution path available for those cases.
 
-Start with the current `model.solve` signature, recording interval and
-`ModelResult`. Extend [SolverPlan](../../src/jact/_planning.py) and the
-[payment specifications](../../src/jact/_cashflow_ir.py) in small changes.
-Keep ordinary JAX as the numerical and differentiation reference.
+## 2. Establish a reusable pointwise compiler
 
-### First three changes
+Generalize the [callback trace](../../src/jact/_callback_trace.py) into a
+private representation of expressions, dependencies, sampling domains and
+consumers. Use the same representation for JAX vectorization and Pallas
+validation. Cover runtime tables, grouped predictors and fitted models.
+Preserve general array-aware callbacks and custom reducers on JAX.
 
-**13 December 2026.** The [paired valuation](../../tests/test_pallas_valuation.py)
-captures the current behavior with full history and compression. The
-[private output requirements](../../src/jact/_planning.py) now describe the
-source, weight, recording interval, path and axes behind the existing leaf
-schemas. All 864 [schema comparisons](../measurements/output_planning/c3ca008-20261213T215200Z/)
-matched the Phase 1 wheel. Numerical execution and dispatch are unchanged.
-Next, bind contributions in step 3. Complete the full validation and profile
-reruns before closing Phase 2.
+Define which changes require recompilation. Reuse fixed-shape executables
+when parameter values change and recompute affected numerical values.
+Explain what the planner prepares, shares, keeps in the loop or rejects,
+including estimated bytes and the reason for each choice. Check those
+diagnostics against the two measured valuations before expanding the
+[compiler architecture](jact_compiler_architecture.md#phase-3--the-jact-compiler).
 
-1. **Capture existing behavior.** Add paired tests for a recurrent disability
-   model with exact initial durations, a shared payment core, mixed events,
-   streamed benefits and a discounted terminal total. Cover omitted, empty
-   and disabled outputs, zero-valued groups and custom probability reducers.
-2. **Normalize output requests.** Describe each built-in probability reducer
-   and cashflow view with immutable requirements for source, selection,
-   grouping, weights, emission schedule, output path and axes. Keep arbitrary
-   reducers opaque and preserve their full JAX context. Compare the resulting
-   schemas with the existing leaf descriptions before changing execution.
-3. **Bind numerical contributions.** Connect those requests to the existing
-   [sampling contexts](../../src/jact/_sampling.py) and recurrence. Identify
-   required payment tasks, exact points, duration information and accumulator
-   lifetimes before [storage selection](../../src/jact/_physical.py). Let
-   JAX and Pallas fuse reductions into their loops without materializing a
-   table of contributions per cell.
+## 3. Introduce declarative queries incrementally
 
-| Requested quantity | Numerical rule to preserve |
-|---|---|
-| Occupancy | Snapshot including time zero, with continuous mass, exact points and any requested tail. |
-| State rates | Midpoint exposure including same-step arrivals. |
-| Transition lumps | Actual competing-risk transfers including point masses and chained exits, attributed to the source state. |
-| Scheduled and duration events | Pre-transition occupancy at the left endpoint, with existing snapping, crossing and horizon rules. |
-| Weighted streams and totals | Weight each contribution at its own clock before accumulation. Reset only streamed totals at recording boundaries. |
+Start with [occupancy](declarative_query_design.md#51-occupancy) grouped
+by reachable state. Reconcile with `StateProbability` at time zero and
+each recording boundary, including exact points and tail mass. Then add
+[payment selection](declarative_query_design.md#54-payments) and grouping.
+Reconcile with existing views, including zero-valued groups, contribution-time
+weights and terminal totals. Preserve declaration validation and dynamics
+when pruning unselected payments.
 
-**Exit check.** Compare all seven built-in reducers, all views and their
-supported combinations on JAX and forced Pallas. Preserve validation errors,
-state order, keys, shapes, dtypes, numerical tolerances, JIT reuse and JAX
-gradients. Test custom reducers and transformed automatic calls on JAX.
-Recheck the milestone 1 profiles for regressions. Leave pruning disabled
-until equivalence is established.
+Prove equivalence through the private planner before proposing public
+syntax and updating the [API specification](../../docs/api_spec.md).
+Add transition counts, exposure, duration restrictions and independent
+recording schedules one at a time.
 
-## 3. Prove that selection removes work
+## 4. Validate broader workloads
 
-Today [solve preparation](../../src/jact/_planning.py) builds state rows
-from all reachable payment components before binding the views. A duration
-event excluded by a view can therefore force retained duration cells.
+Test larger state spaces and portfolios, multiple shared derived fields,
+decomposed XGBoost ensembles and interactions that cannot be separated.
+Compare predictions and valuations with the original callbacks. Check
+whether the placement decisions from the disability models still hold
+as batch size, predictor cost and requested outputs change.
 
-For the first test, let active policies pay a premium and transition into
-an absorbing retired state. Declare a one-time benefit after one year in
-retirement. Request only `Raw("premium")` with marginal probabilities and
-compare against a declaration containing just the premium. Then include the
-benefit and verify that it pays on the correct duration crossing.
+## 5. Expand execution where measurements justify it
 
-- [ ] Validate the declaration and views, then identify the selected tasks
-  and their shared dependencies before choosing storage and lowering callbacks.
-  Preserve all hazards and reachable paths that drive the process.
-- [ ] Verify that the omitted event requires no execution task and the state
-  can use marginal storage. Selecting the event must restore its grid and
-  payment. Check that remaining consumers still share each compatible core.
-- [ ] Show the decision in plan diagnostics and measure compilation, memory
-  and end-to-end execution against the unpruned plan. Check that adding a
-  view leaves existing outputs unchanged within tolerance.
+Use validated JAX gradients as the reference for accelerated derivatives.
+Evaluate multi-GPU scaling with uneven policy batches. Benchmark optimized
+JAX on CPU before deciding whether a specialized CPU backend is warranted.
 
-Keep fields visible to arbitrary callbacks when dependencies are uncertain.
-Preserve existing validation separately from deciding which tasks execute.
+## Verification for each experiment
 
-## 4. Introduce explicit pointwise functions
-
-The [experimental factory](../../docs/api_spec.md#experimental-pointwise-gpu-solver)
-already asks callers to promise locality for vectorized callbacks. Introduce
-scalar coordinates and one policy's input structure through a separate,
-explicit binding mode. Preserve general callbacks and their logical context.
-
-Distinguish policy axes from shared runtime parameters. Pair each policy
-with its own exact duration. Extend the [field graph](../../src/jact/_derived.py)
-to track transitive dependencies on policy, time and duration. Reuse values
-only across compatible clocks, cutoffs and sampling contexts.
-
-**Exit check.** Compare equivalent definitions on JAX and supported forced
-Pallas cases, including structured inputs, uneven batches and changing
-parameters. Check JAX gradients and trace reuse. Enable each optimization
-only where measurements show a benefit over the best eligible implementation.
-
-## 5. Deliver the first public queries
-
-First expose the proven subset of occupancy and payment reductions. Then
-add exposure, transition counts, independent schedules and duration filters
-one at a time. Use the same private plan for existing and new calls.
-
-Use one recurrent disability valuation as the acceptance case. Each result
-must reconcile with a separate reference solve at the matching resolution.
-
-| Requested result | Reference |
-|---|---|
-| Annual state occupancy | `StateProbability()` sampled annually |
-| Monthly benefits | A monthly component or group view |
-| Discounted liability | A terminal view with identical contribution-time weights |
-| Expected disability entries | A unit `TransitionLump` on the incidence edge, including repeat entries |
-| Healthy exposure | A unit `StateRate` while healthy |
-| Disability lasting at least two years | A duration-aware JAX reducer including exact points on an uncompressed grid |
-
-Prefer model-time schedules aligned to solver steps. Specify time zero,
-interval boundaries, horizon events, axes and group domains before exposing
-syntax. Reject duration filters when compression has discarded information
-needed for an exact answer. Keep legacy recording and result conventions.
-Choose an entry point that preserves existing covariate names. Update the
-API specification, typing, examples and diagnostics with each public addition.
-
-## Independent work and deferred decisions
-
-- **GPU resources, scale and fitting.** Track [F2–F7](execution_roadmap.md#6-precision-scale-and-transformations)
-  independently. Verify uneven shards on physical GPUs, calibrate memory
-  estimates and measure the hybrid fitting experiment before considering
-  native derivative kernels. Report fallback, hybrid and native execution separately.
-- **Multicore CPU.** Reuse the shared plan and follow the [CPU experiments](gpu_execution_plan.md#multicore-cpu-track)
-  when scheduled. Measure sharding and blocking end to end before changing defaults.
-- **Deferred.** The XGBoost example and a general predictor protocol have
-  no scheduled milestone. Broader numerical methods such as reserves,
-  first-passage probabilities and higher moments require their own designs.
+- Use **JAX 0.7.2 on CUDA 12** with the [pinned packages](../../.github/cuda/0.7.2.txt).
+  Force `engine="pallas"` for GPU comparisons because `auto` selects JAX
+  on this stack. Keep dispatch and the public API unchanged during compiler
+  experiments.
+- Run the [paired valuation](../../tests/test_pallas_valuation.py), reducer,
+  view and gradient tests. Preserve same-step arrivals and transfers,
+  left-endpoint events and midpoint rates. Reduce inside the loops and
+  reset only streamed totals at recording boundaries.
+- Extend the [benchmark runner](../../tools/benchmark_disability.sh).
+  Compare ordinary and pointwise JAX with manual and automatic preparation
+  on both engines. Check occupancy and present value before timing. Change
+  tables at fixed shape, verify updated results on the same executable
+  and compare JAX gradients for features, initial durations and tables.
+- Retain the 8,192-policy float32 comparison and 1,025-policy float32 and
+  float64 controls. Save source revision and hashes, environment, raw
+  timings, sample counts, preparation bytes, allocator peak and numerical
+  errors. Separate compilation, cold execution and preparation from warm
+  end-to-end measurements that include preparation.
+- Recheck disability and asymmetric profiles against the
+  [historical baseline](../reflections/gpu_stabilization.md). Report
+  regressions and variability alongside speedups.

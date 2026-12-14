@@ -17,6 +17,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from . import _gpu_compat as compat
+from ._pointwise import Expressions
 
 
 class Unsupported(ValueError):
@@ -52,20 +53,13 @@ _LAYOUT = {
 
 
 def validate(program: Any, labels: list[str] | None = None) -> None:
-    # Track consumers through shared fields so diagnostics identify a public
-    # callback even when the offending operation sits inside a nested jit.
-    consumers: dict[int, str] = {}
-    if labels is not None:
-        for var, label in zip(program.outvars, labels, strict=True):
-            consumers[id(var)] = label
-        for equation in reversed(program.eqns):
-            for out in equation.outvars:
-                if id(out) in consumers:
-                    for var in equation.invars:
-                        consumers[id(var)] = consumers[id(out)]
+    # Use the same dependency and consumer trace as scalar vectorization.
+    ir = Expressions.analyze(
+        program, labels if labels is not None else ["Callback"] * len(program.outvars)
+    )
 
     def context(var):
-        return consumers.get(id(var), "Callback")
+        return ", ".join(sorted(ir.consumers.get(var, ()))) or "Callback"
 
     if program.effects:
         raise Unsupported("Pallas callbacks must be pure.")
@@ -344,8 +338,9 @@ def bind(program, policy, inputs, constants):
     covariates = tuple(load(ref, policy if ref.ndim else None) for ref in inputs)
     shared = tuple(load(ref) for ref in constants)
 
-    def evaluate(t, d):
-        args = (_scalar(t), _scalar(d).reshape(1, 1), *covariates)
+    def evaluate(t, d, prepared=()):
+        operands = tuple(_scalar(x) for x in prepared)
+        args = (_scalar(t), _scalar(d).reshape(1, 1), *operands, *covariates)
         return tuple(v.item() for v in _evaluate(program, args, iter(shared)))
 
     return evaluate

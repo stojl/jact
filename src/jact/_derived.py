@@ -9,7 +9,9 @@ from typing import Any
 
 import jax.numpy as jnp
 
+from ._cashflow_ir import IdentityCallable
 from ._field_values import as_field_value
+from ._pointwise import PreparedRate
 from ._sampling import Context
 from .model import _GroupedSlice
 from .typing import Intensity
@@ -162,9 +164,7 @@ class FieldGraph:
                 )
         return values
 
-    def duration_only(
-        self, inputs: dict[str, Any], d: jnp.ndarray
-    ) -> dict[str, Any]:
+    def duration_only(self, inputs: dict[str, Any], d: jnp.ndarray) -> dict[str, Any]:
         """Resolve fields fixed by one canonical duration grid."""
         values = {**inputs, "d": d}
         resolved: dict[str, Any] = {}
@@ -206,6 +206,9 @@ class FieldRuntime:
         self, fn: Intensity, key: Context, t: jnp.ndarray, d: jnp.ndarray
     ) -> jnp.ndarray:
         values = self.resolve(key, t, d)
+        core = fn.fn if isinstance(fn, IdentityCallable) else fn
+        if isinstance(core, PreparedRate):
+            return core.evaluate(key, t, d, values["features"])
         if isinstance(fn, _GroupedSlice):
             group = key, id(fn.group)
             if group not in self.groups:

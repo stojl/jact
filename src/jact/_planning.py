@@ -35,6 +35,7 @@ from ._cashflow_ir import (
 from ._derived import FieldGraph
 from ._field_values import as_field_value
 from ._physical import Placement, _resolve_devices
+from ._sampling import GridSamples, SamplingPlan
 from .cashflows import (
     ByKind,
     ByState,
@@ -176,6 +177,37 @@ class OutputRequirement(NamedTuple):
         return ("time", "policy") + ("state", "duration")[: len(self.leaf.dimensions)]
 
 
+class PaymentSample(NamedTuple):
+    state: int
+    edge: int | None
+    grid: GridSamples | None
+
+
+def payment_samples(
+    components: CashflowComponentSpecs, sampling: SamplingPlan
+) -> dict[int, PaymentSample]:
+    """One sampling domain per core, independent of weights and output grouping."""
+    tasks: dict[int, PaymentSample] = {}
+    for component in components:
+        if isinstance(component, DurationEventSpec):
+            for target in component.targets:
+                tasks[target.task_id] = PaymentSample(target.state_index, None, None)
+            continue
+        grid = (
+            sampling.event
+            if isinstance(component, ScheduledEventSpec)
+            else sampling.payment
+        )
+        for item in component.payments:
+            if isinstance(item, TransitionPayment):
+                tasks[item.task_id] = PaymentSample(
+                    item.source_index, item.hazard_slot, grid
+                )
+            else:
+                tasks[item.task_id] = PaymentSample(item.state_index, None, grid)
+    return tasks
+
+
 class SolverPlan(NamedTuple):
     """Static decisions shared by the reference and experimental engines."""
 
@@ -269,6 +301,41 @@ class SolverPlan(NamedTuple):
             )
             for view in self.views
             for key, source in zip(view.leaf_names, view.sources, strict=True)
+        )
+
+    def bind_payments(self, points: tuple[str, ...]) -> SolverPlan:
+        """Retain component positions for Raw and Group after declaration validation."""
+        selected: set[int] = set()
+        for request in self.cashflow_requirements() or ():
+            source = request.source
+            if isinstance(source, ComponentSource):
+                selected.add(source.component_index)
+            elif isinstance(source, ComponentSumSource):
+                selected.update(source.component_indices)
+            else:
+                # Total, ByState and ByKind include all components.
+                return self
+        if len(selected) == len(self.components):
+            return self
+        # An empty rate contributes zero and carries no event clock or task.
+        components = tuple(
+            component if i in selected else StateRateSpec(())
+            for i, component in enumerate(self.components)
+        )
+        return self._replace(
+            components=components, rows=_state_rows(self.reduced, points, components)
+        )
+
+    def streamed(self) -> tuple[bool, ...]:
+        """Every leaf in a view shares its recording boundary."""
+        intervals = {
+            r.leaf.path[0]
+            for r in self.cashflow_requirements() or ()
+            if r.record_every is not None
+        }
+        return tuple(
+            v.name in intervals or (not v.sources and not v.terminal)
+            for v in self.views
         )
 
     def probability_leaves(self) -> tuple[OutputLeaf, ...] | None:
@@ -744,7 +811,7 @@ def prepare_solve(
         rows,
     )
     return (
-        plan,
+        plan.bind_payments(canonical.states),
         _SolveInputs(
             canonical,
             batch_size,
