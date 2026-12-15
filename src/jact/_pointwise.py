@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 import jax
@@ -54,6 +54,8 @@ class PreparedRate:
     factors: tuple[Factor, ...]
     frequency: int
     domain: Domain
+    # Placement records for this rate's prepared values and loop residual.
+    placement: tuple[dict, ...] = ()
 
     @property
     def operands(self):
@@ -139,6 +141,143 @@ def _vars(eq):
     return [v for v in eq.invars if isinstance(v, core.Var)]
 
 
+AXES = frozenset((0, 1, 2))  # time, duration and policy row
+
+
+def _group_sums(program):
+    """Add the terms of each scalar sum that share their dependencies first.
+
+    A sum of fitted trees mixes terms that read only the policy, only the
+    duration, or attained age. Reassociating it into one partial sum per
+    dependency class gives placement a single expression to prepare per
+    class instead of one per tree. Returns the rewritten program and the
+    class sums with their terms. Rounding can differ from the written order.
+    """
+    deps = {v: frozenset((i,)) for i, v in enumerate(program.invars)}
+    deps.update(dict.fromkeys(program.constvars, frozenset()))
+    uses: dict[Any, int] = {}
+    for eq in program.eqns:
+        deps.update(
+            dict.fromkeys(eq.outvars, frozenset().union(*(deps[v] for v in _vars(eq))))
+        )
+        for v in _vars(eq):
+            uses[v] = uses.get(v, 0) + 1
+    for v in program.outvars:
+        if isinstance(v, core.Var):
+            uses[v] = uses.get(v, 0) + 1
+
+    def is_sum(eq):
+        return (
+            eq.primitive.name == "add"
+            and len(eq.outvars) == 1
+            and not eq.outvars[0].aval.shape
+            and len(eq.invars) == 2
+        )
+
+    sums = {eq.outvars[0]: eq for eq in program.eqns if is_sum(eq)}
+    interior = {
+        v for eq in sums.values() for v in _vars(eq) if v in sums and uses.get(v) == 1
+    }
+
+    def terms(eq):
+        found = []
+        for x in eq.invars:
+            if isinstance(x, core.Var) and x in interior:
+                found.extend(terms(sums[x]))
+            else:
+                found.append(x)
+        return found
+
+    def key(x):
+        return deps[x] & AXES if isinstance(x, core.Var) else frozenset()
+
+    grouped = {}
+    removed = set()
+    replacements = {}
+    for root, eq in sums.items():
+        if root in interior:
+            continue
+        parts = terms(eq)
+        classes: dict[frozenset, list] = {}
+        for x in parts:
+            classes.setdefault(key(x), []).append(x)
+        if len(classes) == 1:
+            grouped[root] = tuple(parts)
+            continue
+        if all(len(c) == 1 for c in classes.values()):
+            continue
+        body = []
+
+        def add(a, b, out=None):
+            out = core.Var(eq.outvars[0].aval) if out is None else out
+            body.append(eq.replace(invars=[a, b], outvars=[out]))
+            return out
+
+        totals = []
+        for members in classes.values():
+            total = members[0]
+            for x in members[1:]:
+                total = add(total, x)
+            if len(members) > 1:
+                grouped[total] = tuple(members)
+            totals.append(total)
+        total = totals[0]
+        for x in totals[1:-1]:
+            total = add(total, x)
+        add(total, totals[-1], root)
+        replacements[root] = body
+        pending = [x for x in _vars(eq) if x in interior]
+        while pending:
+            v = pending.pop()
+            removed.add(v)
+            pending.extend(x for x in _vars(sums[v]) if x in interior)
+    if not replacements:
+        return program, grouped
+    # Emit each new addition as soon as its operands exist, which keeps
+    # class sums next to their terms and the program order otherwise intact.
+    defined = {*program.invars, *program.constvars}
+    pending = [e for body in replacements.values() for e in body]
+    roots = set(replacements)
+    eqns = []
+
+    def flush():
+        while pending:
+            ready = next((e for e in pending if defined.issuperset(_vars(e))), None)
+            if ready is None:
+                return
+            pending.remove(ready)
+            eqns.append(ready)
+            defined.update(ready.outvars)
+
+    for eq in program.eqns:
+        out = eq.outvars[0] if eq.outvars else None
+        if out in removed or out in roots:
+            continue
+        eqns.append(eq)
+        defined.update(eq.outvars)
+        flush()
+    flush()
+    assert not pending
+    return program.replace(eqns=eqns), grouped
+
+
+LOOKUPS = frozenset(
+    ("gather", "dynamic_slice", "while", "scan", "dot_general", "sort", "cumsum")
+)
+
+
+def _primitives(eq):
+    """Primitive names of an equation, including nested programs."""
+    names = {eq.primitive.name}
+    for param in eq.params.values():
+        for inner in param if isinstance(param, (tuple, list)) else (param,):
+            inner = getattr(inner, "jaxpr", inner)
+            if isinstance(inner, core.Jaxpr):
+                for nested in inner.eqns:
+                    names |= _primitives(nested)
+    return names
+
+
 @dataclass
 class Expressions:
     program: Any
@@ -146,9 +285,10 @@ class Expressions:
     outputs: dict[str, Any]
     dependencies: dict[Any, frozenset]
     consumers: dict[Any, set[str]]
+    grouped: dict[Any, tuple] = field(default_factory=dict)
 
     @classmethod
-    def trace(cls, callbacks, x, tables):
+    def trace(cls, callbacks, x, tables, group=True):
         scalar = jax.ShapeDtypeStruct((), x.dtype)
 
         labels = [
@@ -175,14 +315,15 @@ class Expressions:
         if closed.jaxpr.effects:
             raise ValueError("Only pure pointwise expressions can be shared.")
         program = _canonical(closed.jaxpr)
+        program, grouped = _group_sums(program) if group else (program, {})
         if len(program.outvars) != len(labels) or any(
             v.aval.shape for v in program.outvars
         ):
             raise ValueError("Expected one scalar per named prediction.")
-        return cls.analyze(program, labels, closed.consts)
+        return cls.analyze(program, labels, closed.consts, grouped)
 
     @classmethod
-    def analyze(cls, program, labels, constants=()):
+    def analyze(cls, program, labels, constants=(), grouped=None):
         """Record input dependencies and all consumers, including nested validation."""
         pairs = list(zip(labels, program.outvars, strict=True))
         deps = {v: frozenset((i,)) for i, v in enumerate(program.invars)}
@@ -198,7 +339,7 @@ class Expressions:
             for v in _vars(eq):
                 for out in eq.outvars:
                     consumers[v].update(consumers[out])
-        return cls(program, constants, dict(pairs), deps, consumers)
+        return cls(program, constants, dict(pairs), deps, consumers, grouped or {})
 
     def slice(self, output, cuts=()):
         """Extract an unchanged Jaxpr slice, making prepared values explicit inputs."""
@@ -223,19 +364,43 @@ class Expressions:
         run = core.jaxpr_as_fun(core.ClosedJaxpr(part, self.constants))
         return lambda *args: run(*args)[0]
 
-    def placements(self):
-        # Keep links and cheap arithmetic in the loop. Cut at expensive scalar
-        # operations or at the boundary of a reused policy predictor.
+    def placements(self, engine=None):
+        """Choose the values to prepare outside the loop for each output.
+
+        Keep links and cheap arithmetic in the loop. Cut at expensive scalar
+        operations, at the sum of expensive terms with one dependency class,
+        or at the boundary of a reused policy predictor. With
+        ``engine="jax"`` time- and duration-dependent values are prepared
+        only when they contain a lookup such as interpolation: measured
+        tree ensembles ran faster in the loop on JAX, where prepared storage
+        grew with every tree.
+        """
+        if engine not in (None, "jax", "pallas"):
+            raise ValueError("engine must be 'jax', 'pallas' or None.")
         kinds = {}
         cost = {}
         upstream_uses = {}
+        heavy = {}
+        lookup = {}
         for eq in self.program.eqns:
+            names = _primitives(eq)
             for v in eq.outvars:
                 cost[v] = 1 + max((cost.get(a, 0) for a in _vars(eq)), default=0)
                 upstream_uses[v] = max(
                     (upstream_uses.get(a, 0) for a in _vars(eq)), default=0
                 )
-                axes = self.dependencies[v] & {0, 1, 2}
+                axes = self.dependencies[v] & AXES
+                lookup[v] = bool(axes and names & LOOKUPS) or any(
+                    lookup.get(a, False) for a in _vars(eq)
+                )
+                heavy[v] = eq.primitive.name in ("jit", "pjit", "dot_general") or (
+                    v in self.grouped
+                    and any(
+                        heavy.get(t, False)
+                        for t in self.grouped[v]
+                        if isinstance(t, core.Var)
+                    )
+                )
                 if v.aval.shape or v in self.outputs.values() or not self.consumers[v]:
                     continue
                 if v.aval.dtype not in (jnp.float32, jnp.float64):
@@ -244,7 +409,9 @@ class Expressions:
                 # could rebind a prepared input when another result is live.
                 if len(eq.outvars) != 1:
                     continue
-                expensive = eq.primitive.name in ("jit", "pjit", "dot_general")
+                expensive = heavy[v]
+                if engine == "jax" and axes != {2}:
+                    expensive = expensive and lookup[v]
                 if axes == {2} and (cost[v] >= 5 or expensive):
                     if upstream_uses[v] <= len(self.consumers[v]):
                         kinds[v] = "policy"
@@ -292,19 +459,30 @@ def policies(fn, x, block):
 
 
 def compile_rates(
-    callbacks, domains, x, tables, times, frequency, block=None, diagnostics=None
+    callbacks,
+    domains,
+    x,
+    tables,
+    times,
+    frequency,
+    block=None,
+    diagnostics=None,
+    engine=None,
+    group=True,
 ):
     """Bind scalar or tuple-labelled predictions to a common midpoint clock.
 
     A block size of zero requests whole-array preparation. The default caps
     interpolation scratch space for large portfolios on the measured grid.
+    ``engine`` selects the placement rule (see ``Expressions.placements``).
+    ``group=False`` keeps sums in their written order, one cut per term.
     """
     if block is None:
         block = 1024 if len(x) * len(times) >= 8192 * 360 else 0
     if block < 0:
         raise ValueError("Block size must be nonnegative.")
     try:
-        ir = Expressions.trace(callbacks, x, tables)
+        ir = Expressions.trace(callbacks, x, tables, group)
     except ValueError as exc:
         if diagnostics is not None:
             diagnostics.append(
@@ -319,6 +497,7 @@ def compile_rates(
     params = jax.tree.leaves(tables)
     cache = {}
     rates = {}
+    records = []
 
     def reason(context):
         if isinstance(context, Context):
@@ -345,13 +524,12 @@ def compile_rates(
                 reason=reason(context),
             )
             cache[key] = value, entry
-            if diagnostics is not None:
-                diagnostics.append(entry)
+            records.append(entry)
         value, entry = cache[key]
         entry["consumers"].append(label)
         return value
 
-    for label, cuts in ir.placements().items():
+    for label, cuts in ir.placements(engine).items():
         domain = domains[label]
         grid = domain.grid
         if grid.context.phase != "mid":
@@ -410,21 +588,33 @@ def compile_rates(
             return lambda t, d, row, *values: run(t, d, row, *params, *values)
 
         residual = bind(ir.project(ir.outputs[label], tuple(cuts)))
+        loop = dict(
+            domain="loop",
+            consumers=[label],
+            bytes=0,
+            reason="final output and cheap or inseparable operations",
+            operations=[
+                eq.primitive.name
+                for eq in ir.slice(ir.outputs[label], tuple(cuts)).eqns
+            ],
+        )
+        records.append(loop)
         rates[label] = PreparedRate(residual, tuple(factors), frequency, domain)
-        if diagnostics is not None:
-            diagnostics.append(
-                dict(
-                    domain="loop",
-                    consumers=[label],
-                    bytes=0,
-                    reason="final output and cheap or inseparable operations",
-                    operations=[
-                        eq.primitive.name
-                        for eq in ir.slice(ir.outputs[label], tuple(cuts)).eqns
-                    ],
-                )
-            )
+    for label, rate in rates.items():
+        rate.placement = tuple(r for r in records if label in r["consumers"])
+    if diagnostics is not None:
+        diagnostics.extend(records)
     return rates
+
+
+def placement_records(callables):
+    """Placement records of the prepared rates among ``callables``, once each."""
+    seen = {}
+    for fn in callables:
+        if isinstance(fn, PreparedRate):
+            for record in fn.placement:
+                seen.setdefault(id(record), record)
+    return tuple(seen.values())
 
 
 def prepare_pointwise(fn, features, prior, tables, times, grid, frequency):

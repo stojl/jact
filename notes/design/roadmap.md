@@ -181,9 +181,18 @@ example in the specification manages evaluation axes.
    (within 1.4–2.4%) income protection workloads. On ordinary JAX the
    interpolating disability models were 2–5% slower in pointwise form
    (100.50 against 97.38 ms at 8,192 policies, non-overlapping ranges).
-   Pointwise compilation took up to 25% longer on ordinary JAX. Closing
-   the ordinary-JAX gap on interpolating models is the remaining Phase 2
-   item.
+   Pointwise compilation took up to 25% longer on ordinary JAX.
+7. Gap attributed ([details](../measurements/pointwise/README.md#attributing-the-ordinary-jax-gap)).
+   Kernel profiles showed identical heavy kernels and about six extra
+   launches per step. The benchmark bound its tables as a plain tuple,
+   which is stacked into one array and sliced every step; it now binds a
+   named tuple, and the specification says so. The rest is XLA copying
+   `jnp.interp`'s search-loop buffers after merging them with vmapped
+   index constants: with the loop-free `compare_all` search the forms
+   matched (76.04 against 76.15 ms) and both ran 22% faster. Remaining
+   ratios are 1.01–1.06 on ordinary JAX, an upstream issue rather than a
+   jact defect. Evaluation now traces each function once per cell
+   signature (26 to 6 traces per disability solve).
 
 ## Phase 3 — Remaining compiler milestones
 
@@ -282,10 +291,19 @@ prepared JAX fell 23% behind ordinary JAX; Pallas still gained from
 preparation (22.23 ms). Leaf updates at fixed topology reused every
 executable. Grouping trees by dependency in user code saved six of 51
 prepared arrays but no bytes, because the heuristic cuts inside each tree.
-Next: make grouping a compiler decision (cut once at the sum of trees with
-the same dependency set), keep trees in the loop on JAX, rerun the scale
-and tree comparisons, and only then report placement decisions and bytes
-through `explain`. Automatic dispatch is unchanged.
+Grouping is now a compiler decision ([results](../measurements/trees/README.md#grouping-as-a-compiler-decision)):
+sums are reassociated into one partial sum per dependency class and cut
+once per class. At 32 trees and 8,192 policies prepared storage fell from
+331 to 118 MB and Pallas from 23.74 to 15.91 ms. A JAX placement rule
+prepares time- and duration-dependent values only when they contain a
+lookup, so trees stay in the loop (87.76 against 88.14 ms ordinary) while
+interpolation is still prepared. The [tree comparison](../measurements/queries/README.md#after-grouping-by-dependency)
+improved the combined Pallas solve from 17.29 to 14.82 ms, and the scale
+comparison was unchanged. `explain` reports each prepared value, its
+consumers and bytes through `Decision.preparation`. Remaining: the
+duration-only sub-branches of joint trees are still prepared one per tree
+(106 of 118 MB); a measured cost model should decide them. Automatic
+dispatch is unchanged.
 
 ### 3.5 Reuse across solves (rest of C10)
 

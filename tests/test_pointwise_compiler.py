@@ -310,3 +310,164 @@ def test_default_blocking_preserves_logical_samples():
     )
     assert [row["block"] for row in decisions if row["bytes"]] == [0, 1024, 0, 1024]
     assert [a.shape for a in shapes] == [(8192,), (8192, 360), (360,), (8192, 360)]
+
+
+def _branches(t, d, row, params):
+    """Fitted-tree-like sum: two duration, two attained-age and two policy terms."""
+    age = row[0] + t
+    terms = (
+        jnp.where(d < 0.5, params[0][0], params[0][1]),
+        jnp.where(age < 40.0, params[0][2], params[0][3]),
+        jnp.where(row[1] < 0.0, params[0][4], params[0][1]),
+        jnp.where(d < 2.0, params[0][3], params[0][0]),
+        jnp.where(age < 55.0, params[0][1], params[0][4]),
+        jnp.where(row[2] < row[3], params[0][2], params[0][0]),
+    )
+    return 0.1 * jnp.exp(sum(terms))
+
+
+def test_sums_are_grouped_by_dependency_class():
+    x, p, _ = inputs(6)
+    params = (jnp.array([0.1, -0.2, 0.3, -0.1, 0.05]),)
+    times, plan = schedule(x.dtype, FULL)
+    kinds = {}
+    for group in (False, True):
+        ir = Expressions.trace({"rate": _branches}, x, params, group)
+        kinds[group] = sorted(ir.placements()["rate"].values())
+        # The rewritten program computes the same value up to rounding.
+        run = ir.project(ir.outputs["rate"])
+        for t, d, i in [(0.0, 0.0, 0), (1.5, 0.75, 3), (12.0, 3.0, 5)]:
+            np.testing.assert_allclose(
+                run(t, d, x[i], *params), _branches(t, d, x[i], params), rtol=1e-6
+            )
+    assert kinds[False] == [
+        "duration",
+        "duration",
+        "policy",
+        "policy",
+        "policy_time",
+        "policy_time",
+    ]
+    assert kinds[True] == ["duration", "policy", "policy_time"]
+
+    onset = jact.experimental.pointwise(lambda t, d: 0.2)
+
+    def solve(placement):
+        decisions = []
+        domain = {"rate": Domain(plan.intensity, 1, p)}
+        rate = compile_rates(
+            {"rate": _branches},
+            domain,
+            x,
+            params,
+            times,
+            12,
+            diagnostics=decisions,
+            engine=placement,
+        )["rate"]
+        model = jact.Model(
+            states=("a", "b"), transitions={("a", "b"): onset, ("b", "a"): rate}
+        )
+        result = jact.experimental.pointwise_solver(model, engine="jax").solve(
+            initial=model.state_space.initial_distribution(
+                {"a": dict(mass=0.5, duration=0.0), "b": dict(mass=0.5, duration=p)}
+            ),
+            horizon=30,
+            steps_per_unit=12,
+            features=x,
+        )
+        return result.probability, decisions
+
+    reference = jact.Model(
+        states=("a", "b"),
+        transitions={
+            ("a", "b"): onset,
+            ("b", "a"): jact.experimental.pointwise(
+                lambda t, d, *, features: _branches(t, d, features, params)
+            ),
+        },
+    )
+    expected = reference.solve(
+        initial=reference.state_space.initial_distribution(
+            {"a": dict(mass=0.5, duration=0.0), "b": dict(mass=0.5, duration=p)}
+        ),
+        horizon=30,
+        steps_per_unit=12,
+        features=x,
+    ).probability
+    every = [
+        "reuse across duration cells",
+        "reuse across policies and steps",
+        "reuse across steps and cells",
+        "share exact durations within a source",
+    ]
+    # The JAX rule keeps branch-only time and duration terms in the loop.
+    for placement, prepared in ((None, every), ("jax", every[2:3])):
+        observed, decisions = solve(placement)
+        np.testing.assert_allclose(observed, expected, rtol=2e-5, atol=1e-6)
+        # One prepared value per dependency class and sampling domain.
+        reasons = [row["reason"] for row in decisions if row["bytes"]]
+        assert sorted(reasons) == prepared
+
+
+def test_jax_placement_keeps_interpolation_prepared():
+    x, _, tables = inputs(5)
+
+    def recovery(t, d, row, params):
+        age = jnp.interp(row[0] + t, params[0], params[1])
+        return jnp.exp(age + jnp.interp(d, params[2], params[3]))
+
+    ir = Expressions.trace({"recovery": recovery}, x, tables)
+    for engine in (None, "jax", "pallas"):
+        assert sorted(ir.placements(engine)["recovery"].values()) == [
+            "duration",
+            "policy_time",
+        ]
+    with pytest.raises(ValueError, match="engine"):
+        ir.placements("gpu")
+
+
+def test_explain_reports_prepared_values():
+    x, p, tables = inputs(6)
+    decisions = []
+    bound: dict = rates("automatic", x, p, tables, True, FULL, 0, decisions)
+    model = jact.Model(
+        states=("active", "disabled", "dead"),
+        transitions={
+            ("active", "disabled"): bound["onset"],
+            ("active", "dead"): jact.experimental.pointwise(lambda t, d: 0.01),
+            ("disabled", "active"): bound["recovery"],
+            ("disabled", "dead"): bound["mortality"],
+        },
+    )
+    space = model.state_space
+    inputs_ = dict(
+        initial=space.initial_distribution(
+            {
+                "active": {"mass": 0.8, "duration": 0.0},
+                "disabled": {"mass": 0.2, "duration": p},
+            }
+        ),
+        horizon=30,
+        steps_per_unit=12,
+        features=x,
+    )
+    solver = jact.experimental.pointwise_solver(model, engine="jax")
+    without_payment = solver.explain(**inputs_)
+    cash = space.cashflows(
+        {"income": jact.cashflows.StateRate({"disabled": bound["income"]})}
+    )
+    decision = solver.explain(**inputs_, cashflows=cash)
+    assert [id(r) for r in decision.preparation] != [
+        id(r) for r in without_payment.preparation
+    ]
+    assert sorted(map(id, decision.preparation)) == sorted(map(id, decisions))
+    assert decision.preparation_bytes == sum(r["bytes"] for r in decisions) > 0
+    plain = jact.Model(
+        states=("a", "b"),
+        transitions={("a", "b"): jact.experimental.pointwise(lambda t, d: 0.1)},
+    )
+    empty = jact.experimental.pointwise_solver(plain, engine="jax").explain(
+        initial="a", horizon=1, steps_per_unit=4, features=x
+    )
+    assert empty.preparation == () and empty.preparation_bytes == 0

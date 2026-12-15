@@ -1204,6 +1204,16 @@ reports the modeled excess above 255 words. These estimates omit compiler
 temporaries, allocation overhead and optimization effects. Measure actual
 peak memory and spills separately.
 
+When the model or the cashflow declaration binds rates produced by automatic
+preparation, `preparation` lists each value prepared outside the time loop
+once, as a mapping with its sampling `domain`, `consumers`, `samples`,
+`bytes` and `reason`, plus one `"loop"` record per rate naming the
+operations left in the loop. `preparation_bytes` sums the prepared bytes.
+Both are empty for models without prepared rates. Preparation adds the
+terms of a sum that share their dependencies first, so a fitted ensemble
+prepares one value per dependency class rather than per tree. Rounding
+can differ from the written order.
+
 - `"jax"` always uses the ordinary solver.
 - `"pallas"` requests a forward solve on local NVIDIA CUDA 12 GPUs
   with matching grid and solver precision. Use float32 with x64 disabled

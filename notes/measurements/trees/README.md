@@ -42,3 +42,38 @@ Implications: do not reuse the interpolation placement rule for trees. On
 JAX, keep trees in the loop. On Pallas, preparation helps, but its storage
 should scale with dependency classes, not trees. Automatic dispatch stays
 within the measured envelope.
+
+## Grouping as a compiler decision
+
+Automatic preparation now adds the terms of a scalar sum that share their
+dependencies (time, duration, policy) first, then cuts once at each class
+sum whose terms are expensive. A second placement rule for JAX prepares
+time- and duration-dependent values only when they contain a lookup such
+as interpolation, so trees stay in the loop there while interpolated
+tables are still prepared. [`ensemble.py`](ensemble.py) now compares one
+prepared value per tree ("tree", the sum in written order), per dependency
+class ("class") and the JAX rule ("placed"). [Raw results](ensemble-grouped.jsonl);
+same hardware and protocol as above.
+
+| Policies | Trees | Ordinary JAX | Tree, JAX | Class, JAX | Placed, JAX | Tree, Pallas | Class, Pallas | Prepared MB (tree / class / placed) | Arrays |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,025 | 8 | 10.33 | 12.43 | 11.56 | 10.17 | 1.53 | 1.41 | 10.34 / 5.91 / 0.01 | 12 / 8 / 3 |
+| 1,025 | 32 | 12.46 | 19.28 | 14.69 | 11.18 | 2.87 | 1.89 | 41.38 / 14.78 / 0.04 | 51 / 20 / 9 |
+| 8,192 | 8 | 86.43 | 91.61 | 94.07 | 86.84 | 11.08 | 9.69 | 82.61 / 47.22 / 0.10 | 12 / 8 / 3 |
+| 8,192 | 32 | 88.14 | 108.05 | 94.39 | 87.76 | 23.74 | 15.91 | 330.55 / 118.01 / 0.29 | 51 / 20 / 9 |
+
+* **Pallas.** Grouping cut prepared storage by 64% at 32 trees and the
+  8,192-policy median by 33% (23.74 to 15.91 ms; ranges 21.44–25.83
+  against 14.88–16.42).
+* **JAX.** The JAX rule matched ordinary JAX within its range at 8,192
+  policies (87.76 against 88.14 ms at 32 trees) and was faster at 1,025
+  (11.18 against 12.46 ms), preparing only policy-only values (0.29 MB).
+  Grouped preparation with the Pallas rule stayed slower than ordinary JAX.
+* **Leaf updates** still reuse every executable (maximum error 3.6e-7
+  against a fresh ordinary solve).
+* **What remains per tree.** Of the 118 MB at 32 trees, 106 MB are nine
+  exact-duration arrays: the duration class plus eight duration-only
+  sub-branches inside the four joint trees, which the heuristic still cuts
+  separately because the joint trees cannot be prepared as a class.
+  Deciding whether those sub-branches are worth their storage needs the
+  measured cost model.

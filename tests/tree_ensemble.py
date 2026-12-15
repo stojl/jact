@@ -78,7 +78,25 @@ def predictor(trees: list[Any], grouped: bool):
     return predict
 
 
-def valuation(x, prior, leaves, *, count, grouped, engine, prepared, diagnostics=None):
+def valuation(
+    x,
+    prior,
+    leaves,
+    *,
+    count,
+    grouped,
+    engine,
+    prepared,
+    diagnostics=None,
+    placement=None,
+    group=True,
+):
+    """Occupancy for ``count`` trees.
+
+    ``grouped`` reassociates the sum in user code. ``group`` lets the
+    compiler do it, and ``placement`` selects the engine's placement rule
+    (``None`` prepares as for Pallas).
+    """
     trees, _ = ensemble(count)
     predict = predictor(trees, grouped)
     times, sampling = schedule(x.dtype, FULL)
@@ -95,6 +113,8 @@ def valuation(x, prior, leaves, *, count, grouped, engine, prepared, diagnostics
             times,
             12,
             diagnostics=diagnostics,
+            engine=placement,
+            group=group,
         )["recovery"]
         extra: dict[str, Any] = {}
     else:

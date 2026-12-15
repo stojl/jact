@@ -47,6 +47,7 @@ def valuation(
     prepared,
     diagnostics=None,
     form="array",
+    placement=None,
 ):
     times, sampling = schedule(x.dtype, FULL)
 
@@ -68,7 +69,14 @@ def valuation(
             "income": Domain(sampling.payment, 1, prior, True),
         }
         rates = compile_rates(
-            callbacks, domains, x, scale, times, 12, diagnostics=diagnostics
+            callbacks,
+            domains,
+            x,
+            scale,
+            times,
+            12,
+            diagnostics=diagnostics,
+            engine=placement,
         )
     elif form == "pointwise":
         rates = callbacks

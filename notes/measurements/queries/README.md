@@ -246,6 +246,23 @@ Triton call with policy-only trees and four with the full ensemble.
 The largest absolute Pallas differences were 1.20e-7 for occupancy and
 0.000489 for total income, within the comparison tolerances.
 
+### After grouping by dependency
+
+A [rerun](tree-cost-grouped.jsonl) after automatic preparation learned to
+group sums by dependency adds a "placed" column for the JAX placement rule.
+Eight trees now prepare 47.22 MB instead of 82.61 MB.
+
+| Policies | Trees | Output | Ordinary JAX | Prepared JAX | Placed JAX | Prepared Pallas |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| 1,025 | 8 | Occupancy | 10.41 | 11.80 | 10.17 | 1.40 |
+| 1,025 | 8 | Combined | 13.12 | 13.10 | 11.77 | 2.01 |
+| 8,192 | 8 | Occupancy | 86.73 | 94.05 | 86.93 | 9.47 |
+| 8,192 | 8 | Combined | 93.25 | 94.47 | 91.96 | 14.82 |
+
+The combined Pallas solve fell from 17.29 to 14.82 ms (14.39–15.48 ms).
+Two-tree cases were unchanged. The [scale comparison](scale-grouped.jsonl)
+does not use automatic preparation and moved by less than 2% in every case.
+
 ## Paired historical changes
 
 The [paired comparison](paired.py) reruns each disability case whose

@@ -1,4 +1,8 @@
-"""Measure the cost of the same tree program as the prediction probes."""
+"""Measure the cost of the same tree program as the prediction probes.
+
+"jax" prepares with the Pallas placement rule; "placed" uses the JAX rule,
+which keeps time- and duration-dependent trees in the loop.
+"""
 
 import hashlib
 import json
@@ -23,8 +27,9 @@ def run(n, count, combined):
             prepared=label != "ordinary",
             engine="pallas" if label == "pallas" else "jax",
             diagnostics=diagnostics if label == "jax" else None,
+            placement="jax" if label == "placed" else None,
         )
-        for label in ("ordinary", "jax", "pallas")
+        for label in ("ordinary", "jax", "placed", "pallas")
     }
     result = compare(functions, (features, prior, jnp.float32(0.2)), n, 10, mass=1.0)
     return dict(count=count, combined=combined, diagnostics=diagnostics, **result)

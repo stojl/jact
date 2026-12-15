@@ -1,9 +1,11 @@
 """Tree ensembles: size, leaf updates and grouping by dependency.
 
 For each ensemble size, compare ordinary pointwise JAX with automatic
-preparation of each tree and of trees grouped by the features they read,
-on JAX and forced Pallas. Then replace every leaf value at fixed topology
-and check the result changes on the same executable.
+preparation on JAX and forced Pallas: one prepared value per tree ("tree",
+the sum kept in written order) and one per dependency class ("class", the
+compiler's grouping). "placed" uses the JAX placement rule, which keeps
+trees in the loop. Then replace every leaf value at fixed topology and
+check the result changes on the same executable.
 """
 
 import hashlib
@@ -24,21 +26,21 @@ from tests.tree_ensemble import leaf_values, portfolio, valuation  # noqa: E402
 
 
 def run(n, count, gpu):
-    diagnostics = {"each": [], "grouped": []}
+    diagnostics: dict[str, list] = {"tree": [], "class": [], "placed": []}
+    common = dict(grouped=False, prepared=True)
     variants: dict[str, dict] = {
-        "ordinary-jax": dict(grouped=False, prepared=False, engine="jax")
+        "ordinary-jax": dict(grouped=False, prepared=False, engine="jax"),
+        "tree-jax": dict(
+            common, engine="jax", group=False, diagnostics=diagnostics["tree"]
+        ),
+        "class-jax": dict(common, engine="jax", diagnostics=diagnostics["class"]),
+        "placed-jax": dict(
+            common, engine="jax", placement="jax", diagnostics=diagnostics["placed"]
+        ),
     }
-    for grouping in ("each", "grouped"):
-        variants[f"{grouping}-jax"] = dict(
-            grouped=grouping == "grouped",
-            prepared=True,
-            engine="jax",
-            diagnostics=diagnostics[grouping],
-        )
-        if gpu:
-            variants[f"{grouping}-pallas"] = dict(
-                grouped=grouping == "grouped", prepared=True, engine="pallas"
-            )
+    if gpu:
+        variants["tree-pallas"] = dict(common, engine="pallas", group=False)
+        variants["class-pallas"] = dict(common, engine="pallas")
     functions = {
         name: partial(valuation, count=count, **options)
         for name, options in variants.items()

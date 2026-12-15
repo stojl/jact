@@ -14,6 +14,7 @@ from ._local import Pointwise, Shared
 from ._physical import Placement, scan_config, state_storage
 from ._planning import SolverPlan, _SolveInputs, prepare_solve
 from ._schema import InputSchema, InputSpec
+from .cashflows import CashflowDeclaration
 from .model import Model
 from .solver import (
     _format_result,
@@ -80,6 +81,8 @@ class Decision:
     scalar_operations: int = 0
     register_words_per_thread: int = 0
     spill_bytes_per_thread: int = 0
+    preparation: tuple[Mapping[str, Any], ...] = ()
+    preparation_bytes: int = 0
 
 
 def _unsupported(
@@ -108,6 +111,18 @@ def _unsupported(
         if reason := _gpu_compat.stack_exclusion(device):
             return reason
     return None
+
+
+def _preparation(model: Model, cashflows: Any) -> tuple[Mapping[str, Any], ...]:
+    """Placement records of automatically prepared rates bound in a solve."""
+    from ._pointwise import placement_records
+
+    callables: list[Any] = [info.callable for info in model._transition_info.values()]
+    if isinstance(cashflows, CashflowDeclaration):
+        callables.extend(cashflows.cores.values())
+        for _, component in cashflows.components:
+            callables.extend(getattr(component, "payments", {}).values())
+    return placement_records(callables)
 
 
 class PointwiseSolver:
@@ -177,6 +192,7 @@ class PointwiseSolver:
 
     def explain(self, *args: Any, **kwargs: Any) -> Decision:
         """Validate solve arguments and report dispatch without running a kernel."""
+        preparation = _preparation(self.model, kwargs.get("cashflows"))
         plan, inputs, placement = self._prepare(args, kwargs)
         decision = self._select(plan, inputs, placement)
         storage = decision.storage
@@ -193,6 +209,8 @@ class PointwiseSolver:
             devices=placement.devices or (jax.local_devices()[0],),
             storage=storage,
             output_bytes=output_bytes,
+            preparation=preparation,
+            preparation_bytes=sum(int(r["bytes"]) for r in preparation),
         )
 
     @property
