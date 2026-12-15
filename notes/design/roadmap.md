@@ -23,24 +23,18 @@ emitted four Triton calls. The nine-state [GPU comparison](../measurements/queri
 passed at 1,025 and 16,385 policies. At 16,385 with combined output,
 inline JAX, derived JAX and Pallas took 28.15, 28.19 and 9.77 ms.
 
-Earlier runs passed 540 CPU tests with 149 skips, 105 CUDA planning and
-valuation tests, 63 selected CUDA regression tests and an overlapping
-53-test query and tree run. Three logical CPU devices passed six sharding
-tests. These runs precede the final float64 fix. The last change in
-`src/jact/_planning.py` casts the remaining steps to the exact point's
-dtype before division. JAX had rounded 1/12 to float32. The focused CPU
-test now passes. The disability sweep predates this one-line calculation
-change and never used the restricted reducer. Preserve the measured
-source hashes. The scale and later runs have their own manifests.
+The final CUDA check passed 76 tests with four logical CPU device skips
+and four gradient tests reserved for the CPU suite. The float64 boundary
+test passed on both engines. In `DurationOccupancy`, convert the remaining
+step count to the point duration dtype before dividing. Otherwise JAX
+rounds 1/12 to float32, incorrectly excluding exact points. The disability
+sweep predates this fix and never uses duration-restricted occupancy.
 
-**Resume in this order.**
+**Reproduction and next steps**
 
-1. Both scale comparisons are complete. Before rerunning the remaining
-   jobs check live processes with `ps -C python -o pid,etime,cmd`, shell
-   wrappers with `ps -C bash -o pid,etime,cmd`, and row counts with
-   `wc -l notes/measurements/queries/*.jsonl`. Avoid concurrent GPU timings.
-   Check test summaries and exit codes. A partial file alone does not
-   establish a live run.
+1. Review the [paired comparison](../measurements/queries/paired.py) before
+   attributing timing differences between runs to the planner. Check both
+   the median and the range, and keep GPU timings serial.
 2. Use the isolated Python 3.12 environment below. The system Python has
    mismatched JAX plugins. If the RAM-backed environment has disappeared,
    recreate it using the commented commands. The pinned install did not
@@ -55,9 +49,7 @@ export XLA_PYTHON_CLIENT_PREALLOCATE=false JAX_ENABLE_X64=0
 out=notes/measurements/queries
 ```
 
-3. Inspect `/tmp/queries-cpu-complete` and `/tmp/queries-verified-gpu`.
-   Confirm the float64 cutoff test on both engines, including the point
-   just below, exactly at and just above 1/12. If needed rerun the tests
+3. Recheck the duration cutoff, gradients and sharding using the commands
    below. The CPU suite includes the expensive shared-gradient comparisons
    against ordinary JAX for features, durations and runtime tables.
 
@@ -70,18 +62,10 @@ ruff check src tests benchmarks/benchmark_disability.py benchmarks/benchmark_que
 git diff --check
 ```
 
-4. Verify the remaining raw results and add tables to the experiment
-   README. Expect five lines each for `scale-gpu.jsonl` and `scale-cpu.jsonl`,
-   three for `fitting.jsonl`, nine for `trees.jsonl` and two environment
-   records plus one row per absolute historical change of at least 5%
-   for `paired.jsonl`. Check numerical errors, medians, sample ranges,
-   scratch bytes and Triton calls. The hybrid fitting benchmark uses
-   the existing JAX pullback and native forward execution. Keep that
-   distinction in the report. Compare tree cost for two versus eight
-   trees with and without income and counts. Check whether the 19.9%
-   historical increase for 1,025 shared ordinary JAX policies persists
-   in paired samples. If a job failed, preserve the partial output and
-   rerun just that job to a fresh file using the commands below.
+4. Reproduce the scale, derivative and tree experiments as needed.
+   For an interleaved comparison against a different baseline, set the
+   reference and current paths in `paired.py` and check that all 66 case
+   keys match. Save raw results and environment records to fresh files.
 
 ```bash
 python benchmarks/benchmark_query_scale.py
@@ -93,9 +77,9 @@ for precision in 0 1; do
 done
 ```
 
-5. Update items 4 and 5 from these results. Only one physical GPU is
-   installed. Multi-GPU throughput remains open. Follow the design steps
-   under item 3 before proposing public syntax. Keep the measurement manifests with each experiment.
+5. Follow the design steps under item 3 before proposing public syntax.
+   Measure grouped tree preparation under item 4. Multi-GPU throughput
+   remains open under item 5.
 
 ## What the first valuation established
 
@@ -207,6 +191,11 @@ short recording intervals coexist with long snapshot intervals.
 uses split and missing-value predictions from XGBoost 3.4.1.
 [Tests](../../tests/test_tree_queries.py) compare ordinary and prepared
 recurrent valuations with a shared score for recovery and income.
+[Eight-tree timings](../measurements/queries/README.md#tree-placement)
+showed a JAX regression in every case. At 8,192 policies with combined
+outputs, automatic preparation used 82.61 MB and took 99.13 ms compared
+with ordinary JAX at 93.28 ms. Do not generalize the interpolation
+heuristic to cheap tree comparisons on this evidence.
 The fixture is small and the tree structure is static. Follow up with
 larger ensembles, parameter updates to leaves at fixed topology and a
 comparison of the cost of preparing many individual tree factors against
@@ -222,7 +211,13 @@ placement rule across these workloads.
 
 ## 5. Expand execution where measurements justify it
 
-Use validated JAX gradients as the reference for accelerated derivatives.
+The [hybrid run](../measurements/queries/README.md#fitted-model-derivatives)
+used native forward execution and JAX recomputation. Its three-update
+median was 40.82 ms versus 41.26 ms for JAX. The sample ranges overlap.
+Keep JAX as the derivative reference. The nine-state CPU workload
+benefited from sharing fields, reducing the larger combined median from
+1,054 to 459 ms. Compare cache-sized policy blocks on additional models
+before deciding whether a specialized CPU backend is warranted.
 The [sharding tests](../../tests/test_pallas_sharding.py) now compare
 independently scheduled outputs and duration restrictions on three
 logical CPU devices. Physical multi-GPU scaling remains unmeasured on
@@ -230,8 +225,6 @@ the single RTX A4000. On a host with at least two GPUs, run the native
 sharding suite, then compare one GPU and all devices at the same uneven
 batch size. Check per-policy order, padding and terminal axes against JAX
 before timing. Separate device-resident execution from host transfers.
-Benchmark optimized JAX on CPU before deciding whether a specialized CPU
-backend is warranted.
 
 ## Verification for each experiment
 

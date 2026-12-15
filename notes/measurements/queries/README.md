@@ -183,3 +183,83 @@ leaves were below 2.4e-6. The smaller combined Pallas samples spanned
 0.92–3.41 ms, so the median alone understates the variability. These
 measurements support testing CPU field sharing before considering another
 backend. The reference and shared runs also use different output bindings.
+
+## Fitted-model derivatives
+
+The existing [hybrid benchmark](../../../benchmarks/benchmark_gpu_fitting.py)
+uses Pallas for the forward solve and recomputes a JAX solve for the
+derivative. At 1,025 policies the [ten-sample run](fitting.jsonl) gave
+a median of 3.50 ms for a directional derivative versus 3.28 ms for JAX.
+Three parameter updates took 40.82 ms versus 41.26 ms. The hybrid update
+samples ranged from 40.73 to 45.17 ms, so the small median advantage
+provides little evidence for switching the default.
+
+The seven-policy derivative probes include reverse products, batched
+gradients, a second derivative, zero initial mass and perturbations around
+an event. The largest probe difference was 2.99e-8 or less. The central
+difference on a smooth network bias differed from the analytic result by
+1.05e-7 or less. At full batch size the logical pullback leaves occupied
+4,140 bytes for the hybrid and 1,845,288 bytes for JAX. These counts
+precede optimization, include aliases and cannot establish peak memory.
+
+## Tree placement
+
+The [cost comparison](tree_cost.py) evaluates the first two policy-only
+trees or all eight trees, including duration, attained age and joint
+splits. The [raw results](trees.jsonl) include preparation decisions,
+temporary storage estimates and ten interleaved samples per executable.
+The combined solve returns occupancy, income, exposure and recovery counts.
+Times are resident warm medians in milliseconds.
+
+| Policies | Trees | Output | Ordinary JAX | Prepared JAX | Prepared Pallas |
+| ---: | ---: | --- | ---: | ---: | ---: |
+| 1,025 | 2 | Occupancy | 4.84 | 4.84 | 0.46 |
+| 1,025 | 2 | Combined | 6.48 | 6.88 | 0.60 |
+| 1,025 | 8 | Occupancy | 10.33 | 12.43 | 1.56 |
+| 1,025 | 8 | Combined | 13.24 | 14.94 | 2.31 |
+| 8,192 | 2 | Occupancy | 4.23 | 3.88 | 1.95 |
+| 8,192 | 2 | Combined | 7.25 | 7.25 | 3.08 |
+| 8,192 | 8 | Occupancy | 86.58 | 91.97 | 10.49 |
+| 8,192 | 8 | Combined | 93.28 | 99.13 | 17.29 |
+
+For the larger combined solve, two trees prepared one 32,768-byte policy
+factor. Eight trees prepared 82,613,920 bytes, including three policy by
+time arrays and four arrays for exact durations. The JAX scratch estimate
+rose from 27,250,328 bytes for ordinary evaluation to 109,826,816 bytes
+with preparation. Ordinary JAX took 93.09–93.46 ms versus 98.61–99.74 ms
+with preparation. The analogous Pallas range was 16.65–18.27 ms.
+All eight-tree cases were slower with preparation on JAX. Retain the
+ordinary path for cheap comparisons and test grouping factors by dependency
+before extending the interpolation heuristic to trees. Pallas used one
+Triton call with policy-only trees and four with the full ensemble.
+The largest absolute Pallas differences were 1.20e-7 for occupancy and
+0.000489 for total income, within the comparison tolerances.
+
+## Paired historical changes
+
+The [paired comparison](paired.py) reruns each disability case whose
+warm median moved by at least 5% from the [previous run](../shared/results.jsonl).
+It interleaves the legacy binding and the query binding in one process.
+The [raw results](paired.jsonl) hold one environment record per precision.
+No float64 case crossed the threshold. Ten float32 cases did, with
+historical ratios from 0.90 to 1.20. Paired query medians were within
+1% of legacy medians in every case and outputs were bit-identical.
+
+| Shared | Compressed | Preparation | Engine | Policies | Block | Historical ratio | Legacy ms | Query ms | Ratio |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| No | No | Pointwise | JAX | 1,025 | — | 1.082 | 41.21 | 41.27 | 1.001 |
+| Yes | No | Ordinary | JAX | 1,025 | — | 1.199 | 43.63 | 43.81 | 1.004 |
+| Yes | No | Automatic | Pallas | 1,025 | — | 1.074 | 2.42 | 2.42 | 1.001 |
+| Yes | Yes | Pointwise | JAX | 8,192 | — | 1.090 | 64.42 | 64.98 | 1.009 |
+| Yes | Yes | Manual | JAX | 8,192 | — | 1.057 | 38.39 | 38.51 | 1.003 |
+| Yes | Yes | Automatic | JAX | 8,192 | — | 1.073 | 40.68 | 40.76 | 1.002 |
+| Yes | Yes | Automatic | JAX | 8,192 | 1,024 | 1.062 | 38.68 | 38.66 | 0.999 |
+| Yes | Yes | Ordinary | JAX | 1,025 | — | 0.950 | 58.70 | 58.84 | 1.002 |
+| Yes | Yes | Manual | JAX | 1,025 | — | 1.091 | 36.04 | 36.00 | 0.999 |
+| Yes | Yes | Automatic | JAX | 1,025 | — | 0.904 | 33.51 | 33.46 | 0.998 |
+
+The 19.9% historical increase for shared ordinary JAX at 1,025 policies
+did not persist in paired samples. Single samples reached 68.76 and
+91.10 ms in two query runs, so compare ranges as well as medians. The
+historical changes reflect process and machine variability rather than
+the planner.
