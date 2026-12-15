@@ -168,9 +168,16 @@ def prepare_queries(
     payments: Mapping[str, Payments] | None = None,
     occupancy: Occupancy | Mapping[str, Occupancy] | None = None,
     cashflows: cf.CashflowDeclaration | None = None,
+    checkpoint_every: int | None = None,
     **options: Any,
 ):
-    """Compile the selected measures into a single fused solver plan."""
+    """Compile the selected measures into a single fused solver plan.
+
+    ``checkpoint_every`` sets the reverse-mode checkpoint interval in steps
+    for several occupancy schedules on the reference scan. It must be a
+    multiple of their base interval. Larger groups save fewer carries but
+    store per-step residuals inside each group.
+    """
     if measures and payments and measures.keys() & payments.keys():
         raise ValueError("Payment and measure output names must be distinct.")
     plan, inputs, placement = _prepare_outputs(
@@ -181,6 +188,19 @@ def prepare_queries(
     default = plan.record_every
     if occupancy is not None:
         plan = _bind_occupancy(plan, occupancy, options["steps_per_unit"])
+    if checkpoint_every is not None:
+        every = _validate_positive_integer("checkpoint_every", checkpoint_every)
+        reducer = plan.probability
+        if not isinstance(reducer, OccupancySet):
+            raise ValueError("checkpoint_every requires several occupancy schedules.")
+        if every % plan.record_every or plan.config.n_steps % every:
+            raise ValueError(
+                "checkpoint_every must be a multiple of the snapshot base "
+                "and divide the step count."
+            )
+        plan = plan._replace(
+            probability=reducer._replace(group=every // plan.record_every)
+        )
     if measures:
         plan = _add_measures(model, plan, inputs.initial.states, measures)
     schedules = {name: q.every for name, q in (payments or {}).items()}

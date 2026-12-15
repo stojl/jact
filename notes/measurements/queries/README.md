@@ -309,6 +309,39 @@ Reverse mode depends on the base interval. A one-step base makes the
 checkpointed scan save the carry at every step. At 8,192 policies the
 fused coprime gradient needed 2.7 times the scratch of two separate solves
 while running four times faster. The nested gradient avoided the separate
-monthly exposure solve and needed a quarter of the legacy scratch. Before
-public syntax, decide whether to checkpoint on a coarser interval than the
-snapshot base or to warn when intervals share a small common divisor.
+monthly exposure solve and needed a quarter of the legacy scratch.
+
+### Checkpoint groups
+
+The private `checkpoint_every` option of `prepare_queries` checkpoints
+groups of base blocks in the reference scan. It must be a multiple of the
+snapshot base and divide the step count. The default checkpoints every
+base block. The [sweep](checkpoint_groups.py) differentiates the same
+disabled occupancy loss at 8,192 policies. The [raw results](checkpoint-groups.jsonl)
+hold five samples per row after two discarded calls. The solver was
+refactored after the run to name the reshape function, without changing
+its behavior, so its recorded source hash differs.
+
+| Scenario | Group | Checkpoint steps | Gradient scratch MB | Gradient ms | Forward ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Coprime | 1 | 1 | 4,436.0 | 233.30 | 73.40 |
+| Coprime | 4 | 4 | 1,366.6 | 459.57 | 74.60 |
+| Coprime | 10 | 10 | 960.4 | 443.55 | 74.38 |
+| Coprime | 18 | 18 | 1,088.6 | 439.34 | 74.28 |
+| Coprime | 24 | 24 | 1,268.5 | 437.70 | 74.26 |
+| Coprime | 72 | 72 | 3,066.2 | 436.76 | 74.32 |
+| Nested | 1 | 12 | 901.3 | 446.08 | 62.68 |
+| Nested | 2 | 24 | 1,688.2 | 690.01 | 62.90 |
+| Nested | 5 | 60 | 3,012.1 | 687.78 | 62.79 |
+
+The 40-step coprime group took 436.85 ms with 1,835.8 MB. Gradients
+changed by at most 4.0e-9 between groups. With a one-step base, a ten-step
+group reduced gradient scratch by 78% to 960 MB, below the 1,626 MB for
+separate solves, but nearly doubled gradient time. Every group above one
+cost about the same time, so the penalty comes from storing per-step
+residuals inside a group rather than from the group length. A twelve-step
+base already holds twelve steps per checkpoint. Grouping it further
+increased both scratch and time. Forward medians changed by at most 1.6%.
+The default stays at one group. Use a group near the square root of the
+step count only when gradient memory is the binding constraint and the
+base is small.

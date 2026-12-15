@@ -1832,9 +1832,12 @@ def _midpoint_impl(
 
     # Rematerialize one recorded block at a time during reverse-mode so the
     # transpose does not need to retain every inner solver step.
-    block_scan = _jax_checkpoint(block_scan)
+    checkpointed = _jax_checkpoint(block_scan)
     initial_probability = prob_callback(state_0)
     block_indices = jnp.arange(n_records, dtype=jnp.int32)
+    # Several occupancy schedules can lower the snapshot base to one step.
+    # Checkpoint groups of base blocks so reverse mode keeps fewer carries.
+    group = prob_callback.group if isinstance(prob_callback, OccupancySet) else 1
     # Pair cheap marginal-only steps to amortize loop and kernel launches.
     # Keep one copy of the body for wide grids and nested recording intervals.
     compact = len(config.marginal_states | config.empty_density_states) == len(state_0)
@@ -1860,12 +1863,29 @@ def _midpoint_impl(
                 return carry._replace(density=density)
 
             state = tuple(resize(i, carry) for i, carry in enumerate(state))
-        (state, final_terminal_totals), outputs = jax.lax.scan(
-            block_scan,
-            (state, final_terminal_totals),
-            block_indices[start:end],
-            unroll=2 if pair_steps and (end - start) % 2 == 0 else 1,
-        )
+        if group > 1 and len(ends) == 1:
+
+            def group_scan(carry: Any, first: jnp.ndarray) -> Any:
+                indices = first + jnp.arange(group, dtype=jnp.int32)
+                return jax.lax.scan(block_scan, carry, indices)
+
+            (state, final_terminal_totals), outputs = jax.lax.scan(
+                _jax_checkpoint(group_scan),
+                (state, final_terminal_totals),
+                block_indices[::group],
+            )
+
+            def ungroup(x: jnp.ndarray) -> jnp.ndarray:
+                return x.reshape((n_records, *x.shape[2:]))
+
+            outputs = jax.tree_util.tree_map(ungroup, outputs)
+        else:
+            (state, final_terminal_totals), outputs = jax.lax.scan(
+                checkpointed,
+                (state, final_terminal_totals),
+                block_indices[start:end],
+                unroll=2 if pair_steps and (end - start) % 2 == 0 else 1,
+            )
         stages.append(outputs)
         start = end
     probability, cashflow_streams = (

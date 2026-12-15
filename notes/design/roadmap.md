@@ -78,12 +78,15 @@ done
 ```
 
 5. Follow the design steps under item 3 before proposing public syntax.
-   Multiple occupancy schedules are complete. Their reverse-mode
-   checkpoint interval is the next item 3 step. Measure grouped tree
-   preparation under item 4. Multi-GPU throughput remains open under item 5.
+   Multiple occupancy schedules and their checkpoint groups are measured.
+   Next, compare ordinary gradient time and scratch across `record_every`.
+   Measure grouped tree preparation under item 4. Multi-GPU throughput
+   remains open under item 5.
 
 ```bash
-python notes/measurements/queries/occupancy_schedules.py  # PYTHONPATH=src:benchmarks:.
+export PYTHONPATH=src:benchmarks:notes/measurements/queries:.
+python "$out/occupancy_schedules.py" > "$out/schedules-new.jsonl"
+python "$out/checkpoint_groups.py" > "$out/checkpoint-groups-new.jsonl"
 ```
 
 ## What the first valuation established
@@ -197,11 +200,17 @@ With coprime three- and eight-step schedules the base falls to one step.
 The fused gradient then ran four times faster but needed 4.44 GB of
 scratch against 1.63 GB for separate solves.
 
-**Next.** Decouple the reverse-mode checkpoint interval from the snapshot
-base, for example by checkpointing on the original `record_every` and
-emitting base snapshots inside each block. Measure gradient scratch
-for the coprime case again. Then decide the public result layout for
-named snapshots alongside the payment naming question above.
+A private `checkpoint_every` option now separates the reverse-mode
+checkpoint interval from the snapshot base. [Grouping ten one-step blocks](../measurements/queries/README.md#checkpoint-groups)
+reduced coprime gradient scratch to 960 MB, below separate solves, but
+raised gradient time from 233 to 444 ms. Grouping a twelve-step base made
+both worse. The default keeps one checkpoint per base block.
+
+The same sweep shows that a twelve-step block costs nearly twice the
+gradient time of one-step blocks, which store no per-step residuals.
+Check whether ordinary `record_every=12` gradients pay the same penalty
+before proposing a separate public checkpoint interval. Then decide the
+public result layout for named snapshots alongside payment naming.
 
 ## 4. Validate broader workloads
 

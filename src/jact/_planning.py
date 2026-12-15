@@ -192,6 +192,8 @@ class OccupancySet(NamedTuple):
 
     requests: tuple[OccupancySnapshot, ...]
     steps_per_unit: int
+    # Base blocks per reverse-mode checkpoint in the reference scan.
+    group: int = 1
 
     def reducer(self, request: OccupancySnapshot) -> DurationOccupancy | None:
         """The duration restriction, or None for ordinary state probability."""

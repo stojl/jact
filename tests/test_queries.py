@@ -1,5 +1,6 @@
 """Private query semantics independent of the public output syntax."""
 
+from functools import partial
 from typing import Any
 
 import jax
@@ -356,6 +357,23 @@ def test_occupancy_schedules(case):
         rtol=1e-6,
     )
     assert plan.output_sizes(1) == (6, 4, 4)
+    # A grouped checkpoint also regroups streams recorded on the base interval.
+    grouped = solver._execute(
+        *prepare_queries(
+            model,
+            **options,
+            occupancy={"year": Occupancy(every=4), "horizon": Occupancy(every=8)},
+            measures={"time": Exposure("b", every=4)},
+            checkpoint_every=8,
+        )
+    )
+    np.testing.assert_allclose(grouped.probability["year"], legacy(4), rtol=1e-6)
+    assert grouped.cashflows is not None
+    np.testing.assert_allclose(
+        np.asarray(grouped.cashflows["time"]),
+        np.asarray(exposure.cashflows["time"]).reshape(2, 2, 1).sum(1),
+        rtol=1e-6,
+    )
 
     invalid: Any
     for invalid, error in (
@@ -391,12 +409,13 @@ def test_occupancy_schedule_gradient():
             for weight, every in zip(weights.values(), (3, 4))
         )
 
-    def combined(x):
+    def combined(x, checkpoint_every=None):
         result = solver._execute(
             *prepare_queries(
                 model,
                 **options,
                 occupancy={"fine": Occupancy(every=3), "coarse": Occupancy(every=4)},
+                checkpoint_every=checkpoint_every,
                 scale=x,
             )
         )
@@ -409,3 +428,12 @@ def test_occupancy_schedule_gradient():
     np.testing.assert_allclose(
         jax.grad(combined)(0.7), jax.grad(legacy)(0.7), rtol=1e-5
     )
+    # Grouped checkpoints change only the reverse-mode schedule.
+    grouped = partial(combined, checkpoint_every=6)
+    np.testing.assert_allclose(grouped(0.7), legacy(0.7), rtol=1e-6)
+    np.testing.assert_allclose(jax.grad(grouped)(0.7), jax.grad(legacy)(0.7), rtol=1e-5)
+    for invalid in (5, 0, 24):
+        with pytest.raises(ValueError, match="checkpoint_every"):
+            combined(0.7, checkpoint_every=invalid)
+    with pytest.raises(ValueError, match="several"):
+        prepare_queries(model, **options, occupancy=Occupancy(), checkpoint_every=1)
