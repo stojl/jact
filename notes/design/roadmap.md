@@ -352,6 +352,17 @@ Agreed on 15 December 2026 after `1191cda`, in priority order.
    Dropped; keep `-n 4` and revisit only if it recurs, with
    `python -X faulthandler` to capture the native stack.
 
+5. **Make the test suites cheaper.** Verification is too slow for the
+   edit loop: the CPU suite takes about 2.2 min on four workers and 6.5
+   min in one process (785 tests), and the two GPU lists take another
+   3.5 min. Most cost is XLA compilation of full 30-year, 360-step solves,
+   repeated per parameter combination. Measure per-test durations once
+   (`--durations`), then shorten horizons and grids where a test checks
+   structure rather than long-run numerics, share compiled solves through
+   module-scoped fixtures, trim redundant parametrizations, and mark the
+   long equivalence and benchmark-derived workloads `slow` so a fast
+   default subset runs in under 30 s. Keep the full lists for commits.
+
 Deferred: validating a model calibrated to real product data (no data
 is available; the [income protection model](../../tests/product_workload.py)
 has a real product's structure with illustrative parameters); promoting
