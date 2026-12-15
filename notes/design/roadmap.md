@@ -78,15 +78,16 @@ done
 ```
 
 5. Follow the design steps under item 3 before proposing public syntax.
-   Multiple occupancy schedules and their checkpoint groups are measured.
-   Next, compare ordinary gradient time and scratch across `record_every`.
-   Measure grouped tree preparation under item 4. Multi-GPU throughput
-   remains open under item 5.
+   Multiple occupancy schedules, checkpoint groups and per-step
+   rematerialization are measured. The public checkpoint interval is the
+   next item 3 decision. Measure grouped tree preparation under item 4.
+   Multi-GPU throughput remains open under item 5.
 
 ```bash
 export PYTHONPATH=src:benchmarks:notes/measurements/queries:.
 python "$out/occupancy_schedules.py" > "$out/schedules-new.jsonl"
 python "$out/checkpoint_groups.py" > "$out/checkpoint-groups-new.jsonl"
+python "$out/record_gradients.py" > "$out/record-gradients-new.jsonl"
 ```
 
 ## What the first valuation established
@@ -194,23 +195,23 @@ reconstruction on both engines, including boundaries on both sides of the
 63-step Pallas stage transition. [Reverse-mode tests](../../tests/test_queries.py)
 match separate solves. All 864 legacy schemas still match.
 [Measurements](../measurements/queries/README.md#occupancy-schedules)
-at 8,192 policies show the fused JAX forward at 64.08 ms against 185.21 ms
-for three separate solves with nested schedules, and Pallas at 9.50 ms.
-With coprime three- and eight-step schedules the base falls to one step.
-The fused gradient then ran four times faster but needed 4.44 GB of
-scratch against 1.63 GB for separate solves.
+at 8,192 policies show the fused JAX forward at 64.34 ms against 185.65 ms
+for three separate solves with nested schedules, and Pallas at 9.83 ms.
 
-A private `checkpoint_every` option now separates the reverse-mode
-checkpoint interval from the snapshot base. [Grouping ten one-step blocks](../measurements/queries/README.md#checkpoint-groups)
-reduced coprime gradient scratch to 960 MB, below separate solves, but
-raised gradient time from 233 to 444 ms. Grouping a twelve-step base made
-both worse. The default keeps one checkpoint per base block.
+**Reverse mode.** The reference scan now rematerializes each step inside
+a recorded block. [Ordinary gradients](../measurements/queries/README.md#ordinary-gradients-and-the-recording-interval)
+at `record_every=12` took 32% less time and 37% less scratch on the GPU.
+The fitting benchmark's three updates fell from 41.23 to 29.30 ms. A
+private `checkpoint_every` option groups base blocks when several
+schedules lower the base to one step. An 18-step group reduced coprime
+gradient scratch from 4.44 GB to 0.60 GB for 28% more time. The default
+keeps one checkpoint per base block.
 
-The same sweep shows that a twelve-step block costs nearly twice the
-gradient time of one-step blocks, which store no per-step residuals.
-Check whether ordinary `record_every=12` gradients pay the same penalty
-before proposing a separate public checkpoint interval. Then decide the
-public result layout for named snapshots alongside payment naming.
+**Next.** A one-step `record_every` is still the fastest ordinary
+gradient and needs the most scratch. Decide whether the public solver
+should offer a checkpoint interval, using the recording and group sweeps.
+Then decide the public result layout for named snapshots alongside
+payment naming.
 
 ## 4. Validate broader workloads
 
@@ -241,7 +242,8 @@ placement rule across these workloads.
 The [hybrid run](../measurements/queries/README.md#fitted-model-derivatives)
 used native forward execution and JAX recomputation. Its three-update
 median was 40.82 ms versus 41.26 ms for JAX. The sample ranges overlap.
-Keep JAX as the derivative reference. The nine-state CPU workload
+After per-step rematerialization the same updates took 28.25 ms for the
+hybrid and 29.30 ms for JAX. Keep JAX as the derivative reference. The nine-state CPU workload
 benefited from sharing fields, reducing the larger combined median from
 1,054 to 459 ms. Compare cache-sized policy blocks on additional models
 before deciding whether a specialized CPU backend is warranted.

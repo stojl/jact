@@ -1813,8 +1813,11 @@ def _midpoint_impl(
             return (next_state, interval_totals, terminal_totals), None
 
         # Streamed views restart at each record. Terminal views carry across records.
+        # Rematerialize each step inside a recorded block during reverse mode.
+        # Storing per-step residuals across the block costs more than the
+        # extra forward step on the measured GPU workloads.
         (interval_state, interval_totals, terminal_totals), _ = jax.lax.scan(
-            step_scan,
+            _jax_checkpoint(step_scan) if record_every > 1 else step_scan,
             (interval_state, initial_interval_totals, terminal_totals),
             offsets,
             unroll=2 if config.pair_steps and record_every % 2 == 0 else 1,
@@ -1866,8 +1869,9 @@ def _midpoint_impl(
         if group > 1 and len(ends) == 1:
 
             def group_scan(carry: Any, first: jnp.ndarray) -> Any:
+                # Nested rematerialization keeps only carries inside a group.
                 indices = first + jnp.arange(group, dtype=jnp.int32)
-                return jax.lax.scan(block_scan, carry, indices)
+                return jax.lax.scan(checkpointed, carry, indices)
 
             (state, final_terminal_totals), outputs = jax.lax.scan(
                 _jax_checkpoint(group_scan),

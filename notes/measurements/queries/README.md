@@ -285,17 +285,19 @@ disabled exposure, giving a twelve-step base. The coprime scenario requests
 three- and eight-step occupancy, giving a one-step base. Gradients use a
 weighted sum of disabled occupancy and exposure with respect to each
 policy's scale. The script was line-wrapped by the formatter after the
-run. Its syntax tree is unchanged, but the recorded hash refers to the
-unwrapped file. The [raw results](schedules.jsonl) include environment,
-scratch estimates and ten interleaved samples. Times are warm medians in
-milliseconds and scratch is the compiled temporary size in MB.
+first run. Its syntax tree is unchanged, but the hash recorded in
+[the first run](schedules.jsonl) refers to the unwrapped file. The
+[current results](schedules-remat.jsonl) use the solver with per-step
+rematerialization described below. Times are warm medians in
+milliseconds from ten interleaved samples. Scratch is the compiled
+temporary size in MB.
 
 | Policies | Scenario | Legacy | Fused JAX | Fused Pallas | Legacy gradient | Fused gradient | Legacy gradient scratch | Fused gradient scratch |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1,025 | Nested | 20.93 | 8.74 | 1.42 | 180.23 | 81.35 | 547.7 | 132.0 |
-| 1,025 | Coprime | 16.18 | 9.10 | 1.25 | 161.43 | 35.71 | 203.5 | 555.0 |
-| 8,192 | Nested | 185.21 | 64.08 | 9.50 | 1,114.86 | 501.77 | 4,377.1 | 1,054.7 |
-| 8,192 | Coprime | 130.08 | 73.99 | 8.66 | 932.16 | 234.36 | 1,625.9 | 4,436.0 |
+| 1,025 | Nested | 21.62 | 9.05 | 1.44 | 122.28 | 45.30 | 547.7 | 72.6 |
+| 1,025 | Coprime | 16.65 | 9.40 | 1.33 | 97.94 | 35.89 | 193.0 | 555.0 |
+| 8,192 | Nested | 185.65 | 64.34 | 9.83 | 825.44 | 302.32 | 4,377.1 | 579.7 |
+| 8,192 | Coprime | 130.26 | 74.22 | 8.62 | 638.52 | 234.52 | 1,542.5 | 4,436.0 |
 
 All leaves agreed with the legacy solves to 3.3e-7 and all gradients to
 3.4e-8. Pallas emitted four Triton calls per projection. Sample ranges did
@@ -304,44 +306,74 @@ scratch for nested schedules, from 38.9 to 26.7 MB at 8,192 policies.
 The coprime JAX forward used 47.6 MB against 40.2 MB because it reduces
 at every step before striding. Output requirements give 16.4 MB for the
 coprime occupancy, compared with 71.0 MB for the dense base history.
+Before per-step rematerialization the fused gradients at 8,192 policies
+took 501.77 and 234.36 ms and legacy gradients took 1,114.86 and 932.16 ms.
 
-Reverse mode depends on the base interval. A one-step base makes the
-checkpointed scan save the carry at every step. At 8,192 policies the
-fused coprime gradient needed 2.7 times the scratch of two separate solves
-while running four times faster. The nested gradient avoided the separate
-monthly exposure solve and needed a quarter of the legacy scratch.
+A one-step base makes the checkpointed scan save the carry at every step.
+The ungrouped coprime gradient therefore needs 2.9 times the scratch of
+two separate solves while running 2.7 times faster.
 
 ### Checkpoint groups
 
 The private `checkpoint_every` option of `prepare_queries` checkpoints
-groups of base blocks in the reference scan. It must be a multiple of the
-snapshot base and divide the step count. The default checkpoints every
-base block. The [sweep](checkpoint_groups.py) differentiates the same
-disabled occupancy loss at 8,192 policies. The [raw results](checkpoint-groups.jsonl)
-hold five samples per row after two discarded calls. The solver was
-refactored after the run to name the reshape function, without changing
-its behavior, so its recorded source hash differs.
+groups of base blocks in the reference scan and rematerializes each block
+inside a group. It must be a multiple of the snapshot base and divide the
+step count. The default checkpoints every base block. The
+[sweep](checkpoint_groups.py) differentiates the disabled occupancy loss
+at 8,192 policies. The [current results](checkpoint-groups-remat.jsonl)
+hold five samples per row after two discarded calls.
 
 | Scenario | Group | Checkpoint steps | Gradient scratch MB | Gradient ms | Forward ms |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Coprime | 1 | 1 | 4,436.0 | 233.30 | 73.40 |
-| Coprime | 4 | 4 | 1,366.6 | 459.57 | 74.60 |
-| Coprime | 10 | 10 | 960.4 | 443.55 | 74.38 |
-| Coprime | 18 | 18 | 1,088.6 | 439.34 | 74.28 |
-| Coprime | 24 | 24 | 1,268.5 | 437.70 | 74.26 |
-| Coprime | 72 | 72 | 3,066.2 | 436.76 | 74.32 |
-| Nested | 1 | 12 | 901.3 | 446.08 | 62.68 |
-| Nested | 2 | 24 | 1,688.2 | 690.01 | 62.90 |
-| Nested | 5 | 60 | 3,012.1 | 687.78 | 62.79 |
+| Coprime | 1 | 1 | 4,436.0 | 233.90 | 73.62 |
+| Coprime | 4 | 4 | 1,267.2 | 320.80 | 74.97 |
+| Coprime | 10 | 10 | 694.3 | 305.19 | 74.53 |
+| Coprime | 18 | 18 | 600.2 | 300.10 | 74.58 |
+| Coprime | 24 | 24 | 613.4 | 298.91 | 74.53 |
+| Coprime | 40 | 40 | 736.1 | 296.91 | 74.53 |
+| Coprime | 72 | 72 | 1,077.3 | 296.00 | 74.42 |
+| Nested | 1 | 12 | 567.9 | 302.09 | 62.72 |
+| Nested | 2 | 24 | 412.7 | 364.99 | 62.89 |
+| Nested | 5 | 60 | 341.5 | 363.27 | 62.80 |
 
-The 40-step coprime group took 436.85 ms with 1,835.8 MB. Gradients
-changed by at most 4.0e-9 between groups. With a one-step base, a ten-step
-group reduced gradient scratch by 78% to 960 MB, below the 1,626 MB for
-separate solves, but nearly doubled gradient time. Every group above one
-cost about the same time, so the penalty comes from storing per-step
-residuals inside a group rather than from the group length. A twelve-step
-base already holds twelve steps per checkpoint. Grouping it further
-increased both scratch and time. Forward medians changed by at most 1.6%.
-The default stays at one group. Use a group near the square root of the
-step count only when gradient memory is the binding constraint and the
-base is small.
+Gradients changed by at most 4.0e-9 between groups. An 18-step coprime
+group needed 86% less scratch than no grouping and 61% less than two
+separate solves. It took 28% longer than no grouping and less than half
+the time of separate solves. Grouping a twelve-step base reduced scratch
+by up to 40% and added about 20% to gradient time. Forward medians
+changed by at most 1.9%. The default stays at one group, matching the
+speed-first behavior of the public solver at `record_every=1`.
+
+The [first sweep](checkpoint-groups.jsonl) predates rematerialization
+inside groups and inner steps. Every group above one then took about
+440 ms for coprime schedules, and the ten-step group needed 960 MB.
+
+## Ordinary gradients and the recording interval
+
+The [recording sweep](record_gradients.py) differentiates ordinary
+`model.solve` with respect to the onset scale at 8,192 policies for each
+`record_every`. The [baseline](record-gradients.jsonl) stored per-step
+residuals inside each recorded block. The reference scan now
+rematerializes each step inside a block of more than one step
+([results](record-gradients-remat.jsonl)). Forward execution is
+unchanged. Gradients agreed with the baseline to 2.3e-10 on CPU.
+
+| `record_every` | Baseline gradient ms | Current gradient ms | Baseline scratch MB | Current scratch MB | Forward ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 233.67 | 233.68 | 4,376.9 | 4,376.9 | 73.51 |
+| 2 | 500.76 | 351.02 | 2,309.8 | 2,254.1 | 68.98 |
+| 3 | 478.45 | 330.96 | 1,626.0 | 1,542.5 | 66.64 |
+| 6 | 455.96 | 311.72 | 1,021.7 | 854.9 | 63.95 |
+| 12 | 445.16 | 301.74 | 898.4 | 564.9 | 62.75 |
+| 30 | 439.02 | 294.79 | 1,396.8 | 563.0 | 61.84 |
+| 60 | 438.04 | 293.20 | 2,516.9 | 849.5 | 61.63 |
+
+At twelve steps the gradient took 32% less time and 37% less scratch.
+On CPU at 1,025 policies the twelve-step gradient fell from 1,023.8 to
+747.8 ms and from 116.9 to 73.7 MB. The [fitting benchmark](fitting-remat.jsonl)
+uses an eight-step interval. Three parameter updates at 1,025 policies took
+29.30 ms (29.25–29.35) against 41.23 ms (41.01–41.51) in a
+[same-session baseline](fitting-before-remat.jsonl), and JAX scratch fell
+from 22.3 to 4.9 MB. The forward-mode directional derivative was
+unchanged at 3.26 ms. A one-step interval remains the fastest gradient
+but needs the most scratch.
