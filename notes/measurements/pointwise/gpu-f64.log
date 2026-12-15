@@ -1,0 +1,127 @@
+Traceback (most recent call last):
+  File "/home/paperspace/jact/benchmarks/benchmark_pointwise.py", line 145, in <module>
+    main()
+  File "/home/paperspace/jact/benchmarks/benchmark_pointwise.py", line 132, in main
+    result = compare(functions, data, batch, args.repeats, mass=mass)
+  File "/home/paperspace/jact/benchmarks/compare_solvers.py", line 130, in compare
+    traced = jax.jit(fn).trace(*args)
+  File "/home/paperspace/jact/tests/tree_workload.py", line 120, in valuation
+    return pointwise_solver(model, engine=engine if prepared else "jax")._execute(*plan)
+  File "/home/paperspace/jact/src/jact/experimental.py", line 233, in _execute
+    result = _pallas.run(plan, inputs, self.engine == "auto", decision.devices)
+  File "/home/paperspace/jact/src/jact/_pallas.py", line 868, in run
+    return solve(plan, inputs, automatic=automatic)[0]
+  File "/home/paperspace/jact/src/jact/_pallas.py", line 717, in solve
+    prob, streams, previous, pv = pl.pallas_call(
+  File "/dev/shm/jact/lib/python3.12/site-packages/jax/_src/pallas/pallas_call.py", line 1737, in wrapped
+    jaxpr, consts = _trace_kernel_to_jaxpr(
+  File "/dev/shm/jact/lib/python3.12/site-packages/jax/_src/pallas/pallas_call.py", line 1212, in _trace_kernel_to_jaxpr
+    jaxpr, _, consts = pe.trace_to_jaxpr_dynamic(
+  File "/dev/shm/jact/lib/python3.12/site-packages/jax/_src/pallas/primitives.py", line 809, in wrap_with_transforms
+    return f(*new_args)
+  File "/home/paperspace/jact/src/jact/_pallas.py", line 619, in kernel
+    final = jax.lax.fori_loop(0, end - start, step, init)
+  File "/home/paperspace/jact/src/jact/_pallas.py", line 307, in step
+    grid_values = jax.vmap(at_grid)(grid_index) if moving else ()
+  File "/home/paperspace/jact/src/jact/_pallas.py", line 280, in at_grid
+    values = sample(tm, grid[index], index)
+  File "/home/paperspace/jact/src/jact/_pallas.py", line 277, in sample
+    return evaluate(t, d, operands)
+  File "/home/paperspace/jact/src/jact/_gpu_callbacks.py", line 348, in evaluate
+    return tuple(v.item() for v in _evaluate(program, args, iter(shared)))
+  File "/home/paperspace/jact/src/jact/_gpu_callbacks.py", line 319, in _evaluate
+    env[eq.outvars[0]] = _apply(eq, args)
+  File "/home/paperspace/jact/src/jact/_gpu_callbacks.py", line 302, in _apply
+    result[index] = eq.primitive.bind(*(x[index] for x in arrays), **params)
+jax._src.source_info_util.JaxStackTraceBeforeTransformation: AssertionError: ('tensor<64xf64>', 'tensor<64xf32>')
+
+The preceding stack trace is the source of the JAX operation that, once transformed by JAX, triggered the following exception.
+
+--------------------
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "/home/paperspace/jact/benchmarks/benchmark_pointwise.py", line 145, in <module>
+    main()
+  File "/home/paperspace/jact/benchmarks/benchmark_pointwise.py", line 132, in main
+    result = compare(functions, data, batch, args.repeats, mass=mass)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/paperspace/jact/benchmarks/compare_solvers.py", line 132, in compare
+    lowered = traced.lower()
+              ^^^^^^^^^^^^^^
+  File "/dev/shm/jact/lib/python3.12/site-packages/jax/_src/stages.py", line 427, in lower
+    return self.fall().lower(lowering_platforms=lowering_platforms,
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/dev/shm/jact/lib/python3.12/site-packages/jax/_src/stages.py", line 467, in lower
+    lowering = self._lfg(**self._params,
+               ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/dev/shm/jact/lib/python3.12/site-packages/jax/_src/pjit.py", line 1712, in _resolve_and_lower
+    return _pjit_lower(
+           ^^^^^^^^^^^^
+  File "/dev/shm/jact/lib/python3.12/site-packages/jax/_src/pjit.py", line 1854, in _pjit_lower
+    return pxla.lower_sharding_computation(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/dev/shm/jact/lib/python3.12/site-packages/jax/_src/profiler.py", line 364, in wrapper
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "/dev/shm/jact/lib/python3.12/site-packages/jax/_src/interpreters/pxla.py", line 2421, in lower_sharding_computation
+    nreps, tuple_args, shape_poly_state) = _cached_lowering_to_hlo(
+                                           ^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/dev/shm/jact/lib/python3.12/site-packages/jax/_src/interpreters/pxla.py", line 1986, in _cached_lowering_to_hlo
+    lowering_result = mlir.lower_jaxpr_to_module(
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/dev/shm/jact/lib/python3.12/site-packages/jax/_src/interpreters/mlir.py", line 1375, in lower_jaxpr_to_module
+    lower_jaxpr_to_fun(
+  File "/dev/shm/jact/lib/python3.12/site-packages/jax/_src/interpreters/mlir.py", line 1925, in lower_jaxpr_to_fun
+    out_vals, tokens_out = jaxpr_subcomp(
+                           ^^^^^^^^^^^^^^
+  File "/dev/shm/jact/lib/python3.12/site-packages/jax/_src/interpreters/mlir.py", line 2153, in jaxpr_subcomp
+    out_nodes, tokens_out = _cached_lowering(
+                            ^^^^^^^^^^^^^^^^^
+  File "/dev/shm/jact/lib/python3.12/site-packages/jax/_src/interpreters/mlir.py", line 2222, in _cached_lowering
+    cache_entry = _emit_lowering_rule_as_fun(
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/dev/shm/jact/lib/python3.12/site-packages/jax/_src/interpreters/mlir.py", line 2301, in _emit_lowering_rule_as_fun
+    outs, inline = lowering_rule(sub_ctx, *unflattened_args, **params)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/dev/shm/jact/lib/python3.12/site-packages/jax/_src/interpreters/mlir.py", line 2352, in _uncached_lowering
+    ans = lower_per_platform(ctx, str(primitive), platform_rules, default_rule,
+          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/dev/shm/jact/lib/python3.12/site-packages/jax/_src/interpreters/mlir.py", line 2467, in lower_per_platform
+    output = kept_rules[0](ctx, *rule_args, **rule_kwargs)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/dev/shm/jact/lib/python3.12/site-packages/jax/_src/pallas/pallas_call.py", line 1330, in _pallas_call_lowering
+    return mlir.lower_per_platform(ctx, "pallas_call",
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/dev/shm/jact/lib/python3.12/site-packages/jax/_src/interpreters/mlir.py", line 2467, in lower_per_platform
+    output = kept_rules[0](ctx, *rule_args, **rule_kwargs)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/dev/shm/jact/lib/python3.12/site-packages/jax/_src/pallas/pallas_call.py", line 1326, in gpu_lowering
+    return pallas_call_registration.pallas_call_lowering(
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/dev/shm/jact/lib/python3.12/site-packages/jax/_src/pallas/triton/pallas_call_registration.py", line 95, in pallas_call_lowering
+    lowering_result = lowering.lower_jaxpr_to_triton_module(
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/dev/shm/jact/lib/python3.12/site-packages/jax/_src/pallas/triton/lowering.py", line 370, in lower_jaxpr_to_triton_module
+    () = lower_jaxpr_to_triton_ir(ctx, jaxpr, block_infos, *entry.arguments)
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/dev/shm/jact/lib/python3.12/site-packages/jax/_src/pallas/triton/lowering.py", line 419, in lower_jaxpr_to_triton_ir
+    outvals = rule(rule_ctx, *invals, **eqn.params)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/dev/shm/jact/lib/python3.12/site-packages/jax/_src/pallas/triton/lowering.py", line 2642, in _scan_lowering_rule
+    for_out = _lower_jaxpr_to_for_loop(
+              ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/dev/shm/jact/lib/python3.12/site-packages/jax/_src/pallas/triton/lowering.py", line 2596, in _lower_jaxpr_to_for_loop
+    all_out = lower_jaxpr_to_triton_ir(
+              ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/dev/shm/jact/lib/python3.12/site-packages/jax/_src/pallas/triton/lowering.py", line 419, in lower_jaxpr_to_triton_ir
+    outvals = rule(rule_ctx, *invals, **eqn.params)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/dev/shm/jact/lib/python3.12/site-packages/jax/_src/pallas/triton/lowering.py", line 1304, in signless_rule
+    return fn(x, y)
+           ^^^^^^^^
+  File "/dev/shm/jact/lib/python3.12/site-packages/jax/_src/pallas/triton/lowering.py", line 1179, in _mul
+    assert x.type == y.type, (str(x.type), str(y.type))
+           ^^^^^^^^^^^^^^^^
+AssertionError: ('tensor<64xf64>', 'tensor<64xf32>')
