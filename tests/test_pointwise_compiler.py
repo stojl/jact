@@ -65,12 +65,21 @@ def test_evaluations_and_planned_bytes(shared, limits):
 
 
 @pytest.mark.parametrize("limits", [FULL, COMPRESSED])
-def test_shared_gradients(limits):
+@pytest.mark.parametrize("queries", [False, True])
+def test_shared_gradients(limits, queries):
     data = inputs(4)
 
     def gradients(mode, block):
         def total(*xs):
-            result = value(mode, "jax", *xs, shared=True, limits=limits, block=block)
+            result = value(
+                mode,
+                "jax",
+                *xs,
+                shared=True,
+                limits=limits,
+                block=block,
+                queries=queries and mode != "ordinary",
+            )
             assert result.cashflows is not None
             pv = result.cashflows["pv"]
             assert isinstance(pv, jax.Array)

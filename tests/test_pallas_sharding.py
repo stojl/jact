@@ -68,19 +68,33 @@ def test_valid_padding(n):
     reason="requires multiple CPU devices and a tested Pallas interpreter",
 )
 @pytest.mark.parametrize("n", [1, 5])
-def test_interpreted_policy_shards(n, monkeypatch):
+@pytest.mark.parametrize("queries", [False, True])
+def test_interpreted_policy_shards(n, monkeypatch, queries):
     # Exercise the actual kernel and pmap on logical CPU devices. This does
     # not establish Triton support on a machine with multiple physical GPUs.
     from jact import _gpu_compat, _pallas
-    from jact.solver import _format_result
+    from jact._queries import Exposure, Occupancy, Payments, prepare_queries
+    from jact.solver import _format_result, _run_jax
 
     pl, _ = _gpu_compat.pallas_api()
     monkeypatch.setattr(pl, "pallas_call", partial(pl.pallas_call, interpret=True))
     model, kwargs = workload(n)
-    plan, inputs, _ = prepare_solve(model, **kwargs)
+    if queries:
+        del kwargs["probability"], kwargs["cashflow_views"]
+        plan, inputs, placement = prepare_queries(
+            model,
+            **kwargs,
+            occupancy=Occupancy(minimum_steps=1),
+            payments={"monthly": Payments(every=1), "pv": Payments(terminal=True)},
+            measures={"time": Exposure("b", every=3)},
+        )
+        expected = _format_result(plan, _run_jax(plan, inputs, placement))
+    else:
+        plan, inputs, _ = prepare_solve(model, **kwargs)
+        expected = model.solve(**kwargs)
     devices = tuple(reversed(jax.local_devices()))
     result = _pallas.run(plan, inputs, devices=devices)
-    check(_format_result(plan, result), model.solve(**kwargs))
+    check(_format_result(plan, result), expected)
 
 
 @pytest.mark.skipif(jax.default_backend() != "gpu", reason="requires CUDA")

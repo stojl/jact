@@ -145,6 +145,7 @@ class PreparedCashflowView(NamedTuple):
     sources: tuple[CashflowViewSource, ...]
     leaf_names: tuple[str, ...]
     output: CashflowViewOutput
+    every: int | None = None
 
 
 PreparedCashflowViews: TypeAlias = tuple[PreparedCashflowView, ...]

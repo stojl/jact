@@ -18,6 +18,7 @@ from ._cashflow_ir import (
 )
 from ._gpu_resources import Layout, plan_resources
 from ._planning import (
+    DurationOccupancy,
     OutputLeaf,
     PointSource,
     SolverPlan,
@@ -140,6 +141,9 @@ def solve(
     split = bool(tasks) and sampling.intensity.context != sampling.payment.context
     cells = plan.config.width
     compressed = cells < steps
+    restriction = (
+        plan.probability if isinstance(plan.probability, DurationOccupancy) else None
+    )
     write_grid = plan.output in (Density, Full)
     write_tail = plan.output is Tail or (
         plan.output is Full and plan.config.probability_limit is not None
@@ -161,6 +165,7 @@ def solve(
         if isinstance(r.source, PointSource)
     }
     interval = plan.streamed()
+    periods = tuple(view.every or record for view in plan.views)
     moving = tuple(i for i in range(len(rows)) if i not in empty | marginal)
 
     if automatic:
@@ -481,19 +486,21 @@ def solve(
 
             emit = jax.lax.rem(i + 1, record) == 0
             if streams:
+                def save_interval(idx, refs):
+                    period = periods[idx]
+                    due = emit if period == record else jax.lax.rem(i + 1, period) == 0
 
-                @pl.when(emit)
-                def save_cashflows():
-                    k = jax.lax.div(i, record) - start // record
-                    for idx, refs in streams.items():
+                    @pl.when(due)
+                    def save_cashflows():
+                        k = jax.lax.div(i, period) - start // period
                         for ref, amount in zip(refs, amounts[idx]):
                             ref[k, p] = amount
 
+                    return tuple(_where(due, zero, amount) for amount in amounts[idx])
+
                 amounts = tuple(
-                    leaves
-                    if not stream
-                    else tuple(_where(emit, zero, amount) for amount in leaves)
-                    for leaves, stream in zip(amounts, interval)
+                    save_interval(idx, streams[idx]) if idx in streams else leaves
+                    for idx, leaves in enumerate(amounts)
                 )
             if out:
 
@@ -505,6 +512,11 @@ def solve(
                         point = zero
                         if s in seeds:
                             point = seeds[s][0] * jnp.exp(next_logs[s])
+                            if restriction is not None:
+                                threshold = (restriction.minimum - (i + 1)).astype(
+                                    inputs.dtype
+                                ) / restriction.steps_per_unit
+                                point = _where(seeds[s][1] >= threshold, point, zero)
                             if s in point_keys:
                                 out[point_keys[s]][k, p] = point
                                 if record_logs:
@@ -534,7 +546,18 @@ def solve(
                             if s in marginal:
                                 mass = remaining[s][0] + remaining[s][1]
                             elif s in moving:
-                                mass = jnp.sum(survivors[s])
+                                values = survivors[s]
+                                if restriction is not None:
+                                    # Fold overflow into the last full-history cell.
+                                    age = (
+                                        duration
+                                        if compressed
+                                        else jnp.minimum(duration, cells - 1)
+                                    )
+                                    values = _where(
+                                        age >= restriction.minimum, values, zero
+                                    )
+                                mass = jnp.sum(values)
                             out[density_key][k, p, s] = (
                                 mass + point if plan.snapshots else mass
                             )
@@ -590,12 +613,14 @@ def solve(
     }
     if plan.snapshots:
         zero = jnp.zeros(n, inputs.dtype)
-        history[()] = [
-            jnp.stack(
-                [points[i][0] if i in points else zero for i in range(len(rows))],
-                axis=-1,
-            )[None]
-        ]
+        initial_mass = []
+        for i in range(len(rows)):
+            value = points[i][0] if i in points else zero
+            if restriction is not None and i in points:
+                threshold = restriction.minimum / restriction.steps_per_unit
+                value = jnp.where(points[i][1] >= threshold, value, zero)
+            initial_mass.append(value)
+        history[()] = [jnp.stack(initial_mass, axis=-1)[None]]
     for s, path in point_keys.items():
         history[path] = [points[s][0][None]]
     duration_key = ("tail", "duration") if plan.output is Full else ("duration",)
@@ -625,10 +650,10 @@ def solve(
             accumulators,
         )
         stream_shape = {
-            i: (jax.ShapeDtypeStruct((count, n), inputs.dtype),)
+            i: (jax.ShapeDtypeStruct((num_intervals, n), inputs.dtype),)
             * len(plan.views[i].sources)
             for i in streamed
-            if count
+            if (num_intervals := end // periods[i] - start // periods[i])
         }
         terminal_shape = {
             i: accumulators[i]

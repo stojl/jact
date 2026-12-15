@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from math import prod
 from typing import TYPE_CHECKING, Any, Literal
 
 import jax
@@ -126,16 +125,8 @@ class PointwiseSolver:
                 plan, config.empty_density_states, config.marginal_states
             )
 
-        probability = plan.probability_leaves()
-        cashflows = plan.cashflow_leaves()
-        n = inputs.batch_size
-        itemsize = inputs.dtype.itemsize
-        output_bytes = (
-            None
-            if probability is None
-            else itemsize
-            * sum(prod(leaf.shape(plan.records, n)) for leaf in probability + cashflows)
-        )
+        sizes = plan.output_sizes(inputs.batch_size)
+        output_bytes = None if sizes is None else inputs.dtype.itemsize * sum(sizes)
         return replace(
             decision,
             devices=placement.devices or (jax.local_devices()[0],),
@@ -152,6 +143,9 @@ class PointwiseSolver:
 
     def _solve(self, *args: Any, **kwargs: Any):
         plan, inputs, placement = prepare_solve(self.model, *args, **kwargs)
+        return self._execute(plan, inputs, placement)
+
+    def _execute(self, plan: SolverPlan, inputs: _SolveInputs, placement: Placement):
         decision = self._select(plan, inputs, placement)
         if decision.engine == "jax":
             result = _run_jax(plan, inputs, placement)

@@ -301,3 +301,137 @@ def test_custom_reducer_sees_full_context(valuation, monthly):
     check(auto.solve(**options), expected, {"pv": pv})
     with pytest.raises(ValueError, match="Custom probability"):
         pointwise_solver(model, engine="pallas").solve(**options)
+
+
+@pytest.mark.parametrize(
+    "engine",
+    [
+        "jax",
+        pytest.param(
+            "pallas",
+            marks=[
+                pytest.mark.native_pallas,
+                pytest.mark.skipif(
+                    jax.default_backend() != "gpu", reason="requires CUDA"
+                ),
+            ],
+        ),
+    ],
+)
+def test_private_queries(valuation, monthly, engine):
+    from jact._queries import (
+        Exposure,
+        Occupancy,
+        Payments,
+        TransitionCount,
+        prepare_queries,
+    )
+
+    model, args, declaration = valuation
+    _, _, occupancy, raw, pv = monthly
+    selected = ("income", "bonus", "unused")
+    queries = {
+        "states": Payments(selected, "state"),
+        "components": Payments(selected, "component"),
+        "kinds": Payments(("death", "wait"), "kind", terminal=True),
+        "weighted": Payments(weight=discount),
+        "pv": Payments(weight=discount, terminal=True),
+        "benefits": Payments(("income", "wait"), every=3),
+    }
+    solver = pointwise_solver(model, engine=engine)
+
+    def solve(date):
+        return solver._execute(
+            *prepare_queries(
+                model,
+                **args,
+                record_every=12,
+                date=date,
+                occupancy=Occupancy(),
+                cashflows=declaration,
+                payments=queries,
+                measures={
+                    "death": TransitionCount(("disabled", "dead"), every=8),
+                    "deaths": TransitionCount(("disabled", "dead"), terminal=True),
+                    "time": Exposure("disabled", every=72),
+                },
+            )
+        )
+
+    lowered = jax.jit(solve).lower(DATES)
+    if engine == "pallas":
+        assert "stablehlo.custom_call @__gpu$xla.gpu.triton" in lowered.as_text()
+    executable = lowered.compile()
+    result = executable(DATES)
+    zero = np.zeros((6, 4))
+    reference = model.solve(
+        **args,
+        record_every=12,
+        date=DATES,
+        cashflows=declaration,
+        cashflow_views={"weighted": cf.Total(weight=discount)},
+    )
+    check(
+        result,
+        occupancy[::12],
+        dict(
+            states=dict(
+                healthy=annual(raw["bonus"]), disabled=annual(raw["income"]), dead=zero
+            ),
+            components=dict(
+                income=annual(raw["income"]), bonus=annual(raw["bonus"]), unused=zero
+            ),
+            kinds=dict(
+                state_rate=zero[0],
+                transition_lump=raw["death"].sum(0),
+                scheduled_event=zero[0],
+                duration_event=raw["wait"].sum(0),
+            ),
+            death=raw["death"].reshape(9, 8, 4).sum(1),
+            deaths=raw["death"].sum(0),
+            time=raw["income"].sum(0, keepdims=True),
+            weighted=reference.cashflows["weighted"],
+            pv=pv,
+            benefits=(raw["income"] + raw["wait"]).reshape(24, 3, 4).sum(1),
+        ),
+    )
+    np.testing.assert_allclose(
+        result.cashflows["weighted"].sum(0), pv, rtol=3e-5, atol=1e-6
+    )
+    changed = executable(np.ones_like(DATES))
+    np.testing.assert_array_equal(changed.probability, result.probability)
+    assert not np.allclose(changed.cashflows["pv"], pv)
+
+
+@pytest.mark.parametrize(
+    "engine",
+    [
+        "jax",
+        pytest.param(
+            "pallas",
+            marks=[
+                pytest.mark.native_pallas,
+                pytest.mark.skipif(
+                    jax.default_backend() != "gpu", reason="requires CUDA"
+                ),
+            ],
+        ),
+    ],
+)
+def test_duration_occupancy(valuation, monthly, engine):
+    from jact._queries import Occupancy, prepare_queries
+
+    model, args, _ = valuation
+    full = monthly[0]
+    solver = pointwise_solver(model, engine=engine)
+    plan = prepare_queries(model, **args, occupancy=Occupancy(minimum_steps=6))
+    result = solver._execute(*plan)
+    expected = full["density"][..., 6:].sum(-1)
+    if "tail" in full:
+        expected += full["tail"]["mass"]
+        with pytest.raises(ValueError, match="tail"):
+            prepare_queries(model, **args, occupancy=Occupancy(minimum_steps=7))
+    for name, duration in (("healthy", 0.17), ("disabled", DURATIONS)):
+        eligible = duration >= (6 - np.arange(73)[:, None]) / 12
+        expected[..., STATES.index(name)] += full["point_mass"][name] * eligible
+    check(result, expected, None)

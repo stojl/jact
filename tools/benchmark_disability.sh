@@ -3,6 +3,8 @@
 set -euo pipefail
 export JAX_PLATFORMS=cuda,cpu XLA_PYTHON_CLIENT_PREALLOCATE=false
 out=${1:?Supply an output directory}
+shift
+extra=("$@")
 mkdir -p "$out"
 export JAX_ENABLE_X64=0
 PYTHONPATH="benchmarks:${PYTHONPATH:-}" python -c 'from compare_solvers import environment;import json;print(json.dumps(environment()))' > "$out/environment.json"
@@ -16,7 +18,7 @@ for line in open(".github/cuda/0.7.2.txt"):
 PY
 run() {
     echo "$JAX_ENABLE_X64 $*" >&2
-    python benchmarks/benchmark_disability.py "$@"
+    python benchmarks/benchmark_disability.py "${extra[@]}" "$@"
 }
 for model in '' '--shared' '--shared --compressed'; do
     for spec in '0 8192' '0 1025' '1 1025'; do

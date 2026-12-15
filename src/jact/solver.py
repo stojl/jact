@@ -40,6 +40,7 @@ from ._cashflow_ir import (
 from ._derived import FieldGraph, FieldRuntime
 from ._physical import Placement, _DurationConfig, _local_devices, scan_config
 from ._planning import (
+    DurationOccupancy,
     SolverPlan,
     StateRow,
     _SolveInputs,
@@ -1157,6 +1158,8 @@ def _source_value(
     if isinstance(source, ComponentSource):
         return by_component[source.component_index]
     if isinstance(source, ComponentSumSource):
+        if not source.component_indices:
+            return jnp.zeros_like(by_state[0])
         return _sum_leaves(
             tuple(by_component[index] for index in source.component_indices)
         )
@@ -1613,15 +1616,37 @@ def _midpoint_impl(
         config.probability_limit,
     )
     n_records = n_steps // record_every
-    has_cashflows = bool(cashflow_components)
+    has_cashflows = bool(cashflow_components or cashflow_views)
     value_template = state_0[0].density[:, 0]
     interval = config.interval_views or tuple(not v.terminal for v in cashflow_views)
+    # Independently scheduled streams accumulate directly into their output
+    # bins across snapshot blocks. Ordinary intervals keep a single accumulator.
+    schedules = tuple(v.every for v in cashflow_views)
+    independent = any(schedules)
     initial_interval_totals = _zero_view_values(
-        interval, cashflow_views, value_template
+        tuple(
+            flag and not every for flag, every in zip(interval, schedules, strict=True)
+        ),
+        cashflow_views,
+        value_template,
     )
     initial_terminal_totals = _zero_view_values(
         tuple(not flag for flag in interval), cashflow_views, value_template
     )
+    if independent:
+        initial_terminal_totals = tuple(
+            tuple(
+                jnp.zeros(
+                    (n_steps // view.every, *value_template.shape), value_template.dtype
+                )
+                for _ in view.sources
+            )
+            if view.every
+            else values
+            for view, values in zip(
+                cashflow_views, initial_terminal_totals, strict=True
+            )
+        )
     input_fields = field_graph.input_only(intensity_kwargs)
     grid_fields: dict[Context, dict[str, Any]] = {}
     if any(node.needs_duration and not node.needs_time for node in field_graph.nodes):
@@ -1693,11 +1718,14 @@ def _midpoint_impl(
 
     def block_scan(
         carry: tuple[tuple[StateCarry, ...], CashflowViewValues],
-        block_start: jnp.ndarray,
+        block_index: jnp.ndarray,
     ) -> tuple[
         tuple[tuple[StateCarry, ...], CashflowViewValues],
         tuple[Any, CashflowStreamValues],
     ]:
+        block_start = block_index.astype(duration_mid.dtype) * (
+            record_every * step_size
+        )
         interval_state, terminal_totals = carry
         offsets = jnp.arange(record_every, dtype=duration_mid.dtype)
 
@@ -1759,10 +1787,24 @@ def _midpoint_impl(
                 interval_totals,
                 step_cashflows,
             )
-            terminal_totals = _add_selected_view_values(
-                terminal_totals,
-                step_cashflows,
-            )
+            if independent:
+                step = block_index * record_every + offset.astype(jnp.int32)
+                terminal_totals = tuple(
+                    tuple(
+                        a.at[step // every].add(b) if every else a + b
+                        for a, b in zip(values, contributions, strict=True)
+                    )
+                    if values
+                    else ()
+                    for every, values, contributions in zip(
+                        schedules, terminal_totals, step_cashflows, strict=True
+                    )
+                )
+            else:
+                terminal_totals = _add_selected_view_values(
+                    terminal_totals,
+                    step_cashflows,
+                )
             next_state = _advance_solver_step_from_dynamics(
                 *dynamics,
                 config=config,
@@ -1780,18 +1822,18 @@ def _midpoint_impl(
             values if stream else None
             for stream, values in zip(interval, interval_totals, strict=True)
         )
-        return (interval_state, terminal_totals), (
-            prob_callback(interval_state),
-            stream_output,
-        )
+        if isinstance(prob_callback, DurationOccupancy):
+            step = (block_index + 1) * record_every
+            snapshot = prob_callback(interval_state, step)
+        else:
+            snapshot = prob_callback(interval_state)
+        return (interval_state, terminal_totals), (snapshot, stream_output)
 
     # Rematerialize one recorded block at a time during reverse-mode so the
     # transpose does not need to retain every inner solver step.
     block_scan = _jax_checkpoint(block_scan)
     initial_probability = prob_callback(state_0)
-    block_starts = jnp.arange(n_records, dtype=duration_mid.dtype) * (
-        record_every * step_size
-    )
+    block_indices = jnp.arange(n_records, dtype=jnp.int32)
     # Pair cheap marginal-only steps to amortize loop and kernel launches.
     # Keep one copy of the body for wide grids and nested recording intervals.
     compact = len(config.marginal_states | config.empty_density_states) == len(state_0)
@@ -1820,7 +1862,7 @@ def _midpoint_impl(
         (state, final_terminal_totals), outputs = jax.lax.scan(
             block_scan,
             (state, final_terminal_totals),
-            block_starts[start:end],
+            block_indices[start:end],
             unroll=2 if pair_steps and (end - start) % 2 == 0 else 1,
         )
         stages.append(outputs)
@@ -1829,6 +1871,12 @@ def _midpoint_impl(
         stages[0] if len(stages) == 1
         else jax.tree_util.tree_map(lambda *xs: jnp.concatenate(xs), *stages)
     )
+
+    if independent:
+        cashflow_streams = tuple(
+            final_terminal_totals[i] if every else cashflow_streams[i]
+            for i, every in enumerate(schedules)
+        )
 
     def prepend_initial(arr: Any, init: Any) -> Any:
         if init is None:

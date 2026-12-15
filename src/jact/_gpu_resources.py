@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import ceil, prod
+from math import ceil
 
 import jax
 
@@ -30,8 +30,8 @@ def plan_resources(plan, inputs, empty, marginal, program, devices):
     stages = gpu_stages(plan, bool(moving))
     n = inputs.batch_size
     size = inputs.dtype.itemsize
-    probability = plan.probability_leaves()
-    assert probability is not None
+    output_sizes = plan.output_sizes(n)
+    assert output_sizes is not None
     payments = plan.cashflow_leaves()
     scalars = 2 * len(marginal) + len(plan.reduced.initial_states) + len(payments)
 
@@ -40,9 +40,6 @@ def plan_resources(plan, inputs, empty, marginal, program, devices):
 
     checkpoint = n * carry(stages[-2].width) if len(stages) > 1 else 0
     assert stages
-    output_sizes = [
-        prod(leaf.shape(plan.records, n)) for leaf in probability + payments
-    ]
     # Triton flattens each buffer independently using signed int32 offsets.
     sizes = [v.size for v in jax.tree.leaves(inputs.covariates)]
     if (

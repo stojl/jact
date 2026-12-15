@@ -102,10 +102,14 @@ class _DurationConfig(NamedTuple):
 
 
 def storage(plan: SolverPlan) -> _DurationConfig:
+    from ._planning import DurationOccupancy
+
     grid = plan.config
     requests = plan.probability_requirements()
     compact = requests is not None and all(
-        r.source not in ("density", "tail_mass", "tail_duration") for r in requests
+        not isinstance(r.source, DurationOccupancy)
+        and r.source not in ("density", "tail_mass", "tail_duration")
+        for r in requests
     )
     empty, marginal = set[int](), set[int]()
     if compact:

@@ -63,6 +63,7 @@ from .probability import (
     MarginalComponents,
     PointMass,
     ProbabilityOutput,
+    StateCarry,
     StateProbability,
     Tail,
     _PointMass,
@@ -145,6 +146,30 @@ class OutputLeaf(NamedTuple):
         return (records + int(self.emission == "snapshot"), batch, *self.dimensions)
 
 
+class DurationOccupancy(NamedTuple):
+    """Inclusive minimum duration on the snapshot grid, in solver steps."""
+
+    minimum: int
+    steps_per_unit: int
+
+    def __call__(
+        self, state: tuple[StateCarry, ...], step: int | jnp.ndarray = 0
+    ) -> jnp.ndarray:
+        values: list[jnp.ndarray] = []
+        for carry in state:
+            mass = jnp.sum(carry.density[:, self.minimum :], axis=-1)
+            # Binding rejects thresholds inside the compressed tail.
+            if carry.tail is not None:
+                mass += carry.tail.mass
+            point = carry.point_mass
+            if point is not None:
+                remaining = jnp.asarray(self.minimum - step, dtype=point.d_0.dtype)
+                threshold = remaining / self.steps_per_unit
+                mass += jnp.where(point.d_0 >= threshold, point.value, 0)
+            values.append(mass)
+        return jnp.stack(values, axis=-1)
+
+
 class PointSource(NamedTuple):
     """One exact point in reduced state order, including declared zero masses."""
 
@@ -155,6 +180,7 @@ class PointSource(NamedTuple):
 ProbabilitySource: TypeAlias = (
     Literal["occupancy", "continuous_mass", "density", "tail_mass", "tail_duration"]
     | PointSource
+    | DurationOccupancy
 )
 
 
@@ -225,7 +251,7 @@ class SolverPlan(NamedTuple):
 
     @property
     def snapshots(self) -> bool:
-        return self.output is StateProbability
+        return self.output in (StateProbability, DurationOccupancy)
 
     @property
     def probability_disabled(self) -> bool:
@@ -254,6 +280,8 @@ class SolverPlan(NamedTuple):
 
         if self.output is None:
             return ()
+        if isinstance(self.probability, DurationOccupancy):
+            return (snapshot(self.probability),)
         if self.output is StateProbability:
             return (snapshot("occupancy"),)
         if self.output is DensityProbability:
@@ -296,7 +324,7 @@ class SolverPlan(NamedTuple):
                     (view.name, key) if view.output == "mapping" else (view.name,),
                     "terminal" if view.terminal else "interval",
                 ),
-                None if view.terminal else self.record_every,
+                None if view.terminal else (view.every or self.record_every),
                 view.weight,
             )
             for view in self.views
@@ -336,6 +364,16 @@ class SolverPlan(NamedTuple):
         return tuple(
             v.name in intervals or (not v.sources and not v.terminal)
             for v in self.views
+        )
+
+    def output_sizes(self, batch: int) -> tuple[int, ...] | None:
+        """Elements in each output buffer under its own recording schedule."""
+        probability = self.probability_requirements()
+        if probability is None:
+            return None
+        return tuple(
+            math.prod(r.leaf.shape(self.config.n_steps // (r.record_every or 1), batch))
+            for r in probability + (self.cashflow_requirements() or ())
         )
 
     def probability_leaves(self) -> tuple[OutputLeaf, ...] | None:
@@ -493,6 +531,8 @@ def _prepare_cashflow_components(
     declaration: CashflowDeclaration | None,
     reachable_states: tuple[str, ...],
     solver_matrix: Sequence[Sequence[Intensity | None]],
+    *,
+    task_start: int = 0,
 ) -> CashflowComponentSpecs:
     if declaration is None:
         return ()
@@ -527,7 +567,7 @@ def _prepare_cashflow_components(
             key = object()  # Ordinary attachments do not implicitly share.
             core = value
             weight = None
-        task_id = task_ids.setdefault(key, len(task_ids))
+        task_id = task_ids.setdefault(key, task_start + len(task_ids))
         return IdentityCallable(core), task_id, weight, label
 
     prepared: list[

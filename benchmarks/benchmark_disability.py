@@ -20,6 +20,7 @@ from jact._pointwise import (
     policies,
     vectorize,
 )
+from jact._queries import Occupancy, Payments, prepare_queries
 from jact._sampling import SamplingPlan
 
 STEPS = 360
@@ -173,6 +174,7 @@ def value(
     limits=FULL,
     block=None,
     diagnostics=None,
+    queries=False,
 ):
     bound = rates(mode, x, prior, tables, shared, limits, block, diagnostics)
     start = bound.get("onset", lambda t, d, **kw: 0.018 * jnp.exp(0.019 * t))
@@ -196,13 +198,12 @@ def value(
         }
     )
     cash = space.cashflows({"income": jact.cashflows.StateRate({"disabled": benefit})})
-    views = {
-        "pv": jact.cashflows.Total(
-            terminal=True, weight=lambda t, **kw: jnp.exp(-0.03 * t)
-        )
-    }
+
+    def discount(t, **kw):
+        return jnp.exp(-0.03 * t)
+
     solver = jact.experimental.pointwise_solver(model, engine=engine)
-    return solver.solve(
+    options = dict(
         initial=initial,
         horizon=30,
         steps_per_unit=FREQ,
@@ -212,8 +213,17 @@ def value(
         payment_duration_limit=limits[1],
         probability_duration_limit=limits[2],
         cashflows=cash,
-        cashflow_views=views,
     )
+    if queries:
+        plan = prepare_queries(
+            model,
+            occupancy=Occupancy(),
+            payments={"pv": Payments(terminal=True, weight=discount)},
+            **options,
+        )
+        return solver._execute(*plan)
+    views = {"pv": jact.cashflows.Total(terminal=True, weight=discount)}
+    return solver.solve(**options, cashflow_views=views)
 
 
 def inputs(n):
@@ -263,6 +273,7 @@ def main():
         default="manual",
     )
     parser.add_argument("--engine", choices=("jax", "pallas"), default="jax")
+    parser.add_argument("--queries", action="store_true")
     parser.add_argument("--shared", action="store_true")
     parser.add_argument("--compressed", action="store_true")
     parser.add_argument("--block", type=int, default=0)
@@ -281,6 +292,7 @@ def main():
             limits=limits,
             block=args.block,
             diagnostics=diagnostics,
+            queries=args.queries,
         )
     )
     exe, compile_ms = timed(lambda: fn.lower(*data).compile())
