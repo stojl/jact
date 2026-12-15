@@ -17,7 +17,7 @@ from __future__ import annotations
 import functools
 import inspect
 from collections.abc import Callable, Mapping
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -42,6 +42,8 @@ class Pointwise:
         self.fn = fn
         self.__wrapped__ = fn
         functools.update_wrapper(self, fn, updated=())
+        # Cell analyses by call signature; see ``_analyse``.
+        self._analyses: dict[Any, _Analysis] = {}
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         return self.fn(*args, **kwargs)
@@ -120,6 +122,43 @@ def _dependencies(program: Any) -> frozenset[int]:
     )
 
 
+class _Analysis(NamedTuple):
+    """What one trace of a cell tells the evaluator. Holds no tracers."""
+
+    used: frozenset[int]
+    out_structure: Any
+    out_shapes: tuple[tuple[int, ...], ...]
+
+
+_ANALYSIS_LIMIT = 256
+
+
+def _analyse(
+    fn: Pointwise, cell: Callable[..., Any], key: Any, avals: list[Any]
+) -> _Analysis:
+    """Trace ``cell`` once per call signature and remember its dependencies.
+
+    The same function is evaluated at several solver contexts and call
+    sites with identical cell signatures; tracing it again for each only
+    lengthens compilation.
+    """
+    try:
+        cached = fn._analyses.get(key)
+    except TypeError:  # unhashable static structure
+        key, cached = None, None
+    if cached is not None:
+        return cached
+    closed, shapes = jax.make_jaxpr(cell, return_shape=True)(*avals)
+    analysis = _Analysis(
+        _dependencies(closed.jaxpr),
+        jax.tree.structure(shapes),
+        tuple(tuple(x.shape) for x in jax.tree.leaves(shapes)),
+    )
+    if key is not None and len(fn._analyses) < _ANALYSIS_LIMIT:
+        fn._analyses[key] = analysis
+    return analysis
+
+
 def _take(x: Any, axis: int, keep: bool) -> Any:
     if keep:
         return x
@@ -185,17 +224,17 @@ def apply(
         return jnp.asarray(value) if mode != "field" else value
 
     avals = [_abstract(x, x.shape[2:] if e else x.shape) for x, e in normalized]
-    closed = jax.make_jaxpr(cell)(*avals)
+    key = (mode, len(args), tuple(kwargs), structure, tuple(avals))
+    used, out_structure, out_shapes = _analyse(fn, cell, key, avals)
     if mode != "field":
-        rank = len(closed.out_avals[0].shape)
+        rank = len(out_shapes[0])
         expected = 1 if mode == "group" else 0
         if rank != expected:
             what = "a vector with one entry per transition" if expected else "a scalar"
             raise ValueError(
                 f"{label} must return {what} for one policy and cell, "
-                f"got shape {closed.out_avals[0].shape}."
+                f"got shape {out_shapes[0]}."
             )
-    used = _dependencies(closed.jaxpr)
     map_policy = policy > 1 and any(
         e and x.shape[0] > 1 for i, (x, e) in enumerate(normalized) if i in used
     )
@@ -218,11 +257,8 @@ def apply(
         policy_axes.append(0 if keep_policy else None)
         duration_axes.append(0 if keep_duration else None)
 
-    run = core.jaxpr_as_fun(closed)
-    out_structure = jax.tree.structure(jax.eval_shape(cell, *avals))
-
     def evaluate(*xs: Any) -> Any:
-        return tuple(run(*xs))
+        return tuple(jax.tree.leaves(cell(*xs)))
 
     if map_duration:
         evaluate = jax.vmap(evaluate, in_axes=tuple(duration_axes))

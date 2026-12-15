@@ -88,6 +88,57 @@ A later probe repeated the disability comparison at 8,192 policies twice:
 value for functions that depend on neither axis gave 97.76 against 99.36
 ms, so output rank is not the cause.
 
+## Attributing the ordinary-JAX gap
+
+Kernel profiles of the disability forms at 8,192 policies (JAX profiler,
+five warm runs) found identical heavy kernels and about six extra launches
+per step in pointwise form, roughly 2.9 ms of GPU time over 360 steps.
+They had two causes, neither in the arithmetic.
+
+1. **Stacked tables.** The benchmark bound its four interpolation tables
+   as `Shared(tables)` with a plain tuple. Homogeneous tuples keep their
+   [array-input behavior](../../../docs/api_spec.md#input-binding), so the
+   tables arrived as one `(4, 5)` array and every step sliced two rows
+   back out (two `wrapped_slice` kernels per step). The array form closes
+   over four separate arrays. The benchmark now binds a named tuple.
+2. **Copies around `jnp.interp`'s search loop.** Under `vmap`, jnp
+   indexing's negative-index normalization broadcasts the constants `0`
+   and `n` to the policy shape. XLA merges them with identical
+   initial values of `searchsorted`'s binary-search while loops, then
+   copies the loop buffers because the loops update them in place: four
+   32 KB integer copies and one float copy per step. The array form's
+   normalization has shape `(policies, 1)`, so nothing merges. Evaluating
+   the function directly instead of replaying its traced jaxpr did not
+   change the program.
+
+[`interp_gap.py`](interp_gap.py) ([results](interp-gap.jsonl)) separates
+them. A pointwise function closing over the tables, like the array form,
+is as slow as the shared one, so binding no longer matters once the tables
+are separate. Switching `jnp.interp` to the loop-free `compare_all` search
+in both forms removes the gap and makes every form 22% faster:
+
+| Search | Array JAX | Pointwise, shared | Pointwise, closure |
+| --- | ---: | ---: | ---: |
+| `scan` (default) | 98.09 (97.74–98.25) | 99.77 (99.30–100.01) | 99.67 (99.20–99.92) |
+| `compare_all` | 76.04 (75.79–76.76) | 76.15 (75.94–76.42) | 76.07 (75.89–76.36) |
+
+After the named-tuple change ([rerun](gpu-f32-gap.jsonl)) the pointwise
+ratios on ordinary JAX were 1.026 (disability), 1.019 (shared), 1.060
+(limited) and 1.014 (income protection) at 8,192 policies, and 1.004,
+1.001, 1.045 and 1.025 at 1,025. Automatic preparation and Pallas ranges
+overlapped except shared automatic JAX at 8,192 (1.017). The remaining
+ordinary-JAX gap is the XLA copy pattern above. It disappears with a
+loop-free search. A rewrite in jact would have to change user functions,
+so it stays open as an upstream XLA issue rather than a Phase 2 defect.
+
+The same investigation removed a redundant trace from pointwise
+evaluation: each call site traced the function twice (dependencies and
+output structure) on every solve. The analysis is now one trace per new
+cell signature, cached on the function, which cut the disability model's
+pointwise traces per solve from 26 to 6. Warm tracing fell from 91.4 to
+86.6 ms; the rest of the overhead is JAX's batching trace of the user
+function.
+
 ## Correctness and compilation
 
 Maximum absolute differences from the array-aware oracle were at most

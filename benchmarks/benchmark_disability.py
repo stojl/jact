@@ -5,6 +5,7 @@ import json
 import subprocess
 import time
 from functools import partial
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -26,6 +27,19 @@ from jact.experimental import Shared, pointwise
 
 STEPS = 360
 FREQ = 12
+
+
+class Tables(NamedTuple):
+    """Age and duration interpolation tables.
+
+    A plain tuple of equal-length arrays is stacked into one array when bound
+    as a solve input, and every step then slices the rows back out.
+    """
+
+    age: jnp.ndarray
+    age_value: jnp.ndarray
+    duration: jnp.ndarray
+    duration_value: jnp.ndarray
 
 
 def risk(x):
@@ -230,7 +244,7 @@ def value(
         cashflows=cash,
     )
     if mode == "public":
-        options["tables"] = Shared(tables)
+        options["tables"] = Shared(Tables(*tables))
     if queries:
         plan = prepare_queries(
             model,

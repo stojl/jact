@@ -342,6 +342,37 @@ def test_scalar_contract_shapes():
     )
 
 
+def test_cell_analysis_is_traced_once_per_signature():
+    # Each call site evaluates the function once. The dependency trace runs
+    # only for a cell signature the function has not seen before.
+    calls = []
+
+    @pointwise
+    def rate(t, d, *, age):
+        calls.append(None)
+        return 0.01 + 0.001 * age + 0.0 * d
+
+    model = jact.Model(states=("a", "b"), transitions={("a", "b"): rate})
+    inputs: dict[str, Any] = dict(
+        initial="a", initial_duration=jnp.zeros(B), horizon=1, steps_per_unit=4
+    )
+
+    def solve(age):
+        calls.clear()
+        result = model.solve(**inputs, age=age)
+        return result, len(calls)
+
+    age = _inputs()["age"]
+    first, traced = solve(age)
+    again, evaluated = solve(age + 1.0)
+    assert evaluated < traced
+    _close(again.probability, model.solve(**inputs, age=age + 1.0).probability)
+    assert not np.allclose(first.probability, again.probability)
+    # A different cell signature is analysed afresh.
+    _, retraced = solve(age.astype(jnp.int32))
+    assert retraced > evaluated
+
+
 def test_duration_independent_rates_stay_narrow():
     # A rate that ignores duration must not be broadcast over the grid, so
     # the solver keeps marginal storage exactly as for a scalar callback.

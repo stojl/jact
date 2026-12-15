@@ -550,7 +550,10 @@ batch size and are split across devices. Shared inputs never set the batch
 size and are replicated on every device. Use `Shared` for tables, fitted
 parameters, neural network weights and any other array whose first axis is
 not the policy axis. Wrap a whole input; to mix roles, pass two inputs.
-Array-aware callables receive a shared input whole as well.
+Array-aware callables receive a shared input whole as well. A plain tuple
+or list of equal-length tables is stacked into one array, like any
+homogeneous sequence; bind a named tuple or dictionary to keep the tables
+as separate operands.
 
 Inputs are runtime operands: a solve inside `jax.jit` reuses its compiled
 program when a shared table or policy value changes at the same shape, and
