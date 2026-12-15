@@ -78,8 +78,13 @@ done
 ```
 
 5. Follow the design steps under item 3 before proposing public syntax.
-   Measure grouped tree preparation under item 4. Multi-GPU throughput
-   remains open under item 5.
+   Multiple occupancy schedules are complete. Their reverse-mode
+   checkpoint interval is the next item 3 step. Measure grouped tree
+   preparation under item 4. Multi-GPU throughput remains open under item 5.
+
+```bash
+python notes/measurements/queries/occupancy_schedules.py  # PYTHONPATH=src:benchmarks:.
+```
 
 ## What the first valuation established
 
@@ -177,13 +182,26 @@ multiple snapshots and keep payment totals distinct from other measures.
 Specify the interaction with custom reducers, legacy views and model
 covariates before introducing new keywords in the [API specification](../../docs/api_spec.md).
 
-For multiple occupancy requests, start with different intervals dividing
-the same horizon. Represent each requested boundary in the output
-requirements. Compare each leaf with a separate legacy solve, check time
-zero and the last boundary on both sides of a Pallas stage transition,
-and account for output bytes without materializing dense histories. Test
-the cost of carrying JAX stream buffers through reverse mode when many
-short recording intervals coexist with long snapshot intervals.
+**Multiple occupancy schedules.** The binder now accepts a mapping of
+named occupancy requests, each with its own interval and minimum duration.
+Snapshots share a base interval equal to the greatest common divisor.
+Streams keep `record_every`. The [paired valuation](../../tests/test_pallas_valuation.py)
+checks 12-, 8- and restricted 3-step schedules against the monthly
+reconstruction on both engines, including boundaries on both sides of the
+63-step Pallas stage transition. [Reverse-mode tests](../../tests/test_queries.py)
+match separate solves. All 864 legacy schemas still match.
+[Measurements](../measurements/queries/README.md#occupancy-schedules)
+at 8,192 policies show the fused JAX forward at 64.08 ms against 185.21 ms
+for three separate solves with nested schedules, and Pallas at 9.50 ms.
+With coprime three- and eight-step schedules the base falls to one step.
+The fused gradient then ran four times faster but needed 4.44 GB of
+scratch against 1.63 GB for separate solves.
+
+**Next.** Decouple the reverse-mode checkpoint interval from the snapshot
+base, for example by checkpointing on the original `record_every` and
+emitting base snapshots inside each block. Measure gradient scratch
+for the coprime case again. Then decide the public result layout for
+named snapshots alongside the payment naming question above.
 
 ## 4. Validate broader workloads
 

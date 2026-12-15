@@ -7,6 +7,7 @@ contributions at their own clocks. No query changes the transition graph.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -23,6 +24,8 @@ from ._cashflow_ir import (
 )
 from ._planning import (
     DurationOccupancy,
+    OccupancySet,
+    OccupancySnapshot,
     SolverPlan,
     _prepare_cashflow_components,
     _state_rows,
@@ -37,9 +40,13 @@ from .typing import ArrayLike, Weight
 
 @dataclass(frozen=True)
 class Occupancy:
-    """Group by reachable state, including initial points and compressed mass."""
+    """Group by reachable state, including initial points and compressed mass.
+
+    ``every`` overrides ``record_every`` for this snapshot schedule.
+    """
 
     minimum_steps: int = 0
+    every: int | None = None
 
 
 @dataclass(frozen=True)
@@ -159,7 +166,7 @@ def prepare_queries(
     *,
     measures: Mapping[str, TransitionCount | Exposure] | None = None,
     payments: Mapping[str, Payments] | None = None,
-    occupancy: Occupancy | None = None,
+    occupancy: Occupancy | Mapping[str, Occupancy] | None = None,
     cashflows: cf.CashflowDeclaration | None = None,
     **options: Any,
 ):
@@ -169,16 +176,11 @@ def prepare_queries(
     plan, inputs, placement = _prepare_outputs(
         model, occupancy=occupancy, payments=payments, cashflows=cashflows, **options
     )
-    if occupancy is not None and occupancy.minimum_steps != 0:
-        minimum = occupancy.minimum_steps
-        if type(minimum) is not int or minimum < 0:
-            raise ValueError("minimum_steps must be a nonnegative integer.")
-        if plan.config.width < plan.config.n_steps and minimum >= plan.config.width:
-            raise ValueError(
-                "Duration threshold lies beyond the compressed tail cutoff."
-            )
-        reducer = DurationOccupancy(minimum, options["steps_per_unit"])
-        plan = plan._replace(probability=reducer, output=DurationOccupancy)
+    # Streams without their own interval follow the requested record_every
+    # even when several occupancy schedules lower the base snapshot interval.
+    default = plan.record_every
+    if occupancy is not None:
+        plan = _bind_occupancy(plan, occupancy, options["steps_per_unit"])
     if measures:
         plan = _add_measures(model, plan, inputs.initial.states, measures)
     schedules = {name: q.every for name, q in (payments or {}).items()}
@@ -192,23 +194,76 @@ def prepare_queries(
                 raise ValueError(
                     "every requires an interval and must divide the step count."
                 )
-            if every == plan.record_every:
-                every = None
+        elif not view.terminal:
+            every = default
+        if every == plan.record_every:
+            every = None
         views.append(view._replace(every=every))
     return plan._replace(views=tuple(views)), inputs, placement
+
+
+def _bind_occupancy(
+    plan: SolverPlan,
+    occupancy: Occupancy | Mapping[str, Occupancy],
+    steps_per_unit: int,
+) -> SolverPlan:
+    """Bind one or more snapshot schedules on a common base interval."""
+    requests = (
+        {(): occupancy}
+        if isinstance(occupancy, Occupancy)
+        else {(name,): query for name, query in occupancy.items()}
+    )
+    steps = plan.config.n_steps
+    intervals = {}
+    for path, query in requests.items():
+        minimum = query.minimum_steps
+        if type(minimum) is not int or minimum < 0:
+            raise ValueError("minimum_steps must be a nonnegative integer.")
+        if plan.config.width < steps and minimum >= plan.config.width:
+            raise ValueError(
+                "Duration threshold lies beyond the compressed tail cutoff."
+            )
+        every = plan.record_every
+        if query.every is not None:
+            every = _validate_positive_integer("every", query.every)
+            if steps % every:
+                raise ValueError("every must divide the step count.")
+        intervals[path] = every
+    if isinstance(occupancy, Occupancy):
+        # Preserve the original single-schedule bindings exactly.
+        if intervals[()] == plan.record_every:
+            if occupancy.minimum_steps == 0:
+                return plan
+            reducer = DurationOccupancy(occupancy.minimum_steps, steps_per_unit)
+            return plan._replace(probability=reducer, output=DurationOccupancy)
+    base = math.gcd(*intervals.values())
+    reducer = OccupancySet(
+        tuple(
+            OccupancySnapshot(path, query.minimum_steps, intervals[path] // base)
+            for path, query in requests.items()
+        ),
+        steps_per_unit,
+    )
+    return plan._replace(record_every=base, probability=reducer, output=OccupancySet)
 
 
 def _prepare_outputs(
     model: Model,
     *,
-    occupancy: Occupancy | None = None,
+    occupancy: Occupancy | Mapping[str, Occupancy] | None = None,
     payments: Mapping[str, Payments] | None = None,
     cashflows: cf.CashflowDeclaration | None = None,
     **options: Any,
 ):
     """Compile queries to one solver plan, preserving the ModelResult layout."""
     if occupancy is not None and not isinstance(occupancy, Occupancy):
-        raise TypeError("Expected an Occupancy query.")
+        if not isinstance(occupancy, Mapping) or not all(
+            isinstance(name, str) and isinstance(query, Occupancy)
+            for name, query in occupancy.items()
+        ):
+            raise TypeError("Expected an Occupancy query or a mapping of them.")
+        if not occupancy:
+            raise ValueError("Select at least one named occupancy query.")
     queries = {} if payments is None else dict(payments)
     # Validate the original declaration, names, weights and clocks before
     # pruning. The union of these views determines the live payment tasks.

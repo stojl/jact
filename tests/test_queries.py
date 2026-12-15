@@ -1,5 +1,7 @@
 """Private query semantics independent of the public output syntax."""
 
+from typing import Any
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -304,4 +306,106 @@ def test_recurrent_count_is_not_first_exit_probability():
         delta,
         np.diff(result.probability[..., result.states.index("b")], axis=0),
         atol=1e-6,
+    )
+
+
+def default_requirements(model, options):
+    plan, *_ = prepare_queries(model, **options, occupancy=Occupancy())
+    return plan.probability_requirements()
+
+
+def test_occupancy_schedules(case):
+    from jact._queries import Exposure
+
+    model, case_options = case
+    options: dict[str, Any] = {
+        k: v for k, v in case_options.items() if k != "cashflows"
+    }
+    solver = pointwise_solver(model, engine="jax")
+
+    def legacy(record_every):
+        return model.solve(**dict(options, record_every=record_every)).probability
+
+    # A single request on the default schedule keeps the original binding.
+    plan, *_ = prepare_queries(model, **options, occupancy=Occupancy(every=2))
+    assert plan.probability_requirements() == default_requirements(model, options)
+    single = solver._execute(
+        *prepare_queries(model, **options, occupancy=Occupancy(every=4))
+    )
+    np.testing.assert_allclose(single.probability, legacy(4), rtol=1e-6)
+    assert single.probability.shape == (3, 1, 2)
+
+    plan, inputs, placement = prepare_queries(
+        model,
+        **options,
+        occupancy={"year": Occupancy(every=4), "horizon": Occupancy(every=8)},
+        measures={"time": Exposure("b")},
+    )
+    # The stream keeps record_every=2 below the four-step snapshot base.
+    assert plan.record_every == 4 and plan.views[0].every == 2
+    result = solver._execute(plan, inputs, placement)
+    np.testing.assert_allclose(result.probability["year"], legacy(4), rtol=1e-6)
+    np.testing.assert_allclose(result.probability["horizon"], legacy(8), rtol=1e-6)
+    exposure = solver._execute(
+        *prepare_queries(model, **options, measures={"time": Exposure("b")})
+    )
+    assert result.cashflows is not None and exposure.cashflows is not None
+    np.testing.assert_allclose(
+        np.asarray(result.cashflows["time"]),
+        np.asarray(exposure.cashflows["time"]),
+        rtol=1e-6,
+    )
+    assert plan.output_sizes(1) == (6, 4, 4)
+
+    invalid: Any
+    for invalid, error in (
+        ({}, ValueError),
+        ({"x": Payments()}, TypeError),
+        ({"x": Occupancy(every=3)}, ValueError),
+        ({"x": Occupancy(every=0)}, ValueError),
+        ({"x": Occupancy(minimum_steps=-1)}, ValueError),
+    ):
+        with pytest.raises(error):
+            prepare_queries(model, **options, occupancy=invalid)
+
+
+def test_occupancy_schedule_gradient():
+    """Reverse mode through strided snapshots matches separate solves."""
+    model = jact.Model(
+        states=("a", "b", "c"),
+        transitions={
+            ("a", "b"): lambda t, d, **kw: kw["scale"] * (1 + d),
+            ("b", "c"): lambda t, d, **kw: 0.5 + t,
+        },
+    )
+    options: dict[str, Any] = dict(initial="a", horizon=3, steps_per_unit=4)
+    solver = pointwise_solver(model, engine="jax")
+    weights = {"fine": 1.0, "coarse": 3.0}
+
+    def legacy(x):
+        return sum(
+            weight
+            * jnp.sum(
+                model.solve(**options, record_every=every, scale=x).probability[:, :, 1]
+            )
+            for weight, every in zip(weights.values(), (3, 4))
+        )
+
+    def combined(x):
+        result = solver._execute(
+            *prepare_queries(
+                model,
+                **options,
+                occupancy={"fine": Occupancy(every=3), "coarse": Occupancy(every=4)},
+                scale=x,
+            )
+        )
+        return sum(
+            weight * jnp.sum(result.probability[name][:, :, 1])
+            for name, weight in weights.items()
+        )
+
+    np.testing.assert_allclose(combined(0.7), legacy(0.7), rtol=1e-6)
+    np.testing.assert_allclose(
+        jax.grad(combined)(0.7), jax.grad(legacy)(0.7), rtol=1e-5
     )

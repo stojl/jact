@@ -23,6 +23,17 @@ shows the complete binding and independent numerical reference.
   is rejected when cells were actually discarded. A duration restriction
   disables marginal storage even for absorbing states. Neither engine
   returns density histories to compute this output.
+* Several named occupancy requests can share one solve. Each has its own
+  minimum duration and an interval `every` that divides the step count,
+  defaulting to `record_every`. The result is a mapping of names to
+  snapshot arrays, each starting at time zero. A single unnamed request
+  with its own interval keeps the array result. The base snapshot
+  interval is the greatest common divisor of the requested intervals.
+  Streams without their own interval keep `record_every`, even below the
+  base. JAX reduces every request at each base boundary and keeps every
+  `stride`-th row, so no output buffer enters the scan carry. Pallas
+  writes each request only at its own boundaries. Neither engine stores
+  density histories. Automatic dispatch excludes multiple schedules.
 * Payment selection is a set of declared component names. Omission selects
   all components. Unknown, empty and duplicate selections fail validation.
   Grouping by component uses declaration order. Grouping by kind includes
@@ -263,3 +274,41 @@ did not persist in paired samples. Single samples reached 68.76 and
 91.10 ms in two query runs, so compare ranges as well as medians. The
 historical changes reflect process and machine variability rather than
 the planner.
+
+## Occupancy schedules
+
+The [schedule comparison](occupancy_schedules.py) runs a four-transition
+disability model over 360 monthly steps with a policy-specific onset scale.
+The legacy reference runs a separate ordinary JAX solve per schedule.
+The nested scenario requests annual and five-year occupancy with monthly
+disabled exposure, giving a twelve-step base. The coprime scenario requests
+three- and eight-step occupancy, giving a one-step base. Gradients use a
+weighted sum of disabled occupancy and exposure with respect to each
+policy's scale. The script was line-wrapped by the formatter after the
+run. Its syntax tree is unchanged, but the recorded hash refers to the
+unwrapped file. The [raw results](schedules.jsonl) include environment,
+scratch estimates and ten interleaved samples. Times are warm medians in
+milliseconds and scratch is the compiled temporary size in MB.
+
+| Policies | Scenario | Legacy | Fused JAX | Fused Pallas | Legacy gradient | Fused gradient | Legacy gradient scratch | Fused gradient scratch |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,025 | Nested | 20.93 | 8.74 | 1.42 | 180.23 | 81.35 | 547.7 | 132.0 |
+| 1,025 | Coprime | 16.18 | 9.10 | 1.25 | 161.43 | 35.71 | 203.5 | 555.0 |
+| 8,192 | Nested | 185.21 | 64.08 | 9.50 | 1,114.86 | 501.77 | 4,377.1 | 1,054.7 |
+| 8,192 | Coprime | 130.08 | 73.99 | 8.66 | 932.16 | 234.36 | 1,625.9 | 4,436.0 |
+
+All leaves agreed with the legacy solves to 3.3e-7 and all gradients to
+3.4e-8. Pallas emitted four Triton calls per projection. Sample ranges did
+not overlap between legacy and fused executables. Fusing reduced forward
+scratch for nested schedules, from 38.9 to 26.7 MB at 8,192 policies.
+The coprime JAX forward used 47.6 MB against 40.2 MB because it reduces
+at every step before striding. Output requirements give 16.4 MB for the
+coprime occupancy, compared with 71.0 MB for the dense base history.
+
+Reverse mode depends on the base interval. A one-step base makes the
+checkpointed scan save the carry at every step. At 8,192 policies the
+fused coprime gradient needed 2.7 times the scratch of two separate solves
+while running four times faster. The nested gradient avoided the separate
+monthly exposure solve and needed a quarter of the legacy scratch. Before
+public syntax, decide whether to checkpoint on a coarser interval than the
+snapshot base or to warn when intervals share a small common divisor.

@@ -435,3 +435,64 @@ def test_duration_occupancy(valuation, monthly, engine):
         eligible = duration >= (6 - np.arange(73)[:, None]) / 12
         expected[..., STATES.index(name)] += full["point_mass"][name] * eligible
     check(result, expected, None)
+
+
+@pytest.mark.parametrize(
+    "engine",
+    [
+        "jax",
+        pytest.param(
+            "pallas",
+            marks=[
+                pytest.mark.native_pallas,
+                pytest.mark.skipif(
+                    jax.default_backend() != "gpu", reason="requires CUDA"
+                ),
+            ],
+        ),
+    ],
+)
+def test_occupancy_schedules(valuation, monthly, engine):
+    """Coprime intervals lower the base to one step without moving streams."""
+    from jact._planning import OccupancySet
+    from jact._queries import Occupancy, Payments, prepare_queries
+
+    model, args, declaration = valuation
+    full, _, occupancy, raw, _ = monthly
+    restricted = full["density"][..., 6:].sum(-1)
+    if "tail" in full:
+        restricted += full["tail"]["mass"]
+    for name, duration in (("healthy", 0.17), ("disabled", DURATIONS)):
+        eligible = duration >= (6 - np.arange(73)[:, None]) / 12
+        restricted[..., STATES.index(name)] += full["point_mass"][name] * eligible
+    requests = {
+        "annual": Occupancy(every=12),
+        "eight": Occupancy(every=8),
+        "settled": Occupancy(minimum_steps=6, every=3),
+    }
+    plan, inputs, placement = prepare_queries(
+        model,
+        **args,
+        record_every=12,
+        date=DATES,
+        occupancy=requests,
+        cashflows=declaration,
+        payments={"income": Payments(("income",))},
+    )
+    assert isinstance(plan.probability, OccupancySet) and plan.record_every == 1
+    assert [r.record_every for r in plan.probability_requirements() or ()] == [
+        12,
+        8,
+        3,
+    ]
+    assert plan.views[0].every == 12
+    assert plan.output_sizes(4) == (7 * 4 * 3, 10 * 4 * 3, 25 * 4 * 3, 6 * 4)
+    solver = pointwise_solver(model, engine=engine)
+    result = jax.jit(lambda: solver._execute(plan, inputs, placement))()
+    check(
+        result,
+        dict(
+            annual=occupancy[::12], eight=occupancy[::8], settled=restricted[::3]
+        ),
+        dict(income=annual(raw["income"])),
+    )

@@ -41,6 +41,7 @@ from ._derived import FieldGraph, FieldRuntime
 from ._physical import Placement, _DurationConfig, _local_devices, scan_config
 from ._planning import (
     DurationOccupancy,
+    OccupancySet,
     SolverPlan,
     StateRow,
     _SolveInputs,
@@ -1822,7 +1823,7 @@ def _midpoint_impl(
             values if stream else None
             for stream, values in zip(interval, interval_totals, strict=True)
         )
-        if isinstance(prob_callback, DurationOccupancy):
+        if isinstance(prob_callback, (DurationOccupancy, OccupancySet)):
             step = (block_index + 1) * record_every
             snapshot = prob_callback(interval_state, step)
         else:
@@ -1888,6 +1889,8 @@ def _midpoint_impl(
         probability,
         initial_probability,
     )
+    if isinstance(prob_callback, OccupancySet):
+        probability = prob_callback.select(probability)
 
     return _SolverResult(
         probability=probability,

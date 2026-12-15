@@ -170,6 +170,55 @@ class DurationOccupancy(NamedTuple):
         return jnp.stack(values, axis=-1)
 
 
+class OccupancySnapshot(NamedTuple):
+    """One occupancy request recorded every ``stride`` base snapshots.
+
+    An empty path stores the single unnamed vector. A zero minimum uses the
+    ordinary state probability reduction and keeps marginal storage.
+    """
+
+    path: tuple[str, ...]
+    minimum: int
+    stride: int
+
+
+class OccupancySet(NamedTuple):
+    """Occupancy requests sharing a base snapshot interval and one solve.
+
+    The reference scan reduces each request at every base boundary and keeps
+    every ``stride``-th snapshot afterwards. Reverse mode then saves no output
+    buffer in the scan carry. Pallas writes each request on its own schedule.
+    """
+
+    requests: tuple[OccupancySnapshot, ...]
+    steps_per_unit: int
+
+    def reducer(self, request: OccupancySnapshot) -> DurationOccupancy | None:
+        """The duration restriction, or None for ordinary state probability."""
+        if request.minimum:
+            return DurationOccupancy(request.minimum, self.steps_per_unit)
+        return None
+
+    def __call__(
+        self, state: tuple[StateCarry, ...], step: int | jnp.ndarray = 0
+    ) -> dict[tuple[str, ...], jnp.ndarray]:
+        unrestricted = resolve_callback(StateProbability(), ())
+        values: dict[tuple[str, ...], jnp.ndarray] = {}
+        for request in self.requests:
+            reducer = self.reducer(request)
+            values[request.path] = (
+                unrestricted(state) if reducer is None else reducer(state, step)
+            )
+        return values
+
+    def select(self, history: dict[tuple[str, ...], jnp.ndarray]) -> Any:
+        """Keep each request's boundaries, including time zero."""
+        values = {r.path: history[r.path][:: r.stride] for r in self.requests}
+        if values.keys() == {()}:
+            return values[()]
+        return {path[0]: value for path, value in values.items()}
+
+
 class PointSource(NamedTuple):
     """One exact point in reduced state order, including declared zero masses."""
 
@@ -251,7 +300,7 @@ class SolverPlan(NamedTuple):
 
     @property
     def snapshots(self) -> bool:
-        return self.output in (StateProbability, DurationOccupancy)
+        return self.output in (StateProbability, DurationOccupancy, OccupancySet)
 
     @property
     def probability_disabled(self) -> bool:
@@ -280,6 +329,15 @@ class SolverPlan(NamedTuple):
 
         if self.output is None:
             return ()
+        if isinstance(self.probability, OccupancySet):
+            return tuple(
+                OutputRequirement(
+                    self.probability.reducer(r) or "occupancy",
+                    OutputLeaf(r.path, "snapshot", vector),
+                    r.stride * self.record_every,
+                )
+                for r in self.probability.requests
+            )
         if isinstance(self.probability, DurationOccupancy):
             return (snapshot(self.probability),)
         if self.output is StateProbability:

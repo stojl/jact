@@ -19,6 +19,7 @@ from ._cashflow_ir import (
 from ._gpu_resources import Layout, plan_resources
 from ._planning import (
     DurationOccupancy,
+    OccupancySet,
     OutputLeaf,
     PointSource,
     SolverPlan,
@@ -97,6 +98,12 @@ def _event_operands(plan, inputs, points):
 
 
 def _assemble_probability(plan, buffers):
+    if isinstance(plan.probability, OccupancySet):
+        # Each buffer already follows its own schedule.
+        values = {r.path: buffers[r.path] for r in plan.probability.requests}
+        if values.keys() == {()}:
+            return values[()]
+        return {path[0]: value for path, value in values.items()}
     if plan.output in (Density, DensityProbability) or plan.snapshots:
         return buffers[()]
     if plan.probability_disabled:
@@ -144,6 +151,13 @@ def solve(
     restriction = (
         plan.probability if isinstance(plan.probability, DurationOccupancy) else None
     )
+    occupancy = plan.probability if isinstance(plan.probability, OccupancySet) else None
+    schedules = (
+        None
+        if occupancy is None
+        else tuple((r.path, r.minimum, r.stride * record) for r in occupancy.requests)
+    )
+    per_unit = 1 if occupancy is None else occupancy.steps_per_unit
     write_grid = plan.output in (Density, Full)
     write_tail = plan.output is Tail or (
         plan.output is Full and plan.config.probability_limit is not None
@@ -502,7 +516,35 @@ def solve(
                     save_interval(idx, streams[idx]) if idx in streams else leaves
                     for idx, leaves in enumerate(amounts)
                 )
-            if out:
+            if out and schedules is not None:
+                # Each request writes only its own boundaries. A request
+                # without a boundary in this stage has no output buffer.
+                held = (i + 1 - slot) & (width - 1)
+                held = held if compressed else jnp.minimum(held, cells - 1)
+                for path, minimum, period in schedules:
+                    if path not in out:
+                        continue
+
+                    @pl.when(jax.lax.rem(i + 1, period) == 0)
+                    def save_occupancy(path=path, minimum=minimum, period=period):
+                        k = jax.lax.div(i, period) - start // period
+                        threshold = (minimum - (i + 1)).astype(inputs.dtype) / per_unit
+                        for s in range(len(rows)):
+                            mass = zero
+                            if s in seeds:
+                                mass = seeds[s][0] * jnp.exp(next_logs[s])
+                                if minimum:
+                                    mass = _where(seeds[s][1] >= threshold, mass, zero)
+                            if s in marginal:
+                                mass += remaining[s][0] + remaining[s][1]
+                            elif s in moving:
+                                values = survivors[s]
+                                if minimum:
+                                    values = _where(held >= minimum, values, zero)
+                                mass += jnp.sum(values)
+                            out[path][k, p, s] = mass
+
+            elif out:
 
                 @pl.when(emit)
                 def save():
@@ -613,14 +655,20 @@ def solve(
     }
     if plan.snapshots:
         zero = jnp.zeros(n, inputs.dtype)
-        initial_mass = []
-        for i in range(len(rows)):
-            value = points[i][0] if i in points else zero
-            if restriction is not None and i in points:
-                threshold = restriction.minimum / restriction.steps_per_unit
-                value = jnp.where(points[i][1] >= threshold, value, zero)
-            initial_mass.append(value)
-        history[()] = [jnp.stack(initial_mass, axis=-1)[None]]
+        source = occupancy or restriction
+        requests = schedules or (
+            ((), 0 if restriction is None else restriction.minimum, record),
+        )
+        for path, minimum, _ in requests:
+            initial_mass = []
+            for i in range(len(rows)):
+                value = points[i][0] if i in points else zero
+                if minimum and i in points:
+                    assert source is not None
+                    threshold = minimum / source.steps_per_unit
+                    value = jnp.where(points[i][1] >= threshold, value, zero)
+                initial_mass.append(value)
+            history[path] = [jnp.stack(initial_mass, axis=-1)[None]]
     for s, path in point_keys.items():
         history[path] = [points[s][0][None]]
     duration_key = ("tail", "duration") if plan.output is Full else ("duration",)
@@ -643,6 +691,10 @@ def solve(
             for leaf in leaves
             if count and not (write_tail and leaf.path == duration_key)
         }
+        for path, _, period in schedules or ():
+            output.pop(path, None)
+            if size := end // period - start // period:
+                output[path] = jax.ShapeDtypeStruct((size, n, len(rows)), inputs.dtype)
         layout = (
             {s: jax.ShapeDtypeStruct((n, width), inputs.dtype) for s in moving},
             {s: (scalar, scalar) for s in marginal},
@@ -717,6 +769,8 @@ def auto_exclusion(plan: SolverPlan, inputs: _SolveInputs) -> str | None:
         )
     ):
         return "Duration limits require explicit Pallas selection."
+    if isinstance(plan.probability, OccupancySet):
+        return "Multiple occupancy schedules require explicit Pallas selection."
     if not (plan.snapshots or (plan.probability_disabled and plan.views)):
         return "Probability output outside the automatic selection criteria."
     if plan.has_cashflows and not (
