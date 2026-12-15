@@ -347,8 +347,10 @@ Agreed on 15 December 2026 after `1191cda`, in priority order.
 4. **Find the XLA CPU crash.** The full CPU suite in one process
    segfaulted twice in XLA's CPU compiler (in
    `test_recurrent_count_is_not_first_exit_probability`, which passes
-   alone). `pytest -n 4` avoids it. Reduce it to a minimal reproduction
-   and report it upstream.
+   alone). `pytest -n 4` avoids it. Not reproduced after `8460b50`: two
+   full single-process CPU runs passed (616 tests each, about 6.5 min).
+   Dropped; keep `-n 4` and revisit only if it recurs, with
+   `python -X faulthandler` to capture the native stack.
 
 Deferred: validating a model calibrated to real product data (no data
 is available; the [income protection model](../../tests/product_workload.py)
