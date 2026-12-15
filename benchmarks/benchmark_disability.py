@@ -22,6 +22,7 @@ from jact._pointwise import (
 )
 from jact._queries import Occupancy, Payments, prepare_queries
 from jact._sampling import SamplingPlan
+from jact.experimental import Shared, pointwise
 
 STEPS = 360
 FREQ = 12
@@ -112,10 +113,22 @@ def ordinary(fn, tables):
     return callback
 
 
+def public(fn):
+    """The same scalar function under the public pointwise contract."""
+    return pointwise(lambda t, d, *, features, tables: fn(t, d, features, tables))
+
+
+PUBLIC = ("public", "public-automatic")
+
+
 def rates(mode, x, prior, tables, shared, limits, block, diagnostics=None):
     callbacks = {"recovery": recovery}
     if shared:
         callbacks.update(onset=onset, mortality=mortality, income=income)
+    if mode in PUBLIC:
+        callbacks = {k: public(fn) for k, fn in callbacks.items()}
+    if mode == "public":
+        return callbacks
     if mode in ("ordinary", "pointwise"):
         bind = ordinary if mode == "ordinary" else vectorize
         return {k: bind(fn, tables) for k, fn in callbacks.items()}
@@ -127,7 +140,7 @@ def rates(mode, x, prior, tables, shared, limits, block, diagnostics=None):
         onset=Domain(plan.intensity, 0, jnp.zeros_like(prior)),
         income=Domain(plan.payment, 1, prior, True),
     )
-    if mode == "automatic":
+    if mode in ("automatic", "public-automatic"):
         return compile_rates(
             callbacks, domains, x, tables, times, FREQ, block, diagnostics
         )
@@ -177,15 +190,16 @@ def value(
     queries=False,
 ):
     bound = rates(mode, x, prior, tables, shared, limits, block, diagnostics)
-    start = bound.get("onset", lambda t, d, **kw: 0.018 * jnp.exp(0.019 * t))
-    death = bound.get("mortality", lambda t, d, **kw: 0.015 * jnp.exp(0.045 * t))
-    benefit = bound.get("income", lambda t, d, **kw: 12000.0 * (d >= 0.25))
+    mark = pointwise if mode in PUBLIC else (lambda fn: fn)
+    start = bound.get("onset", mark(lambda t, d, **kw: 0.018 * jnp.exp(0.019 * t)))
+    death = bound.get("mortality", mark(lambda t, d, **kw: 0.015 * jnp.exp(0.045 * t)))
+    benefit = bound.get("income", mark(lambda t, d, **kw: 12000.0 * (d >= 0.25)))
     rate = bound["recovery"]
     model = jact.Model(
         states=("active", "disabled", "dead"),
         transitions={
             ("active", "disabled"): start,
-            ("active", "dead"): lambda t, d, **kw: 0.005 * jnp.exp(0.055 * t),
+            ("active", "dead"): mark(lambda t, d, **kw: 0.005 * jnp.exp(0.055 * t)),
             ("disabled", "active"): rate,
             ("disabled", "dead"): death,
         },
@@ -202,6 +216,7 @@ def value(
     def discount(t, **kw):
         return jnp.exp(-0.03 * t)
 
+    discount = mark(discount)
     solver = jact.experimental.pointwise_solver(model, engine=engine)
     options = dict(
         initial=initial,
@@ -214,6 +229,8 @@ def value(
         probability_duration_limit=limits[2],
         cashflows=cash,
     )
+    if mode == "public":
+        options["tables"] = Shared(tables)
     if queries:
         plan = prepare_queries(
             model,
@@ -269,7 +286,7 @@ def main():
     parser.add_argument("--batch", type=int, default=8192)
     parser.add_argument(
         "--mode",
-        choices=("ordinary", "manual", "pointwise", "automatic"),
+        choices=("ordinary", "manual", "pointwise", "automatic", *PUBLIC),
         default="manual",
     )
     parser.add_argument("--engine", choices=("jax", "pallas"), default="jax")
@@ -339,7 +356,7 @@ def main():
     prep = []
     size = 0
     temp = 0
-    if args.mode in ("manual", "automatic"):
+    if args.mode in ("manual", "automatic", "public-automatic"):
 
         def stage(*xs):
             bound = rates(args.mode, *xs, args.shared, limits, args.block)
@@ -351,7 +368,7 @@ def main():
         tables = jax.block_until_ready(compiled(*data))
         size = sum(x.nbytes for x in tables)
         temp = compiled.memory_analysis().temp_size_in_bytes
-        if args.mode == "automatic":
+        if args.mode in ("automatic", "public-automatic"):
             assert sum(item["bytes"] for item in diagnostics) == size
             assert [item["samples"] for item in diagnostics if item["bytes"]] == [
                 a.size for a in tables

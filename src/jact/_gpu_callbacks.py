@@ -334,8 +334,12 @@ def _evaluate(program, inputs, constants):
     return tuple(read(v) for v in program.outvars)
 
 
-def bind(program, policy, inputs, constants):
-    covariates = tuple(load(ref, policy if ref.ndim else None) for ref in inputs)
+def bind(program, policy, inputs, constants, whole=()):
+    whole = tuple(whole) or (False,) * len(inputs)
+    covariates = tuple(
+        load(ref, policy if ref.ndim and not w else None)
+        for ref, w in zip(inputs, whole, strict=True)
+    )
     shared = tuple(load(ref) for ref in constants)
 
     def evaluate(t, d, prepared=()):

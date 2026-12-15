@@ -8,7 +8,7 @@ This file provides guidance to coding agents when working with code in this repo
 pip install -e ".[dev]"           # install with dev deps (pyright, ruff, pytest)
 pyright                           # type check (uses pyproject include = src/jact, tests)
 ruff check src/jact               # lint (imports, style, unused code)
-pytest                            # run all tests
+pytest -n 4                       # run all tests in 4 processes (~2 min on CPU)
 pytest tests/test_state_space.py  # run one file
 pytest -k test_reachable_from     # run tests matching a name
 pytest -x                         # stop on first failure
@@ -70,6 +70,10 @@ specification in the repo.
   at each inner-step midpoint. Discount construction belongs in caller code.
 - Reserved covariate names `initial` and `initial_duration` are rejected, as
   are legacy kwargs `callback` and `freeze_initial`.
+- Pointwise functions (`jact.experimental.pointwise`) see one policy at
+  scalar `t` and `d`; `jact.experimental.Shared` binds an input whole. Both
+  are opt-in and evaluated in `src/jact/_local.py`. Array-aware callables
+  stay valid. Keep spec examples free of manual policy or duration axes.
 - `jact.probability.StateProbability()` is the default probability reducer
   and the canonical compact output for actuarial work (continuous density
   marginalized over duration plus point-mass occupancy, summed per state).

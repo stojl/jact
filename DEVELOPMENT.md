@@ -11,8 +11,13 @@ the same checks required by continuous integration:
 ```bash
 pyright
 ruff check src tests
-pytest
+pytest -n 4
 ```
+
+`-n 4` (pytest-xdist) runs the CPU suite in four processes, about 2 minutes
+instead of 5 or more. Separate processes also avoid an XLA CPU compiler
+crash seen after many hundreds of compilations in one process. Run GPU
+timing benchmarks serially.
 
 ## Primary directories
 

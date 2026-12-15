@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Add experimental pointwise functions. `jact.experimental.pointwise` marks
+  an intensity, payment, derived field, weight or event clock written for
+  one policy at scalar time and duration. Jact maps it over only the policy
+  and duration axes its result depends on, on JAX and Pallas. Array-aware
+  callables remain valid and can read pointwise fields.
+- Bind tables and fitted parameters whole with `jact.experimental.Shared`.
+  Shared inputs do not set the batch size, are replicated across devices
+  and remain runtime operands.
+- Describe input roles, shapes and dtypes without data with
+  `jact.experimental.InputSchema`, and check solver inputs against it.
+- Add `jact.experimental.compile_plan`, which compiles one executable for
+  fixed-size policy batches, pads and masks the final batch, keeps policy
+  order and sums terminal totals across batches.
 - Support explicit single-GPU forward `vmap` and nested maps. Add policy
   sharding for explicit device selections. Multi-GPU hardware validation
   remains open.

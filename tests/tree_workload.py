@@ -8,7 +8,7 @@ import jax
 import jax.numpy as jnp
 
 import jact
-from benchmarks.benchmark_disability import FULL, ordinary, schedule
+from benchmarks.benchmark_disability import FULL, ordinary, public, schedule
 from jact._pointwise import Domain, compile_rates
 from jact._queries import (
     Exposure,
@@ -17,7 +17,7 @@ from jact._queries import (
     TransitionCount,
     prepare_queries,
 )
-from jact.experimental import pointwise_solver
+from jact.experimental import Shared, pointwise_solver
 
 FIXTURE = json.loads((Path(__file__).parent / "data/trees.json").read_text())
 
@@ -36,7 +36,18 @@ def predict(t, d, row, count=8):
     return sum(evaluate(tree) for tree in FIXTURE["trees"][:count])
 
 
-def valuation(x, prior, scale, *, count, combined, engine, prepared, diagnostics=None):
+def valuation(
+    x,
+    prior,
+    scale,
+    *,
+    count,
+    combined,
+    engine,
+    prepared,
+    diagnostics=None,
+    form="array",
+):
     times, sampling = schedule(x.dtype, FULL)
 
     def recovery(t, d, row, scale):
@@ -48,6 +59,8 @@ def valuation(x, prior, scale, *, count, combined, engine, prepared, diagnostics
     callbacks = {"recovery": recovery}
     if combined:
         callbacks["income"] = income
+    if form == "pointwise":
+        callbacks = {name: public(fn) for name, fn in callbacks.items()}
     rates: dict[str, Any]
     if prepared:
         domains = {
@@ -57,6 +70,8 @@ def valuation(x, prior, scale, *, count, combined, engine, prepared, diagnostics
         rates = compile_rates(
             callbacks, domains, x, scale, times, 12, diagnostics=diagnostics
         )
+    elif form == "pointwise":
+        rates = callbacks
     else:
         rates = {name: ordinary(fn, scale) for name, fn in callbacks.items()}
     model = jact.Model(
@@ -81,6 +96,9 @@ def valuation(x, prior, scale, *, count, combined, engine, prepared, diagnostics
         if combined
         else None
     )
+    shared: dict[str, Any] = (
+        {"tables": Shared(scale)} if form == "pointwise" and not prepared else {}
+    )
     plan = prepare_queries(
         model,
         initial=initial,
@@ -89,6 +107,7 @@ def valuation(x, prior, scale, *, count, combined, engine, prepared, diagnostics
         occupancy=Occupancy(),
         record_every=12,
         features=x,
+        **shared,
         cashflows=declaration,
         payments={"total": Payments(terminal=True)} if combined else None,
         measures={

@@ -11,6 +11,7 @@ from ._cashflow_ir import (
     TransitionLumpSpec,
 )
 from ._derived import FieldRuntime
+from ._local import shared_leaf_mask
 from ._physical import storage
 from ._planning import payment_samples
 from ._pointwise import PreparedRate
@@ -30,11 +31,14 @@ from .solver import (
 def trace_cell(plan, inputs, calls, weights, labels):
     scalar = jax.ShapeDtypeStruct((), inputs.dtype)
     leaves, structure = jax.tree.flatten(inputs.covariates)
+    whole = shared_leaf_mask(inputs.covariates, plan.fields.shared)
     singleton = [
         jax.ShapeDtypeStruct(
-            (1, *x.shape[1:]) if x.ndim else (), x.dtype, weak_type=x.weak_type
+            (1, *x.shape[1:]) if x.ndim and not w else x.shape,
+            x.dtype,
+            weak_type=x.weak_type,
         )
-        for x in leaves
+        for x, w in zip(leaves, whole, strict=True)
     ]
 
     # Payment cores carry an identity wrapper in the logical solver plan.

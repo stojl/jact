@@ -2,21 +2,64 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 import jax
 import jax.numpy as jnp
 
+from ._compiled import CompiledPlan, PortfolioResult, compile_plan
+from ._local import Pointwise, Shared
 from ._physical import Placement, scan_config, state_storage
 from ._planning import SolverPlan, _SolveInputs, prepare_solve
+from ._schema import InputSchema, InputSpec
 from .model import Model
 from .solver import (
     _format_result,
     _run_jax,
 )
 
-__all__ = ["pointwise_solver", "PointwiseSolver", "Decision"]
+__all__ = [
+    "pointwise",
+    "Pointwise",
+    "Shared",
+    "InputSchema",
+    "InputSpec",
+    "pointwise_solver",
+    "PointwiseSolver",
+    "compile_plan",
+    "Occupancy",
+    "Payments",
+    "TransitionCount",
+    "Exposure",
+    "QueryResult",
+    "CompiledPlan",
+    "PortfolioResult",
+    "Decision",
+]
+
+
+@overload
+def pointwise(fn: Mapping[str, Callable[..., Any]]) -> dict[str, Pointwise]: ...
+@overload
+def pointwise(fn: Callable[..., Any]) -> Pointwise: ...
+def pointwise(
+    fn: Callable[..., Any] | Mapping[str, Callable[..., Any]],
+) -> Pointwise | dict[str, Pointwise]:
+    """Declare a function for one policy at one time and duration.
+
+    The solver passes scalar ``t`` and ``d``, each policy input without its
+    policy axis and each ``Shared`` input whole. Feature axes of a policy
+    input are kept. Return a scalar for intensities, payments and weights,
+    a vector with one entry per transition for grouped and ``exits``
+    intensities, and any numeric PyTree for derived fields. A mapping of
+    derived fields marks every value.
+    """
+    if isinstance(fn, Mapping):
+        return {name: Pointwise(f) for name, f in fn.items()}
+    return Pointwise(fn)
+
 
 Engine = Literal["auto", "jax", "pallas"]
 
@@ -70,11 +113,29 @@ def _unsupported(
 class PointwiseSolver:
     """Reusable solver. See pointwise_solver for the callback contract."""
 
-    def __init__(self, model: Model, engine: Engine):
+    def __init__(self, model: Model, engine: Engine, schema: InputSchema | None = None):
         if engine not in ("auto", "jax", "pallas"):
             raise ValueError("engine must be 'jax', 'pallas' or 'auto'.")
+        if schema is not None and not isinstance(schema, InputSchema):
+            raise TypeError("schema must be an InputSchema or None.")
         self.model = model
         self.engine = engine
+        self.schema = schema
+
+    def _prepare(self, args: tuple[Any, ...], kwargs: dict[str, Any]):
+        if self.schema is not None:
+            names = set(self.schema.names)
+            inputs = {k: kwargs.pop(k) for k in list(kwargs) if k in names}
+            bound, _ = self.schema.bind(inputs)
+            kwargs.update(bound)
+        plan, inputs, placement = prepare_solve(self.model, *args, **kwargs)
+        states = self.schema.initial_states if self.schema is not None else None
+        if states is not None and inputs.initial.states != states:
+            raise ValueError(
+                f"Initial states {inputs.initial.states} differ from the schema's "
+                f"{states}."
+            )
+        return plan, inputs, placement
 
     def _select(self, plan, inputs, placement) -> Decision:
         if self.engine == "jax":
@@ -116,7 +177,7 @@ class PointwiseSolver:
 
     def explain(self, *args: Any, **kwargs: Any) -> Decision:
         """Validate solve arguments and report dispatch without running a kernel."""
-        plan, inputs, placement = prepare_solve(self.model, *args, **kwargs)
+        plan, inputs, placement = self._prepare(args, kwargs)
         decision = self._select(plan, inputs, placement)
         storage = decision.storage
         if decision.engine == "jax":
@@ -142,8 +203,25 @@ class PointwiseSolver:
         return self._solve
 
     def _solve(self, *args: Any, **kwargs: Any):
-        plan, inputs, placement = prepare_solve(self.model, *args, **kwargs)
+        plan, inputs, placement = self._prepare(args, kwargs)
         return self._execute(plan, inputs, placement)
+
+    def query(
+        self,
+        *,
+        occupancy: Occupancy | Mapping[str, Occupancy] | None = None,
+        payments: Mapping[str, Payments] | None = None,
+        measures: Mapping[str, TransitionCount | Exposure] | None = None,
+        checkpoint_every: int | None = None,
+        **kwargs: Any,
+    ) -> QueryResult:
+        """Compute only the requested measures in one fused solve.
+
+        Takes the solve arguments except ``probability`` and
+        ``cashflow_views``. ``checkpoint_every`` sets the reverse-mode
+        checkpoint interval in steps for several occupancy schedules.
+        """
+        return _query(self, (), kwargs, occupancy, payments, measures, checkpoint_every)
 
     def _execute(self, plan: SolverPlan, inputs: _SolveInputs, placement: Placement):
         decision = self._select(plan, inputs, placement)
@@ -156,13 +234,185 @@ class PointwiseSolver:
         return _format_result(plan, result)
 
 
-def pointwise_solver(model: Model, *, engine: Engine = "auto") -> PointwiseSolver:
+def pointwise_solver(
+    model: Model, *, engine: Engine = "auto", schema: InputSchema | None = None
+) -> PointwiseSolver:
     """Opt in to policy- and duration-local evaluation.
 
     All rates, derived fields, weights and payments must be independent of
     other policies and duration cells, padding, order and batch/grid size.
     Feature axes within one policy may be reduced. Pallas supports forward
     jit and vmap. Explicit devices select policy shards.
-    Use model.solve for general callbacks and differentiation.
+    Use model.solve for general callbacks and differentiation. A schema
+    checks every call's inputs and supplies their shared bindings.
     """
-    return PointwiseSolver(model, engine)
+    return PointwiseSolver(model, engine, schema)
+
+
+# --- Public occupancy and contribution queries ------------------------------
+
+
+@dataclass(frozen=True)
+class Occupancy:
+    """Probability of occupying each reachable state at each snapshot.
+
+    Includes initial point masses and compressed tail mass. With
+    ``minimum_duration`` only mass that has stayed in its state at least
+    that long counts. It is in time units and must lie on the duration
+    grid. ``every`` overrides ``record_every`` for this snapshot schedule.
+    """
+
+    minimum_duration: float = 0.0
+    every: int | None = None
+
+
+@dataclass(frozen=True)
+class Payments:
+    """Expected payments from selected cashflow components.
+
+    ``components`` selects declared components (all by default).
+    ``group_by`` returns one leaf per ``"component"``, ``"kind"`` or
+    ``"state"`` instead of one total. ``weight`` multiplies contributions at
+    their own clocks. ``terminal`` sums over time; ``every`` sets a separate
+    streaming interval in steps.
+    """
+
+    components: tuple[str, ...] | None = None
+    group_by: Literal["component", "kind", "state"] | None = None
+    weight: Any = None
+    terminal: bool = False
+    every: int | None = None
+
+
+@dataclass(frozen=True)
+class TransitionCount:
+    """Expected number of transitions along one edge."""
+
+    edge: tuple[str, str]
+    terminal: bool = False
+    every: int | None = None
+
+
+@dataclass(frozen=True)
+class Exposure:
+    """Expected time spent in one state."""
+
+    state: str
+    terminal: bool = False
+    every: int | None = None
+
+
+@jax.tree_util.register_pytree_node_class
+@dataclass(frozen=True)
+class QueryResult:
+    """Occupancy, payment and measure results of one fused solve.
+
+    Payments and measures are separate mappings, so payment totals never
+    include counts or exposure. ``occupancy`` is one array in reachable state
+    order, a mapping of named arrays or ``None``.
+    """
+
+    states: tuple[str, ...]
+    occupancy: Any
+    payments: dict[str, Any]
+    measures: dict[str, Any]
+
+    def tree_flatten(self):
+        return (self.occupancy, self.payments, self.measures), self.states
+
+    @classmethod
+    def tree_unflatten(cls, states, children):
+        return cls(states, *children)
+
+
+def _occupancy_steps(query: Occupancy, steps_per_unit: int):
+    from ._queries import Occupancy as Private
+
+    if not isinstance(query, Occupancy):
+        raise TypeError("Expected an Occupancy query.")
+    value = query.minimum_duration
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        raise ValueError("minimum_duration must be a nonnegative number.")
+    steps = round(value * steps_per_unit)
+    if abs(steps - value * steps_per_unit) > 1e-9 * max(1.0, value * steps_per_unit):
+        raise ValueError(
+            f"minimum_duration {value} does not lie on the duration grid of "
+            f"1/{steps_per_unit}."
+        )
+    return Private(minimum_steps=steps, every=query.every)
+
+
+def _query(
+    solver: PointwiseSolver,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    occupancy: Occupancy | Mapping[str, Occupancy] | None,
+    payments: Mapping[str, Payments] | None,
+    measures: Mapping[str, TransitionCount | Exposure] | None,
+    checkpoint_every: int | None,
+) -> QueryResult:
+    from . import _queries
+
+    for name in ("probability", "cashflow_views"):
+        if name in kwargs:
+            raise TypeError(f"Queries replace {name!r}; request outputs as queries.")
+    if args:
+        raise TypeError("Pass query solve arguments by keyword.")
+    if occupancy is None and not payments and not measures:
+        raise ValueError("Request at least one occupancy, payment or measure.")
+    if payments and kwargs.get("cashflows") is None:
+        raise ValueError("Payment queries require cashflows.")
+    steps_per_unit = kwargs.get("steps_per_unit")
+    if not isinstance(steps_per_unit, int):
+        raise ValueError("steps_per_unit must be a positive integer.")
+    private_occupancy = None
+    if isinstance(occupancy, Mapping):
+        private_occupancy = {
+            name: _occupancy_steps(q, steps_per_unit) for name, q in occupancy.items()
+        }
+    elif occupancy is not None:
+        private_occupancy = _occupancy_steps(occupancy, steps_per_unit)
+    private_payments = None
+    if payments is not None:
+        private_payments = {}
+        for name, q in payments.items():
+            if not isinstance(q, Payments):
+                raise TypeError(f"Payment query {name!r} must be a Payments.")
+            private_payments[name] = _queries.Payments(
+                q.components, q.group_by, q.weight, q.terminal, q.every
+            )
+    private_measures = None
+    if measures is not None:
+        private_measures = {}
+        for name, m in measures.items():
+            if isinstance(m, TransitionCount):
+                source, target = m.edge
+                private_measures[name] = _queries.TransitionCount(
+                    (source, target), m.terminal, m.every
+                )
+            elif isinstance(m, Exposure):
+                private_measures[name] = _queries.Exposure(m.state, m.terminal, m.every)
+            else:
+                raise TypeError(
+                    f"Measure {name!r} must be a TransitionCount or Exposure."
+                )
+    if solver.schema is not None:
+        names = set(solver.schema.names)
+        inputs = {k: kwargs.pop(k) for k in list(kwargs) if k in names}
+        kwargs.update(solver.schema.bind(inputs)[0])
+    plan, inputs, placement = _queries.prepare_queries(
+        solver.model,
+        occupancy=private_occupancy,
+        payments=private_payments,
+        measures=private_measures,
+        checkpoint_every=checkpoint_every,
+        **kwargs,
+    )
+    result = solver._execute(plan, inputs, placement)
+    flows = dict(result.cashflows or {})
+    return QueryResult(
+        states=result.states,
+        occupancy=result.probability if occupancy is not None else None,
+        payments={name: flows[name] for name in payments or {}},
+        measures={name: flows[name] for name in measures or {}},
+    )

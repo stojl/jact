@@ -38,6 +38,7 @@ from ._cashflow_ir import (
     TransitionPayment,
 )
 from ._derived import FieldGraph, FieldRuntime
+from ._local import shared_leaf_mask
 from ._physical import Placement, _DurationConfig, _local_devices, scan_config
 from ._planning import (
     DurationOccupancy,
@@ -1079,6 +1080,7 @@ def _compute_scheduled_events(
     cashflow_components: CashflowComponentSpecs,
     step_size: float,
     intensity_kwargs: dict[str, Any],
+    graph: FieldGraph = FieldGraph(()),
 ) -> ResolvedScheduledEvents:
     scheduled_events: list[ResolvedScheduledEvent | None] = []
     resolved: dict[IdentityCallable, ResolvedScheduledEvent] = {}
@@ -1087,7 +1089,11 @@ def _compute_scheduled_events(
             when = component.when
             key = when if isinstance(when, IdentityCallable) else IdentityCallable(when)
             if key not in resolved:
-                event_time = jnp.asarray(when(**intensity_kwargs))
+                event_time = jnp.asarray(
+                    graph.call(
+                        when, (), intensity_kwargs, "vector", "Scheduled event time"
+                    )
+                )
                 resolved[key] = ResolvedScheduledEvent(
                     event_time=event_time,
                     event_index=_scheduled_event_index(event_time, step_size),
@@ -1102,6 +1108,7 @@ def _compute_duration_events(
     cashflow_components: CashflowComponentSpecs,
     step_size: float,
     intensity_kwargs: dict[str, Any],
+    graph: FieldGraph = FieldGraph(()),
 ) -> ResolvedDurationEvents:
     duration_events: list[ResolvedDurationEvent | None] = []
     resolved: dict[object, tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]] = {}
@@ -1118,7 +1125,15 @@ def _compute_duration_events(
                 )
                 if key not in resolved:
                     at_duration = (
-                        jnp.asarray(at_duration_source(**intensity_kwargs))
+                        jnp.asarray(
+                            graph.call(
+                                at_duration_source,
+                                (),
+                                intensity_kwargs,
+                                "vector",
+                                "Duration event target",
+                            )
+                        )
                         if callable(at_duration_source)
                         else jnp.asarray(at_duration_source)
                     )
@@ -1184,7 +1199,13 @@ def _evaluate_weight(
         return jnp.ones_like(template)
     try:
         value = (
-            weight(t, **intensity_kwargs.resolve(Context("time", phase), t))
+            intensity_kwargs.graph.call(
+                weight,
+                (t,),
+                intensity_kwargs.resolve(Context("time", phase), t),
+                "vector",
+                label,
+            )
             if callable(weight)
             else weight
         )
@@ -1304,17 +1325,18 @@ def _shard_batch_tree(
 
 
 def _shard_covariate_tree(
-    kwargs: dict[str, Any], device_count: int
+    kwargs: dict[str, Any], device_count: int, shared: frozenset[str] = frozenset()
 ) -> tuple[tuple[jnp.ndarray, ...], tuple[int | None, ...], _CovariateTreeDef]:
     """Prepare flat covariate leaves and their device axes for pmap."""
     leaves, treedef = cast(
         tuple[list[Any], _CovariateTreeDef], jax.tree_util.tree_flatten(kwargs)
     )
+    replicated = shared_leaf_mask(kwargs, shared)
     sharded_leaves: list[jnp.ndarray] = []
     axes: list[int | None] = []
-    for leaf in leaves:
+    for leaf, whole in zip(leaves, replicated, strict=True):
         array = jnp.asarray(leaf)
-        if array.ndim == 0:
+        if array.ndim == 0 or whole:
             sharded_leaves.append(array)
             axes.append(None)
         else:
@@ -1710,11 +1732,13 @@ def _midpoint_impl(
         cashflow_components,
         step_size,
         input_fields,
+        field_graph,
     )
     duration_components = _compute_duration_events(
         cashflow_components,
         step_size,
         input_fields,
+        field_graph,
     )
 
     def block_scan(
@@ -1940,12 +1964,13 @@ _midpoint_solver = jax.jit(
 
 def _split_scalar_and_batch_kwargs(
     kwargs: Mapping[str, jnp.ndarray],
+    shared: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, jnp.ndarray], dict[str, jnp.ndarray]]:
     scalar_kwargs: dict[str, jnp.ndarray] = {}
     batch_kwargs: dict[str, jnp.ndarray] = {}
     for name, value in kwargs.items():
         arr = jnp.asarray(value)
-        if arr.ndim == 0:
+        if arr.ndim == 0 or name in shared:
             scalar_kwargs[name] = arr
         else:
             batch_kwargs[name] = arr
@@ -2070,7 +2095,7 @@ def _run_midpoint_solver(
         for value in intensity_kwargs.values()
     ):
         sharded_leaves, covariate_axes, covariate_treedef = _shard_covariate_tree(
-            intensity_kwargs, len(devices)
+            intensity_kwargs, len(devices), field_graph.shared
         )
         sharded_result = _midpoint_solver_pmapped_on_devices(
             devices, covariate_axes
@@ -2091,7 +2116,9 @@ def _run_midpoint_solver(
             covariate_treedef,
         )
         return _unshard_batch_tree(sharded_result, batch_size)
-    scalar_kwargs, batch_kwargs = _split_scalar_and_batch_kwargs(intensity_kwargs)
+    scalar_kwargs, batch_kwargs = _split_scalar_and_batch_kwargs(
+        intensity_kwargs, field_graph.shared
+    )
     if batch_kwargs:
         sharded_batch_kwargs, kwargs_batch_size = _shard_batch_tree(
             batch_kwargs,

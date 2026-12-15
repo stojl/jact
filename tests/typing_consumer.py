@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 import jax
+import jax.numpy as jnp
 from typing_extensions import assert_type
 
 import jact
@@ -238,6 +239,24 @@ def _check_experimental(model: jact.Model) -> None:
         solver.solve("healthy", 1, 12, probability=jact.probability.Tail()),
         jact.ModelResult[jact.probability.TailResult],
     )
+    rate = jact.experimental.pointwise(lambda t, d, *, age: 0.01 * age)
+    assert_type(rate, jact.experimental.Pointwise)
+    fields = jact.experimental.pointwise({"a": lambda t, age: age + t})
+    assert_type(fields, dict[str, jact.experimental.Pointwise])
+    pointwise_model = jact.Model(
+        states=("healthy", "dead"),
+        transitions={("healthy", "dead"): rate},
+        derived=fields,
+    )
+    schema = jact.experimental.InputSchema.of(
+        initial_states="healthy", age=jnp.ones(3), table=jact.experimental.Shared(1.0)
+    )
+    assert_type(schema.shared, frozenset[str])
+    plan = jact.experimental.compile_plan(
+        pointwise_model, schema, horizon=1, steps_per_unit=12, batch_size=2
+    )
+    assert_type(plan.run("healthy", age=jnp.ones(3), table=1.0),
+                jact.experimental.PortfolioResult)
     auto = jact.experimental.pointwise_solver(model)
     assert_type(
         auto.solve("healthy", 1, 12, probability=_custom_probability),

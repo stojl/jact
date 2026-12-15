@@ -22,6 +22,7 @@ from ._cashflow_ir import (
     StateRateSpec,
     TransitionLumpSpec,
 )
+from ._local import Pointwise
 from ._planning import (
     DurationOccupancy,
     OccupancySet,
@@ -109,8 +110,7 @@ class Exposure:
     every: int | None = None
 
 
-def _unit(t: Any, d: Any, **kwargs: Any) -> float:
-    return 1.0
+_unit = Pointwise(lambda t, d: 1.0)
 
 
 def _add_measures(
@@ -219,7 +219,7 @@ def prepare_queries(
         if every == plan.record_every:
             every = None
         views.append(view._replace(every=every))
-    return plan._replace(views=tuple(views)), inputs, placement
+    return plan._replace(views=tuple(views)).prune_fields(), inputs, placement
 
 
 def _bind_occupancy(

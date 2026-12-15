@@ -13,10 +13,18 @@ from jact import cashflows as cf
 from jact._planning import prepare_solve
 
 
-def workload(n):
+def workload(n, pointwise=False):
     def rate(t, d, **kw):
         x = kw["policy"]
         return x["scale"] * (x["features"][:, :1] + d)
+
+    if pointwise:
+        # A shared table must stay whole on every shard.
+        @jact.experimental.pointwise
+        def local(t, d, *, policy, table):
+            return policy["scale"] * (policy["features"][0] + d) * table[1]
+
+        rate = local
 
     model = jact.Model(
         states=("a", "b"), transitions={("a", "b"): rate, ("b", "a"): rate}
@@ -35,6 +43,8 @@ def workload(n):
         cashflows=model.state_space.cashflows({"rate": cf.StateRate({"b": rate})}),
         cashflow_views={"raw": cf.Raw(), "pv": cf.Total(terminal=True)},
     )
+    if pointwise:
+        kwargs["table"] = jact.experimental.Shared(jnp.array([2.0, 1.0, 3.0]))
     return model, kwargs
 
 
@@ -45,16 +55,20 @@ def check(actual, expected):
         np.testing.assert_allclose(x, y, atol=1e-6, rtol=3e-5)
 
 
+@pytest.mark.parametrize("pointwise", [False, True])
 @pytest.mark.parametrize("n", [1, 5])
-def test_valid_padding(n):
+def test_valid_padding(n, pointwise):
     from jact._gpu_sharding import partition
 
-    model, kwargs = workload(n)
-    _, inputs, _ = prepare_solve(model, **kwargs)
-    masses, durations, values, axes, tree = partition(inputs, 3)
+    model, kwargs = workload(n, pointwise)
+    plan, inputs, _ = prepare_solve(model, **kwargs)
+    masses, durations, values, axes, tree = partition(inputs, 3, plan.fields.shared)
     policy = tree.unflatten(values)["policy"]
     features = policy["features"].reshape(-1, 2)
-    assert axes == (0, None) and policy["scale"].shape == ()
+    assert axes == ((0, None, None) if pointwise else (0, None))
+    assert policy["scale"].shape == ()
+    if pointwise:
+        assert tree.unflatten(values)["table"].shape == (3,)
     np.testing.assert_array_equal(features[:n], kwargs["policy"]["features"])
     np.testing.assert_array_equal(features[-1], features[n - 1])
     np.testing.assert_array_equal(masses[0].reshape(-1)[n:], 0)
@@ -68,8 +82,10 @@ def test_valid_padding(n):
     reason="requires multiple CPU devices and a tested Pallas interpreter",
 )
 @pytest.mark.parametrize("n", [1, 5])
-@pytest.mark.parametrize("queries", [False, True])
-def test_interpreted_policy_shards(n, monkeypatch, queries):
+@pytest.mark.parametrize(
+    "queries,pointwise", [(False, False), (True, False), (False, True)]
+)
+def test_interpreted_policy_shards(n, monkeypatch, queries, pointwise):
     # Exercise the actual kernel and pmap on logical CPU devices. This does
     # not establish Triton support on a machine with multiple physical GPUs.
     from jact import _gpu_compat, _pallas
@@ -78,7 +94,7 @@ def test_interpreted_policy_shards(n, monkeypatch, queries):
 
     pl, _ = _gpu_compat.pallas_api()
     monkeypatch.setattr(pl, "pallas_call", partial(pl.pallas_call, interpret=True))
-    model, kwargs = workload(n)
+    model, kwargs = workload(n, pointwise)
     if queries:
         del kwargs["probability"], kwargs["cashflow_views"]
         plan, inputs, placement = prepare_queries(
@@ -95,13 +111,19 @@ def test_interpreted_policy_shards(n, monkeypatch, queries):
     devices = tuple(reversed(jax.local_devices()))
     result = _pallas.run(plan, inputs, devices=devices)
     check(_format_result(plan, result), expected)
+    if pointwise and not queries:
+        # The ordinary JAX solver also replicates shared inputs on shards.
+        check(model.solve(**kwargs, devices=devices), expected)
+        reference, legacy = workload(n)
+        check(expected, reference.solve(**legacy))
 
 
 @pytest.mark.skipif(jax.default_backend() != "gpu", reason="requires CUDA")
 @pytest.mark.native_pallas
+@pytest.mark.parametrize("pointwise", [False, True])
 @pytest.mark.parametrize("n", [1, 5])
-def test_native_policy_shards(n):
-    model, kwargs = workload(n)
+def test_native_policy_shards(n, pointwise):
+    model, kwargs = workload(n, pointwise)
     solver = jact.experimental.pointwise_solver(model, engine="pallas")
     devices = tuple(reversed(jax.local_devices()))
     expected = model.solve(**kwargs)

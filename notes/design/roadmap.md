@@ -14,8 +14,11 @@ defines an input schema.
 | Phase | Status |
 | --- | --- |
 | 1. Complete the Triton implementation | Closed with limitations |
-| 2. Pointwise mathematical formulations | **Active** |
-| 3. Jact compiler | C1–C6 private, C7–C8 partial and private, C9 early, C10 not started |
+| 2. Pointwise mathematical formulations | **Implemented, opt-in** in `jact.experimental`; one open performance gap |
+| 3. Jact compiler | C1–C6 private; C7 public in `jact.experimental`; C8 adds field pruning and byte checks; C9 tree measurements done, cost model not started; C10 minimal plan and streaming done, prepared-value cache not started |
+
+Progress notes below each section record what was done on 15 December
+2026 after `c63b973`.
 
 ### Phase 1 outcome
 
@@ -50,6 +53,9 @@ Medians include preparation and dispatch.
   elsewhere. Broader dispatch belongs to C9.
 - Native derivative kernels do not exist. The hybrid path runs Pallas
   forward and recomputes a JAX solve for derivatives.
+- Prepared float64 tree valuations (eight trees, or two trees with
+  payments) fail in Triton lowering with mixed `f64` and `f32` blocks.
+  Found during Phase 2 validation and reproduced at `0af6ff5`.
 
 ### Phase 3 work already in place
 
@@ -123,6 +129,62 @@ writes `age[:, None]`.
 reference and supported accelerated execution, including gradients. No
 example in the specification manages evaluation axes.
 
+**Decisions taken.**
+
+- *Declaration:* a per-function marker, `jact.experimental.pointwise(fn)`,
+  which also accepts a mapping of derived fields. It covers every function
+  kind uniformly, including cashflow declarations and solve-time weights
+  that no model flag would reach, and leaves array-aware callables valid.
+  Pointwise functions receive only the keyword parameters they name.
+  An array-aware callable can read a pointwise field; a pointwise function
+  reading an array-aware field is an error.
+- *Default:* pointwise stays opt-in through the next release, under
+  `jact.experimental`.
+- *Binding:* rules live with the solve inputs. Plain inputs keep the
+  existing rule (scalar leaves shared, other leaves policy-major);
+  `jact.experimental.Shared(value)` binds an input whole. An optional
+  `InputSchema` passed to `pointwise_solver` or `compile_plan` records the
+  same roles with shapes and dtypes, without data. Solve inputs are runtime
+  operands; values captured in closures are static.
+
+**Progress.**
+
+1. Done. [Pointwise functions](../../docs/api_spec.md#pointwise-functions)
+   in the specification: scalar contract, function-kind table, errors and
+   examples for log-link intensities, shared interpolated tables, grouped
+   predictors, fitted trees and weights. The experimental solver example
+   no longer writes `age[:, None]`; no example manages evaluation axes.
+2. Done. `Shared`, `InputSchema` and `InputSpec`, with initial states;
+   shared inputs never set the batch size, replicate across JAX and Pallas
+   shards, and load whole in Pallas kernels.
+3. Done. One evaluator ([`_local.py`](../../src/jact/_local.py)) serves
+   intensities, payments and cores, derived fields, grouped and `exits`
+   intensities, `Scaled` and view weights, event times and duration targets.
+4. Done. Each function is traced once per call site for one cell and
+   mapped with `vmap` only over the policy and duration axes its result
+   depends on, so duration-independent rates keep marginal storage. Exact
+   points and duration limits use the existing contexts. Pallas traces the
+   same functions on scalars; automatic preparation accepts them directly.
+5. Done. [Contract](../../tests/test_pointwise_contract.py) and
+   [workload](../../tests/test_pointwise_equivalence.py) tests compare
+   every leaf and JAX gradients (features, initial durations, tables,
+   salary, age) for disability, shared, limited, nine-state, tree and a
+   [group income protection model](../../tests/product_workload.py) on
+   CPU and GPU in float32 and float64, plus forced Pallas where it lowers.
+   The income protection model follows a real product's structure with
+   illustrative parameters; a model calibrated to real product data is
+   still wanted. Prepared float64 trees fail to lower on Pallas in both
+   forms, also at the baseline revision; that test is an expected failure.
+6. Done, with one gap. [Measurements](../measurements/pointwise/README.md):
+   pointwise matched hand-broadcast models within noise with automatic
+   preparation and on Pallas, and on ordinary JAX for the care, tree and
+   (within 1.4–2.4%) income protection workloads. On ordinary JAX the
+   interpolating disability models were 2–5% slower in pointwise form
+   (100.50 against 97.38 ms at 8,192 policies, non-overlapping ranges).
+   Pointwise compilation took up to 25% longer on ordinary JAX. Closing
+   the ordinary-JAX gap on interpolating models is the remaining Phase 2
+   item.
+
 ## Phase 3 — Remaining compiler milestones
 
 Follow this order. The minimal compiled plan comes first because the
@@ -137,6 +199,15 @@ batch with valid inputs and zero initial mass, and mask its outputs.
 Keep policy order, and aggregate terminal totals across batches. Prove
 reuse by compilation counts. Show that a changed table updates results
 without recompiling and that a changed topology or grid is rejected.
+
+**Progress.** Done as `jact.experimental.compile_plan`
+([spec](../../docs/api_spec.md#compiled-plans), [tests](../../tests/test_compiled_plan.py)).
+One executable per plan on JAX or Pallas. `run` transfers inputs once,
+pads with copies of the last policy at zero mass, slices valid rows in
+policy order and sums terminal leaves into `totals`. Tests assert one
+compilation across batch sizes, table updates and repeated runs, and
+reject a changed initial-state set, input shape, dtype or structure, and
+grid or output arguments at run time.
 
 ### 3.2 Public queries (C7)
 
@@ -158,12 +229,37 @@ Keep [occupancy](declarative_query_design.md#51-occupancy) and
 legacy outputs as regressions. Add composition and nonlinear results
 only after the linear measures are public.
 
+**Decisions taken.** `PointwiseSolver.query` returns a `QueryResult` with
+separate `occupancy`, `payments` and `measures`, so payment totals never
+include counts or exposure. Queries replace `probability` and
+`cashflow_views` (both rejected); custom reducers stay on `solve`;
+covariates, `derived`, limits, devices and schemas pass through. The
+checkpoint interval is public as `checkpoint_every` on queries only, with
+the measured trade-off documented. Duration thresholds are in time units
+(`minimum_duration`) and must lie on the grid, like duration limits and
+duration events.
+
+**Progress.** Public in `jact.experimental` ([spec](../../docs/api_spec.md#queries),
+[tests](../../tests/test_public_queries.py)), with occupancy, payment,
+count and exposure equivalence to legacy outputs as regressions, JAX and
+Pallas. Composition and nonlinear results are not started.
+
 ### 3.3 Query-driven numerical planning (C8)
 
 Let the requested measures choose state storage, sampling and
 accumulators jointly with the dynamics. Extend pruning beyond payment
 tasks to states and fields that no requested measure needs. Check output
 bytes and scratch against the requirements and avoid dense histories.
+
+**Progress.** Plans now prune derived fields that no consumer can read:
+pointwise functions name their inputs, so an unused field (even one Pallas
+cannot lower) is never traced; any array-aware consumer keeps the graph
+whole. Query measures use a pointwise unit payment so they do not block
+pruning. Tests check that each query executable returns exactly the
+requested bytes (plus XLA's tuple pointers) and that scratch stays below
+1/20 of a dense duration history. Pruning states beyond the existing
+empty and marginal storage is not done: unobserved sinks already cost one
+marginal vector.
 
 ### 3.4 Cost-based physical planning (C9)
 
@@ -179,6 +275,18 @@ the heuristic does not transfer.
 - Report each decision and its estimated bytes through `explain`.
 - Widen automatic dispatch only where these measurements support it.
 
+**Progress.** The [ensemble measurements](../measurements/trees/README.md)
+are done. From 8 to 32 trees ordinary JAX barely changed (86.52 to 88.20
+ms at 8,192 policies) while prepared storage grew linearly to 331 MB and
+prepared JAX fell 23% behind ordinary JAX; Pallas still gained from
+preparation (22.23 ms). Leaf updates at fixed topology reused every
+executable. Grouping trees by dependency in user code saved six of 51
+prepared arrays but no bytes, because the heuristic cuts inside each tree.
+Next: make grouping a compiler decision (cut once at the sum of trees with
+the same dependency set), keep trees in the loop on JAX, rerun the scale
+and tree comparisons, and only then report placement decisions and bytes
+through `explain`. Automatic dispatch is unchanged.
+
 ### 3.5 Reuse across solves (rest of C10)
 
 Cache prepared values separately from executables, keyed on parameter
@@ -186,6 +294,14 @@ identity. Invalidate only the values that depend on a changed parameter.
 Stream large portfolios through a session and keep shared data resident
 on the device. Combine sufficient statistics across batches before any
 nonlinear result.
+
+**Progress.** The compiled plan streams batches through one executable,
+transfers inputs once per run and sums terminal totals before any
+nonlinear result. A cache of prepared values keyed on parameter identity
+is not built: none of the current workloads has an expensive
+parameter-only expression, and XLA already hoists loop invariants within
+a batch. Build it with the first workload that needs it, for example a
+table derived from fitted parameters.
 
 ## Parallel and deferred tracks
 
@@ -219,15 +335,18 @@ export XLA_PYTHON_CLIENT_PREALLOCATE=false JAX_ENABLE_X64=0
 out=notes/measurements/queries
 ```
 
-Run the regression suites after every change.
+Run the regression suites after every change. Parallel workers
+(pytest-xdist) bring each list to about two minutes; they are for
+correctness only. Keep timing runs serial.
 
 ```bash
-JAX_PLATFORMS=cpu python -m pytest -q
-python -m pytest -q --require-cuda tests/test_tree_queries.py tests/test_queries.py tests/test_pallas_valuation.py tests/test_pallas_sharding.py tests/test_pointwise_compiler.py -k 'not test_shared_gradients'
+JAX_PLATFORMS=cpu python -m pytest -q -n 4  # pytest-xdist; one process takes 5+ min
+python -m pytest -q -n 3 --require-cuda tests/test_tree_queries.py tests/test_queries.py tests/test_pallas_valuation.py tests/test_pallas_sharding.py tests/test_pointwise_compiler.py tests/test_pointwise_contract.py tests/test_pointwise_equivalence.py tests/test_compiled_plan.py tests/test_public_queries.py -k 'not test_shared_gradients'
+JAX_ENABLE_X64=1 python -m pytest -q -n 3 --require-cuda tests/test_pointwise_contract.py tests/test_pointwise_equivalence.py tests/test_gpu_precision.py
 JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=3 python -m pytest -q tests/test_pallas_sharding.py
 JAX_PLATFORMS=cpu python notes/measurements/output_planning/*/schemas.py | sha256sum  # a0ddc067…
 pyright --pythonpath /dev/shm/jact/bin/python
-ruff check src tests benchmarks/benchmark_disability.py benchmarks/benchmark_query_scale.py tools/fit_tree_fixture.py notes/measurements/queries
+ruff check src tests benchmarks/benchmark_disability.py benchmarks/benchmark_query_scale.py benchmarks/benchmark_pointwise.py tools/fit_tree_fixture.py notes/measurements/queries notes/measurements/trees
 git diff --check
 ```
 
@@ -236,6 +355,9 @@ report ranges as well as medians. Use the [paired comparison](../measurements/qu
 before attributing timing differences between runs to a change.
 
 ```bash
+python benchmarks/benchmark_pointwise.py --batches 8192 1025
+JAX_ENABLE_X64=1 python benchmarks/benchmark_pointwise.py --batches 1025
+python notes/measurements/trees/ensemble.py
 python benchmarks/benchmark_query_scale.py
 JAX_PLATFORMS=cpu python benchmarks/benchmark_query_scale.py --cpu
 python benchmarks/benchmark_gpu_fitting.py --batch 1025 --repeats 10

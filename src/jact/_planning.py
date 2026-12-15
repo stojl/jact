@@ -34,6 +34,7 @@ from ._cashflow_ir import (
 )
 from ._derived import FieldGraph
 from ._field_values import as_field_value
+from ._local import split_shared
 from ._physical import Placement, _resolve_devices
 from ._sampling import GridSamples, SamplingPlan
 from .cashflows import (
@@ -311,6 +312,25 @@ class SolverPlan(NamedTuple):
     @property
     def records(self) -> int:
         return self.config.n_steps // self.record_every
+
+    def consumers(self) -> tuple[Any, ...]:
+        """Every function that reads inputs or derived fields."""
+        found: list[Any] = [fn for row in self.reduced.solver_matrix for fn in row]
+        for spec in self.components:
+            if isinstance(spec, ScheduledEventSpec):
+                found.append(spec.when)
+            if isinstance(spec, DurationEventSpec):
+                for target in spec.targets:
+                    found.extend((target.at_duration, target.payment, target.weight))
+            else:
+                for payment in spec.payments:
+                    found.extend((payment.payment, payment.weight))
+        found.extend(view.weight for view in self.views)
+        return tuple(found)
+
+    def prune_fields(self) -> SolverPlan:
+        """Drop derived fields that no remaining consumer can read."""
+        return self._replace(fields=self.fields.prune(self.consumers()))
 
     def probability_requirements(self) -> tuple[OutputRequirement, ...] | None:
         """An empty tuple disables output. None leaves the full state to JAX."""
@@ -836,11 +856,13 @@ def prepare_solve(
     else:
         frozen_views = ()
 
+    kwargs, shared = split_shared(kwargs)
     field_graph = FieldGraph.build(
         model.derived,
         cashflows.derived if cashflows is not None else None,
         derived,
         kwargs,
+        shared,
     )
 
     initial_distribution = _canonicalize_initial(initial, initial_duration)
@@ -880,7 +902,9 @@ def prepare_solve(
     intensity_kwargs = {
         name: as_field_value(value, name) for name, value in kwargs.items()
     }
-    covariate_batch = _get_covariate_batch_size(intensity_kwargs)
+    covariate_batch = _get_covariate_batch_size(
+        {n: v for n, v in intensity_kwargs.items() if n not in shared}
+    )
     if (
         distribution_batch is not None
         and covariate_batch is not None
@@ -911,7 +935,7 @@ def prepare_solve(
         rows,
     )
     return (
-        plan.bind_payments(canonical.states),
+        plan.bind_payments(canonical.states).prune_fields(),
         _SolveInputs(
             canonical,
             batch_size,

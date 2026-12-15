@@ -10,7 +10,22 @@ import jax.numpy as jnp
 import numpy as np
 from jax.extend import core
 
+from ._local import Pointwise
 from ._sampling import Context, GridSamples
+
+
+def scalar_callback(fn) -> Callable[..., Any]:
+    """Adapt a public pointwise function to the private ``(t, d, x, tables)`` form.
+
+    The policy row binds to ``features`` and shared parameters to ``tables``.
+    """
+    if not isinstance(fn, Pointwise):
+        return fn
+
+    def call(t, d, features, tables):
+        return fn.fn(t, d, **fn.select({"features": features, "tables": tables}, 2))
+
+    return call
 
 
 @dataclass(frozen=True)
@@ -147,7 +162,7 @@ class Expressions:
         def together(*args):
             results = []
             for key, fn in callbacks.items():
-                value = fn(*args)
+                value = scalar_callback(fn)(*args)
                 if isinstance(key, tuple):
                     if len(value) != len(key):
                         raise ValueError(f"Expected {len(key)} grouped predictions.")

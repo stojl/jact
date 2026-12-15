@@ -15,17 +15,27 @@ from jact._queries import (
     TransitionCount,
     prepare_queries,
 )
-from jact.experimental import pointwise_solver
+from jact.experimental import pointwise, pointwise_solver
 
 
-def project(features, *, engine, shared, combined):
+def project(features, *, engine, shared, combined, form="array"):
+    """Nine-state care portfolio.
+
+    ``form="pointwise"`` states the same model for one policy and cell.
+    """
     levels = tuple(f"care{i}" for i in range(7))
     states = ("active", *levels, "dead")
+    local = form == "pointwise"
+    mark = pointwise if local else (lambda fn: fn)
 
     def risk(features):
+        if local:
+            return jnp.exp(features[0] * 0.1)
         return jnp.exp(features[:, :1] * 0.1)
 
     def attained(t, features):
+        if local:
+            return features[1] + t
         return features[:, 1:2] + t
 
     def score(d, risk, attained):
@@ -38,7 +48,7 @@ def project(features, *, engine, shared, combined):
         return score(d, risk(x), attained(t, x))
 
     def rate(scale):
-        return lambda t, d, **kw: scale * value(t, d, kw)
+        return mark(lambda t, d, **kw: scale * value(t, d, kw))
 
     transitions = {("active", "dead"): rate(0.005)}
     for index, state in enumerate(levels):
@@ -46,7 +56,7 @@ def project(features, *, engine, shared, combined):
         transitions[state, "active"] = rate(0.3 - index * 0.02)
         transitions[state, "dead"] = rate(0.01 * (index + 1))
 
-    fields = dict(risk=risk, attained=attained, score=score) if shared else None
+    fields = mark(dict(risk=risk, attained=attained, score=score)) if shared else None
     model = jact.Model(states=states, transitions=transitions, derived=fields)
     cash = model.state_space.cashflows(
         {
@@ -69,9 +79,11 @@ def project(features, *, engine, shared, combined):
         reference = model.state_space.cashflows(
             {
                 "care": cash.component("care"),
-                "time": jact.cashflows.StateRate({"care0": lambda t, d, **kw: 1.0}),
+                "time": jact.cashflows.StateRate(
+                    {"care0": mark(lambda t, d, **kw: 1.0)}
+                ),
                 "count": jact.cashflows.TransitionLump(
-                    {("care0", "dead"): lambda t, d, **kw: 1.0}
+                    {("care0", "dead"): mark(lambda t, d, **kw: 1.0)}
                 ),
             }
         )

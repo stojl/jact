@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import functools
 import inspect
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -11,6 +12,7 @@ import jax.numpy as jnp
 
 from ._cashflow_ir import IdentityCallable
 from ._field_values import as_field_value
+from ._local import Mode, Pointwise, Role, apply, legacy_view
 from ._pointwise import PreparedRate
 from ._sampling import Context
 from .model import _GroupedSlice
@@ -27,6 +29,10 @@ class _Node:
     dependencies: tuple[str, ...]
     needs_time: bool
     needs_duration: bool
+
+    @property
+    def pointwise(self) -> bool:
+        return isinstance(self.fn, Pointwise)
 
     def __hash__(self) -> int:
         return hash(
@@ -54,6 +60,7 @@ class _Node:
 @dataclass(frozen=True)
 class FieldGraph:
     nodes: tuple[_Node, ...]
+    shared: frozenset[str] = frozenset()
 
     @classmethod
     def build(
@@ -62,6 +69,7 @@ class FieldGraph:
         cashflows: Derived | None,
         solve: Derived | None,
         inputs: Mapping[str, Any],
+        shared: frozenset[str] = frozenset(),
     ) -> FieldGraph:
         definitions: dict[str, Callable[..., Any]] = {}
         for scope, mapping in (
@@ -152,16 +160,91 @@ class FieldGraph:
 
         for field in definitions:
             visit(field)
-        return cls(tuple(ordered_nodes.values()))
+        return cls(tuple(ordered_nodes.values()), shared)
+
+    @functools.cached_property
+    def by_name(self) -> dict[str, _Node]:
+        return {node.name: node for node in self.nodes}
+
+    def call(
+        self,
+        fn: Any,
+        args: tuple[Any, ...],
+        values: Mapping[str, Any],
+        mode: Mode,
+        label: str = "Callable",
+    ) -> Any:
+        """Call a pointwise or array-aware function with resolved values."""
+        nodes = self.by_name
+        if isinstance(fn, IdentityCallable):
+            fn = fn.fn
+        if isinstance(fn, Pointwise):
+            values = fn.select(values, len(args))
+            roles: dict[str, Role] = {}
+            for name in values:
+                node = nodes.get(name)
+                if name == "t":
+                    roles[name] = "time"
+                elif name == "d":
+                    roles[name] = "exec"
+                elif name in self.shared:
+                    roles[name] = "shared"
+                elif node is None:
+                    roles[name] = "policy"
+                elif node.pointwise:
+                    roles[name] = "exec"
+                else:
+                    raise TypeError(
+                        f"{label} is pointwise but reads array-aware derived "
+                        f"field {name!r}. Mark that field with pointwise()."
+                    )
+            return apply(fn, args, values, roles, mode, label)
+        converted = {
+            name: legacy_view(value, nodes[name].needs_duration)
+            if name in nodes and nodes[name].pointwise
+            else value
+            for name, value in values.items()
+        }
+        return fn(*args, **converted)
+
+    def prune(self, consumers: Iterable[Any]) -> FieldGraph:
+        """Keep only fields some consumer can read.
+
+        Pointwise functions name what they read. Any other callable receives
+        every field, so the graph is kept whole.
+        """
+        needed: set[str] = set()
+        for fn in consumers:
+            names = _reads(fn)
+            if names is None:
+                return self
+            needed.update(names)
+        keep: set[str] = set()
+        pending = [n for n in needed if n in self.by_name]
+        while pending:
+            name = pending.pop()
+            if name in keep:
+                continue
+            keep.add(name)
+            pending.extend(
+                d for d in self.by_name[name].dependencies if d in self.by_name
+            )
+        if len(keep) == len(self.nodes):
+            return self
+        return FieldGraph(tuple(n for n in self.nodes if n.name in keep), self.shared)
+
+    def _node_value(self, node: _Node, values: Mapping[str, Any]) -> Any:
+        arguments = {dep: values[dep] for dep in node.dependencies}
+        return as_field_value(
+            self.call(node.fn, (), arguments, "field", f"Derived field {node.name!r}"),
+            f"Derived field {node.name!r}",
+        )
 
     def input_only(self, inputs: dict[str, Any]) -> dict[str, Any]:
         values = dict(inputs)
         for node in self.nodes:
             if not node.needs_time and not node.needs_duration:
-                values[node.name] = as_field_value(
-                    node.fn(**{dep: values[dep] for dep in node.dependencies}),
-                    f"Derived field {node.name!r}",
-                )
+                values[node.name] = self._node_value(node, values)
         return values
 
     def duration_only(self, inputs: dict[str, Any], d: jnp.ndarray) -> dict[str, Any]:
@@ -170,13 +253,24 @@ class FieldGraph:
         resolved: dict[str, Any] = {}
         for node in self.nodes:
             if node.needs_duration and not node.needs_time:
-                value = as_field_value(
-                    node.fn(**{dep: values[dep] for dep in node.dependencies}),
-                    f"Derived field {node.name!r}",
-                )
+                value = self._node_value(node, values)
                 values[node.name] = value
                 resolved[node.name] = value
         return resolved
+
+
+def _reads(fn: Any) -> frozenset[str] | None:
+    if fn is None or not callable(fn):
+        return frozenset()
+    if isinstance(fn, IdentityCallable):
+        fn = fn.fn
+    if isinstance(fn, _GroupedSlice):
+        fn = fn.group
+    if isinstance(fn, PreparedRate):
+        return frozenset({"features"})
+    if isinstance(fn, Pointwise):
+        return fn.reads()
+    return None
 
 
 class FieldRuntime:
@@ -212,9 +306,15 @@ class FieldRuntime:
         if isinstance(fn, _GroupedSlice):
             group = key, id(fn.group)
             if group not in self.groups:
-                self.groups[group] = jnp.asarray(fn.group(t, d, **values))
+                self.groups[group] = jnp.asarray(
+                    self.graph.call(
+                        fn.group, (t, d), values, "group", "Grouped intensity"
+                    )
+                )
             return fn.select(self.groups[group])
-        return jnp.asarray(fn(t, d, **values))
+        return jnp.asarray(
+            self.graph.call(core, (t, d), values, "grid", "Intensity or payment")
+        )
 
     def resolve(
         self,
@@ -239,10 +339,7 @@ class FieldRuntime:
                 continue
             if (node.needs_time and t is None) or (node.needs_duration and d is None):
                 continue
-            values[node.name] = as_field_value(
-                node.fn(**{dep: values[dep] for dep in node.dependencies}),
-                f"Derived field {node.name!r}",
-            )
+            values[node.name] = self.graph._node_value(node, values)
         values.pop("t", None)
         values.pop("d", None)
         self.cache[key] = values

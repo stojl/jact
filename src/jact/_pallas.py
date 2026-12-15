@@ -17,6 +17,7 @@ from ._cashflow_ir import (
     TransitionLumpSpec,
 )
 from ._gpu_resources import Layout, plan_resources
+from ._local import shared_leaf_mask
 from ._planning import (
     DurationOccupancy,
     OccupancySet,
@@ -63,8 +64,8 @@ def _event_operands(plan, inputs, points):
     """Resolve input-only clocks once. Invalid indices never match a step or cell."""
     fields = plan.fields.input_only(inputs.covariates)
     dt, steps = plan.step_size, plan.config.n_steps
-    scheduled = _compute_scheduled_events(plan.components, dt, fields)
-    targets = _compute_duration_events(plan.components, dt, fields)
+    scheduled = _compute_scheduled_events(plan.components, dt, fields, plan.fields)
+    targets = _compute_duration_events(plan.components, dt, fields, plan.fields)
     result = {}
 
     def vector(value, label):
@@ -192,6 +193,7 @@ def solve(
         for task, _ in terms
     }
     events = _event_operands(plan, inputs, points) if event_kinds else {}
+    whole = shared_leaf_mask(inputs.covariates, plan.fields.shared)
     fields, constants, points, events = compat.forward(
         (
             jax.tree.leaves(inputs.covariates),
@@ -221,7 +223,7 @@ def solve(
         width,
     ):
         p = pl.program_id(0)
-        evaluate = callbacks.bind(program, p, fields, constants)
+        evaluate = callbacks.bind(program, p, fields, constants, whole)
         slot = jnp.arange(width, dtype=jnp.int32)
         zero = jnp.zeros((), inputs.dtype)
         seeds = {i: (a[p], d[p]) for i, (a, d) in seeds.items()}

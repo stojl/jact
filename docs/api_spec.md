@@ -31,7 +31,12 @@ helpers live under public submodules:
 - `jact.typing` — callable protocols (`Intensity`, `GroupedIntensity`,
   `Payment`, `When`, `DurationAt`, `Weight`), the `Derived` mapping alias,
   and JAX's `ArrayLike` type.
-- `jact.experimental` — [pointwise GPU execution](#experimental-pointwise-gpu-solver).
+- `jact.experimental` — [pointwise functions](#pointwise-functions)
+  (`pointwise`, `Shared`, `InputSchema`, `InputSpec`), compiled plans
+  (`compile_plan`, `CompiledPlan`, `PortfolioResult`),
+  [queries](#queries) (`Occupancy`, `Payments`, `TransitionCount`,
+  `Exposure`, `QueryResult`) and
+  [pointwise GPU execution](#experimental-pointwise-gpu-solver).
 - `jact.wrappers` — fitted-model intensity helpers (`bind_intensity`,
   `bind_grouped_intensity`, `bind_exit_intensity`).
 
@@ -153,9 +158,8 @@ Before numerical solving, the combined graph rejects duplicate field names,
 names colliding with solve inputs or `t`, `d`, `initial`, or
 `initial_duration`, missing required dependencies, and cycles. Definitions do
 not override one another. Inputs and derived values keep their declared shapes
-and JAX pytree structure;
-callables should add a duration axis explicitly when needed, such as
-`kwargs["age"][:, None]`.
+and JAX pytree structure. Array-aware callables manage the duration axis
+themselves; [pointwise functions](#pointwise-functions) never see it.
 
 Named solve inputs may be JAX pytrees, including dictionaries, named tuples,
 and registered classes. Their leaves must be numeric array-compatible values.
@@ -164,8 +168,9 @@ axis, and all such leaves must have the same batch size. Errors identify the
 input and leaf path. A scalar-only or empty tree does not establish a batch
 size. Homogeneous Python lists and tuples retain their array-input behavior;
 use a named tuple or registered class when their structure matters. A shared
-nonscalar parameter array cannot be distinguished from a batch input by shape
-and is not supported as a solve-input leaf. Derived fields may return pytrees
+nonscalar parameter array cannot be distinguished from a batch input by shape;
+bind it with [`jact.experimental.Shared`](#input-binding) so that it arrives
+whole and does not set the batch size. Derived fields may return pytrees
 with numeric leaves; their structure reaches dependent fields and callables
 unchanged. Duration-derived leaves may have duration-grid dimensions.
 
@@ -405,6 +410,226 @@ state_space.initial_per_individual(
 the state space and converted host-side. `state_indices` are a `(batch,)`
 integer array indexing into `initial_states` if that tuple is supplied,
 otherwise into the model's full state list.
+
+## Pointwise functions
+
+A pointwise function describes one policy at one time and one duration.
+Jact owns the policy, time and duration axes and decides how to evaluate
+the function over them. Pointwise functions are opt-in through
+`jact.experimental` and can be mixed with the array-aware callables
+described under [Intensity protocol](#intensity-protocol), which remain
+valid.
+
+```python
+import jax.numpy as jnp
+import jact
+from jact.experimental import Shared, pointwise
+
+@pointwise
+def onset(t, d, *, attained_age, risk):
+    return 0.004 * jnp.exp(0.06 * (attained_age - 40) + risk @ COEFFICIENTS)
+
+@pointwise
+def recovery(t, d, *, attained_age, selection):
+    return jnp.interp(d, DURATION_KNOTS, selection) / (1 + 0.01 * attained_age)
+
+@pointwise
+def mortality(t, d, *, attained_age):
+    return 0.0005 * jnp.exp(0.09 * (attained_age - 40))
+
+model = jact.Model(
+    states=("active", "disabled", "dead"),
+    transitions={
+        ("active", "disabled"): onset,
+        ("disabled", "active"): recovery,
+        ("active", "dead"): mortality,
+        ("disabled", "dead"): mortality,
+    },
+    derived=pointwise({"attained_age": lambda t, age: age + t}),
+)
+result = model.solve(
+    initial="active", horizon=30, steps_per_unit=12,
+    age=ages,                      # (batch,)
+    risk=features,                 # (batch, 4): one 4-vector per policy
+    selection=Shared(selection),   # (20,): one table for every policy
+)
+```
+
+### Scalar contract
+
+`jact.experimental.pointwise(fn)` marks one function. Passing a mapping
+marks every value, which is convenient for `derived`. The marked object
+calls `fn` unchanged when called directly, so it can be tested with plain
+scalars.
+
+The solver evaluates a pointwise function as follows:
+
+- `t` and `d` are scalars. `d` is the duration in the current state after
+  any duration limit, including the exact duration of an initial point mass.
+- Each policy input arrives without its policy axis and keeps its intrinsic
+  feature axes. A solve input of shape `(batch, 4)` arrives as a 4-vector.
+- `Shared` inputs and scalar inputs arrive whole.
+- A pointwise derived field arrives as the value it returned for the same
+  policy, time and duration. Fields can return any numeric PyTree.
+- Only the keyword parameters the function names are passed. A function
+  with `**kwargs` receives every available input and field.
+
+| Function kind | Positional arguments | Return value for one policy and cell |
+| --- | --- | --- |
+| `transitions` intensity, payment, payment core | `t, d` | scalar |
+| `exits` and `groups` intensity | `t, d` | vector with one entry per assigned transition |
+| derived field | named `t`, `d` and dependencies | scalar, array or numeric PyTree |
+| `Scaled` weight, view weight | `t` | scalar |
+| `ScheduledEvent.when`, `DurationEvent` target | none | scalar |
+
+Weights, event times and duration targets receive inputs and fields that do
+not depend on duration, as for array-aware callables. A pointwise function
+that names an unavailable field is an error. So is a wrong output rank, for
+example a vector from a `transitions` intensity.
+
+Pointwise functions must be pure and JAX-traceable. Reductions over a
+policy's own feature axes are allowed. Python control flow on traced values
+is a JAX tracing error; use `jnp.where` or `jax.lax.cond`. A pointwise
+function cannot read another policy or duration cell, see the batch size or
+branch on the grid size, because none of these is passed to it.
+
+Jact evaluates a pointwise function by tracing it once for one cell and
+mapping it with `jax.vmap` over only the axes its result depends on. A rate
+that ignores `d` stays constant along the duration grid, so the solver can
+use the same marginal storage as for an array-aware rate returning
+`(batch, 1)`. Results agree with an equivalent array-aware model up to
+floating-point rounding, and JAX derivatives with respect to policy and
+shared inputs are available.
+
+### Examples
+
+```python
+# Log-link intensity with a policy feature vector.
+@pointwise
+def lapse(t, d, *, features, coefficients):
+    return jnp.exp(coefficients[0] + features @ coefficients[1:] - 0.2 * d)
+
+# Interpolated table shared by every policy.
+@pointwise
+def mortality(t, d, *, attained_age, qx):
+    return jnp.interp(attained_age, AGES, qx)
+
+# Grouped predictor: one model predicts both exits from "active".
+@pointwise
+def active_exits(t, d, *, attained_age, risk):
+    base = jnp.exp(-9.0 + 0.08 * attained_age + risk)
+    return jnp.stack([0.3 * base, base])
+
+model = space.build(exits={"active": active_exits}, transitions={...})
+
+# Fitted trees: one prediction for one feature row.
+@pointwise
+def tree_rate(t, d, *, row, scale):
+    return scale * jnp.exp(predict_trees(row[0], d, row[1] + t))
+
+# Valuation weight.
+discount = pointwise(lambda t, *, interest: jnp.exp(-interest * t))
+views = {"pv": jact.cashflows.Total(weight=discount, terminal=True)}
+```
+
+`jact.wrappers.bind_intensity` and the other wrappers compose with the
+marker: `pointwise(bind_intensity(apply_fn, params, feature_fn))` is
+pointwise when `feature_fn` and `apply_fn` accept a single example.
+
+### Input binding
+
+Each named solve input is either a policy input or a shared input:
+
+| Role | How to bind | Seen by a pointwise function |
+| --- | --- | --- |
+| policy | plain value; every nonscalar leaf has a leading policy axis | one policy's slice |
+| shared | `Shared(value)` | the whole value |
+
+Scalar leaves of a plain input are shared constants. Policy inputs set the
+batch size and are split across devices. Shared inputs never set the batch
+size and are replicated on every device. Use `Shared` for tables, fitted
+parameters, neural network weights and any other array whose first axis is
+not the policy axis. Wrap a whole input; to mix roles, pass two inputs.
+Array-aware callables receive a shared input whole as well.
+
+Inputs are runtime operands: a solve inside `jax.jit` reuses its compiled
+program when a shared table or policy value changes at the same shape, and
+JAX can differentiate with respect to them. Values captured in a Python
+closure are static parts of the program instead.
+
+### Input schema
+
+`jact.experimental.InputSchema` records the roles, PyTree structures,
+intrinsic shapes and dtypes of the inputs without data:
+
+```python
+schema = jact.experimental.InputSchema.of(
+    initial_states=("active", "disabled"),
+    age=ages, risk=features, selection=Shared(selection),
+)
+schema.spec("risk").leaves      # (ShapeDtypeStruct((4,), float32),)
+schema.shared                   # frozenset({"selection"})
+schema.abstract(1024)           # shape-only inputs for 1,024 policies
+bound, batch = schema.bind(dict(age=ages, risk=features, selection=selection))
+```
+
+`InputSchema.of` infers the schema from example values; the batch size is
+not part of it. `bind` checks a batch against the schema, applies its
+`Shared` bindings and returns the policy batch size. `abstract` returns
+`jax.ShapeDtypeStruct` inputs for tracing without data. The optional
+`initial_states` fix the declared initial-state set, which is structural.
+The names `initial`, `initial_duration`, `callback` and `freeze_initial`
+are rejected.
+
+`pointwise_solver(model, schema=schema)` binds and checks every call's
+inputs against the schema, so callers can pass plain arrays.
+
+### Compiled plans
+
+`jact.experimental.compile_plan(model, schema, *, horizon, steps_per_unit,
+batch_size, dtype=None, engine="jax", probability=..., cashflows=None,
+cashflow_views=None, record_every=1, **options)` compiles one executable
+for `batch_size` policies before any data arrive. The schema must declare
+`initial_states`. `options` are the keyword-only solve options such as
+duration limits and `derived`.
+
+```python
+plan = jact.experimental.compile_plan(
+    model, schema, horizon=30, steps_per_unit=12, batch_size=4096,
+    cashflows=cashflows, cashflow_views={"pv": jact.cashflows.Total(terminal=True)},
+    record_every=12,
+)
+portfolio = plan.run(initial, age=ages, risk=features, selection=selection)
+portfolio.result      # ModelResult for every policy, in input order
+portfolio.totals      # {"pv": total over all policies}
+portfolio.batches     # executions of the compiled program
+```
+
+`run(initial, **inputs)` takes any number of policies. It splits them into
+batches of `batch_size`, pads the final batch with copies of its last
+policy at zero initial mass and drops the padded rows. Every terminal
+cashflow leaf is also summed over the portfolio in `totals`. `initial` is
+any form accepted by `solve` whose declared initial states equal the
+schema's.
+
+Inputs bind through the schema, so shared inputs can be passed as plain
+arrays. New values of the same shape and dtype, including new tables,
+reuse the executable. `plan.compilations` stays at one and
+`plan.executions` counts batches. A different initial-state set, input
+structure, shape or dtype raises `ValueError`. The grid, horizon, outputs
+and model are fixed when the plan is compiled; passing them to `run` raises
+`TypeError`. Compiled plans need a built-in probability output or `None`.
+`engine` selects `"jax"`, `"pallas"` or `"auto"` as for
+[`pointwise_solver`](#experimental-pointwise-gpu-solver).
+
+### Mixing with array-aware callables
+
+A pointwise function can read solve inputs and pointwise derived fields. It
+cannot read a derived field computed by an array-aware function; mark that
+field pointwise instead. An array-aware callable can read a pointwise field.
+A field that depends on duration arrives with leading `(batch or 1,
+duration or 1)` axes. Other fields arrive like solve inputs, with a leading
+policy axis when they vary by policy.
 
 ## Intensity protocol
 
@@ -907,36 +1132,41 @@ Validation and defaults:
 
 ### Experimental pointwise GPU solver
 
-`jact.experimental.pointwise_solver(model, *, engine="auto")` returns a
-reusable `PointwiseSolver`. Its `solve` method takes the same arguments
-and returns the same `ModelResult` as `model.solve`. Engine selection is
-separate so `engine` and `backend` remain valid covariate names.
+`jact.experimental.pointwise_solver(model, *, engine="auto", schema=None)`
+returns a reusable `PointwiseSolver`. Its `solve` method takes the same
+arguments and returns the same `ModelResult` as `model.solve`. Engine
+selection is separate so `engine` and `backend` remain valid covariate
+names. An optional [`InputSchema`](#input-schema) binds and checks the
+inputs of every call.
 
 **Calling the factory promises locality.** Each intensity, payment, weight
 and derived field must give the same answer for a policy and duration cell
 regardless of the batch, duration grid, padding or ordering. It can use the
-clock, that duration, shared parameters, and that policy's inputs. Reducing
-a policy's feature axes is fine. Normalizing across policies, broadcasting
-`d.mean()`, looking up neighboring cells or branching on grid size violates
-this promise even if the returned shapes are correct. Compute population
-statistics before the solve and supply them as scalars when appropriate.
-Shape checks cannot establish independence. Use ordinary `model.solve` for
-callbacks that need the full grid or batch.
+clock, that duration, shared parameters, and that policy's inputs.
+[Pointwise functions](#pointwise-functions) keep this promise by
+construction. Array-aware callables are also accepted; for them,
+normalizing across policies, broadcasting `d.mean()`, looking up
+neighboring cells or branching on grid size violates the promise even if
+the returned shapes are correct. Shape checks cannot establish
+independence. Use ordinary `model.solve` for callbacks that need the full
+grid or batch.
 
 ```python
 import jax.numpy as jnp
 import jact
+from jact.experimental import pointwise
 
+@pointwise
 def recovery(t, d, *, age):
-    return 0.8 * jnp.exp(-0.9 * d) / (1 + 0.01 * age[:, None])
+    return 0.8 * jnp.exp(-0.9 * d) / (1 + 0.01 * age)
 
 model = jact.Model(
     states=("active", "disabled", "dead"),
     transitions={
-        ("active", "disabled"): lambda t, d, **kw: 0.04 * jnp.exp(-0.1 * d),
-        ("active", "dead"): lambda t, d, **kw: 0.01,
+        ("active", "disabled"): pointwise(lambda t, d: 0.04 * jnp.exp(-0.1 * d)),
+        ("active", "dead"): pointwise(lambda t, d: 0.01),
         ("disabled", "active"): recovery,
-        ("disabled", "dead"): lambda t, d, **kw: 0.02,
+        ("disabled", "dead"): pointwise(lambda t, d: 0.02),
     },
 )
 initial = model.state_space.initial_distribution({
@@ -998,7 +1228,7 @@ A solve with no result leaves can be elided by the compiler.
 Custom probability reducers require JAX. Explicit Pallas accepts a local
 device count or a sequence of distinct local devices in the desired order.
 With multiple visible GPUs, the default chooses the first and automatic
-selection stays on JAX. Policy shards replicate scalar fields, repeat the
+selection stays on JAX. Policy shards replicate scalar and `Shared` fields, repeat the
 last valid policy and duration for padding and give padded rows zero mass.
 Only single-GPU CUDA execution has been verified. See
 [device sharding](#device-sharding).
@@ -1012,7 +1242,9 @@ lists the tested combinations and the automatic selection boundary.
 Pallas checks callback output shapes on the applicable logical grid or
 per-policy point vector. The generated expression then uses singleton
 policy and duration axes. Scalars stay scalar and feature axes are
-preserved. The supported JAX subset includes
+preserved. A pointwise function is traced directly on scalars, and
+`Shared` inputs are loaded whole like captured arrays. The supported JAX
+subset includes
 
 - arithmetic, exponentials, `floor`, `ceil`, `square`, `tanh`, `relu` and
   `softplus`,
@@ -1045,6 +1277,74 @@ program. The latter includes inputs and constants, operands of reductions,
 expanded contractions, dynamic windows and nested branches. These checks
 cannot guarantee that a compiled program fits. They never shorten a
 projection or insert a duration limit.
+
+### Queries
+
+`PointwiseSolver.query(*, occupancy=None, payments=None, measures=None,
+checkpoint_every=None, **solve_arguments)` computes only the requested
+measures in one fused solve and returns a `QueryResult`. It takes the
+keyword solve arguments of `solve` except `probability` and
+`cashflow_views`, which queries replace. Covariates, `derived`, duration
+limits, `record_every`, `devices` and the solver's schema apply unchanged.
+Custom probability reducers are not queries; use `solve` for them.
+
+```python
+from jact.experimental import Exposure, Occupancy, Payments, TransitionCount
+
+result = solver.query(
+    initial=initial, horizon=30, steps_per_unit=12, record_every=12,
+    cashflows=cashflows,
+    occupancy={"all": Occupancy(), "settled": Occupancy(minimum_duration=0.5)},
+    payments={
+        "pv": Payments(weight=discount, terminal=True),
+        "benefits": Payments(components=("income",), group_by="state"),
+    },
+    measures={
+        "recoveries": TransitionCount(("disabled", "active"), terminal=True),
+        "time_disabled": Exposure("disabled"),
+    },
+    age=ages,
+)
+result.occupancy["settled"]   # (snapshots, batch, states)
+result.payments["pv"]         # (batch,)
+result.measures["recoveries"] # (batch,)
+```
+
+| Query | Result |
+| --- | --- |
+| `Occupancy(minimum_duration=0.0, every=None)` | Snapshots `(time, batch, state)` in reachable order, including initial points and tail mass |
+| `Payments(components=None, group_by=None, weight=None, terminal=False, every=None)` | One leaf, or a mapping by `"component"`, `"kind"` or `"state"` |
+| `TransitionCount(edge, terminal=False, every=None)` | Expected transitions along `edge`, including same-step transfers |
+| `Exposure(state, terminal=False, every=None)` | Expected time spent in `state` |
+
+`QueryResult` has `states`, `occupancy`, `payments` and `measures` and is a
+JAX PyTree with `states` as static data. `occupancy` is `None` without an
+occupancy query, one array for a single `Occupancy` and a mapping for a
+mapping of them. `payments` and `measures` are separate mappings, so a
+payment total never includes a count or exposure. Payment and measure
+names must be distinct.
+
+Occupancy with no `minimum_duration` equals `StateProbability()` from
+`solve`. A payment query equals the corresponding cashflow view: no
+selection is `Total`, a selection is `Group`, and grouping by component or
+state equals `Raw` or `ByState` restricted to the selection. A
+`TransitionCount` equals a unit `TransitionLump` and an `Exposure` equals
+a unit `StateRate`.
+
+`minimum_duration` is in time units, like duration limits and duration
+events, and must be a multiple of `1 / steps_per_unit`. Only mass that has
+stayed in its state at least that long counts; with probability
+compression it must lie below the tail cutoff. `every` overrides
+`record_every` for one schedule and must divide the step count. Streamed
+payments and measures default to `record_every`; snapshots always include
+time zero.
+
+`checkpoint_every` sets the reverse-mode checkpoint interval in steps for
+several occupancy schedules. It must be a multiple of their common base
+interval and divide the step count. Larger intervals save fewer carries
+and rematerialize the steps in between: on the measured disability
+gradient an 18-step group used 86% less scratch and took 28% longer than
+checkpointing every step. Results and forward times do not change.
 
 ### Duration-limit approximations
 
@@ -1125,8 +1425,8 @@ Multi-device execution shards only the leading batch axis. Every non-scalar
 solver covariate in `**kwargs`, every initial mass/duration array, and every
 solver carry leaf is padded if needed so the batch divides evenly by the
 selected device count, then reshaped from `(batch, ...)` to
-`(devices, per_device_batch, ...)`. Scalar covariates are passed to every device
-unchanged.
+`(devices, per_device_batch, ...)`. Scalar covariates and inputs bound with
+`jact.experimental.Shared` are passed to every device unchanged.
 
 Inside intensity, payment, scheduled-event, and callable weight functions on
 the multi-device path, each callable sees only its local shard:

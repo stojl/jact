@@ -6,6 +6,7 @@ from functools import lru_cache
 
 import jax
 
+from ._local import shared_leaf_mask
 from ._planning import _broadcast_batch
 from .initial_distribution import _CanonicalDistribution
 from .solver import _shard_batch_array, _unshard_batch_tree
@@ -33,7 +34,7 @@ def _local(plan, states, structure, devices, masses, durations, mid, left, value
     return solve(plan, inputs, devices=devices)
 
 
-def partition(inputs, count):
+def partition(inputs, count, shared=frozenset()):
     """Replicate scalar fields and zero only the padded initial masses."""
     n = inputs.batch_size
     initial = inputs.initial
@@ -44,13 +45,20 @@ def partition(inputs, count):
     masses = tuple(split(_broadcast_batch(x, n), mass=True) for x in initial.masses)
     durations = tuple(split(_broadcast_batch(x, n)) for x in initial.durations)
     leaves, structure = jax.tree.flatten(inputs.covariates)
-    axes = tuple(0 if x.ndim else None for x in leaves)
-    values = tuple(split(x) if x.ndim else x for x in leaves)
+    whole = shared_leaf_mask(inputs.covariates, shared)
+    axes = tuple(
+        0 if x.ndim and not w else None for x, w in zip(leaves, whole, strict=True)
+    )
+    values = tuple(
+        split(x) if a == 0 else x for x, a in zip(leaves, axes, strict=True)
+    )
     return masses, durations, values, axes, structure
 
 
 def run(plan, inputs, devices):
-    masses, durations, values, axes, structure = partition(inputs, len(devices))
+    masses, durations, values, axes, structure = partition(
+        inputs, len(devices), plan.fields.shared
+    )
     result, layout = _mapped(devices, axes)(
         plan,
         inputs.initial.states,
