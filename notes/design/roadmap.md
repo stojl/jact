@@ -303,6 +303,42 @@ parameter-only expression, and XLA already hoists loop invariants within
 a batch. Build it with the first workload that needs it, for example a
 table derived from fitted parameters.
 
+## Next steps
+
+Agreed on 15 December 2026 after `1191cda`, in priority order.
+
+1. **Close the Phase 2 ordinary-JAX gap.** Pointwise interpolating models
+   are 2–5% slower than hand-broadcast ones on ordinary JAX (100.50 against
+   97.38 ms for disability at 8,192 policies). Profile both forms on the
+   GPU kernel by kernel; HLO operation counts did not explain it. Try
+   cheaper execution-axis bookkeeping in [`_local.apply`](../../src/jact/_local.py)
+   and cache its per-call-site dependency trace, which also accounts for
+   up to 25% longer compilation.
+2. **Group by dependency in the compiler (3.4).** Cut once at the sum of
+   all trees with the same dependency set, so prepared storage scales with
+   dependency classes rather than trees, and keep trees in the loop on
+   JAX. Rerun the scale and tree comparisons, then report placement
+   decisions and bytes through `explain`. Widen automatic dispatch only
+   where the measurements support it.
+3. **Fix prepared float64 trees on Pallas.** Triton lowering mixes `f64`
+   and `f32` blocks for eight trees, or two trees with payments; it fails
+   at `0af6ff5` too. Remove the expected failures in
+   [the equivalence tests](../../tests/test_pointwise_equivalence.py) and
+   the float64 skip in the [interface benchmark](../../benchmarks/benchmark_pointwise.py).
+4. **Find the XLA CPU crash.** The full CPU suite in one process
+   segfaulted twice in XLA's CPU compiler (in
+   `test_recurrent_count_is_not_first_exit_probability`, which passes
+   alone). `pytest -n 4` avoids it. Reduce it to a minimal reproduction
+   and report it upstream.
+
+Deferred: validating a model calibrated to real product data (no data
+is available; the [income protection model](../../tests/product_workload.py)
+has a real product's structure with illustrative parameters); promoting
+`jact.experimental` names to the stable surface (a
+release decision); the remaining Phase 3 items (a prepared-value cache
+keyed on parameter identity, composed and nonlinear queries, pruning
+unobserved states); and multi-GPU validation, which needs hardware.
+
 ## Parallel and deferred tracks
 
 - **Multi-GPU (hardware-dependent).** On a host with at least two GPUs,
