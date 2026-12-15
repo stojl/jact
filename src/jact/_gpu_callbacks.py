@@ -293,14 +293,24 @@ def _apply(eq, args):
         return _reduce(args[0], params["axes"], _REDUCTIONS[name], shape)
 
     # Promotion is already explicit in the traced program. Keep scalar
-    # intermediates strong so Triton uses the specified math precision.
+    # intermediates strong so Triton uses the specified math precision:
+    # Pallas matches a weak float64 operand to the float32 libdevice
+    # overload of functions such as exp, which then returns float32.
     if name == "convert_element_type" and params.get("weak_type"):
         params = dict(params, weak_type=False)
     result = np.empty(shape, dtype=object)
     arrays = [np.broadcast_to(x, shape) for x in args]
     for index in np.ndindex(shape):
-        result[index] = eq.primitive.bind(*(x[index] for x in arrays), **params)
+        operands = (_strong(x[index]) for x in arrays)
+        result[index] = eq.primitive.bind(*operands, **params)
     return result
+
+
+def _strong(x):
+    aval = getattr(x, "aval", None)
+    if aval is None or not getattr(aval, "weak_type", False):
+        return x
+    return jax.lax.convert_element_type(x, aval.dtype)
 
 
 def _evaluate(program, inputs, constants):

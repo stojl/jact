@@ -87,8 +87,7 @@ def trees(batch, gpu):
         "array-automatic-jax": run("array", True),
         "pointwise-automatic-jax": run("pointwise", True),
     }
-    # Prepared float64 trees hit a pre-existing Triton lowering error.
-    if gpu and not jax.config.read("jax_enable_x64"):
+    if gpu:
         functions["array-automatic-pallas"] = run("array", True, "pallas")
         functions["pointwise-automatic-pallas"] = run("pointwise", True, "pallas")
     return functions, (x, prior, scale), None

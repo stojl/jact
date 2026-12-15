@@ -53,9 +53,10 @@ Medians include preparation and dispatch.
   elsewhere. Broader dispatch belongs to C9.
 - Native derivative kernels do not exist. The hybrid path runs Pallas
   forward and recomputes a JAX solve for derivatives.
-- Prepared float64 tree valuations (eight trees, or two trees with
-  payments) fail in Triton lowering with mixed `f64` and `f32` blocks.
-  Found during Phase 2 validation and reproduced at `0af6ff5`.
+- Prepared float64 tree valuations failed in Triton lowering with mixed
+  `f64` and `f32` blocks. Fixed after `1191cda`: Pallas matched weak
+  float64 operands to float32 libdevice overloads, so the kernel
+  evaluator now keeps scalar operands strong.
 
 ### Phase 3 work already in place
 
@@ -173,8 +174,8 @@ example in the specification manages evaluation axes.
    CPU and GPU in float32 and float64, plus forced Pallas where it lowers.
    The income protection model follows a real product's structure with
    illustrative parameters; a model calibrated to real product data is
-   still wanted. Prepared float64 trees fail to lower on Pallas in both
-   forms, also at the baseline revision; that test is an expected failure.
+   still wanted. Prepared float64 trees on Pallas now pass in both forms
+   (the expected failure is removed).
 6. Done, with one gap. [Measurements](../measurements/pointwise/README.md):
    pointwise matched hand-broadcast models within noise with automatic
    preparation and on Pallas, and on ordinary JAX for the care, tree and

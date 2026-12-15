@@ -154,11 +154,6 @@ def test_trees(prepared, combined):
 
     close(run("pointwise"), run("array"))
     if prepared and jax.default_backend() == "gpu":
-        if X64:
-            # Also fails at 0af6ff5 for the array-aware form: Triton lowering
-            # mixes float32 and float64 blocks in the prepared eight-tree and
-            # combined valuations. Recorded in the roadmap.
-            pytest.xfail("Pre-existing float64 prepared-tree Pallas lowering bug.")
         close(run("pointwise", "pallas"), run("array", "jax"))
 
 

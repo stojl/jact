@@ -83,6 +83,14 @@ took 130.77 ms (array) and 130.84 ms (pointwise) on ordinary JAX and 127.77
 and 127.74 ms with automatic preparation. Income protection took 143.66 and
 144.64 ms.
 
+**Fixed later.** The float64 tree failure came from Pallas matching a
+weak-typed float64 operand to the float32 libdevice overload of functions
+such as `exp`, which returned a float32 value into float64 arithmetic.
+The kernel callback evaluator now makes every scalar operand strong
+before binding it. In a [float64 rerun](gpu-f64-trees-pallas.jsonl) at
+1,025 policies prepared trees took 104.32 ms (array) and 104.34 ms
+(pointwise) on Pallas, against 130.57 and 130.59 ms on ordinary JAX.
+
 A later probe repeated the disability comparison at 8,192 policies twice:
 97.28 against 99.67 ms and 98.29 against 100.47 ms. Returning a rank-zero
 value for functions that depend on neither axis gave 97.76 against 99.36
