@@ -12,7 +12,9 @@ defines an input schema.
 Two detailed plans continue this roadmap: the [compiler implementation
 plan](jact_compiler_implementation_plan.md) (milestones M0–M7) and the
 [query migration roadmap](jact_query_migration_roadmap.md) (Q0–Q7).
-[Next steps](#next-steps) fixes their combined order.
+The [mathematical compiler principles](mathematical_compiler.md) govern
+how the compiler discovers structure: from computation graphs, never
+from model families. [Next steps](#next-steps) fixes the combined order.
 
 ## Status
 
@@ -20,7 +22,7 @@ plan](jact_compiler_implementation_plan.md) (milestones M0–M7) and the
 | --- | --- |
 | 1. Complete the Triton implementation | Closed with limitations |
 | 2. Pointwise mathematical formulations | **Implemented, opt-in** in `jact.experimental`; one open performance gap |
-| 3. Jact compiler | C1–C6 private; C7 public in `jact.experimental`; C8 adds field pruning and byte checks; C9 tree measurements done, cost model not started; C10 minimal plan and fixed-size batching done, bounded streaming next, prepared-value cache not started |
+| 3. Jact compiler | C1–C6 private; C7 public in `jact.experimental`; C8 adds field pruning and byte checks; C9 tree measurements done, cost model not started; general mathematical compiler private and wired by hand ([3.6](#36-general-mathematical-compiler)); C10 minimal plan and fixed-size batching done, bounded streaming next, prepared-value cache not started |
 
 Progress notes below each section record what was done on 15 December
 2026 after `c63b973`.
@@ -43,7 +45,9 @@ raw samples, scratch, allocator peak and numerical error.
 
 Preparing 1,024 policies at a time later reduced the peak to 68.19 MiB
 ([details](../measurements/queries/README.md#disability-comparison-on-one-rtx-a4000)).
-Medians include preparation and dispatch.
+Medians include preparation and dispatch. "Automatically prepared" means
+the private compiler chose what to prepare; the benchmark binds it to the
+solve by hand.
 
 **Limitations carried forward.**
 
@@ -69,7 +73,7 @@ Medians include preparation and dispatch.
 | --- | --- |
 | C1 Tracing | The [callback trace](../../src/jact/_callback_trace.py) and [pointwise compiler](../../src/jact/_pointwise.py) serve JAX and Pallas. |
 | C2 Dependency analysis | All 66 disability rows changed value on the same executable after a table update ([results](../measurements/queries/results.jsonl)). |
-| C3–C5 Preparation in persistent kernels | Automatic Pallas came within 0.4% of manual preparation. |
+| C3–C5 Preparation in persistent kernels | Automatic Pallas came within 0.4% of manual preparation, with the compiler bound to the solve by hand in the benchmark. |
 | C6 Cross-callback sharing | Shared risk, age and duration fields across three transitions and a payment ([results](../measurements/shared/README.md)). Eight shared trees made JAX slower (99.13 against 93.28 ms). |
 | C7 Query algebra, private | Occupancy with several schedules and minimum durations, payment selection and grouping, transition counts and exposure ([contract](../measurements/queries/README.md#numerical-contract)). |
 | C8 Query-driven planning, partial | Pruning of unselected payment tasks and clocks, storage chosen from output requirements, independent recording schedules. |
@@ -170,7 +174,8 @@ example in the specification manages evaluation axes.
    mapped with `vmap` only over the policy and duration axes its result
    depends on, so duration-independent rates keep marginal storage. Exact
    points and duration limits use the existing contexts. Pallas traces the
-   same functions on scalars; automatic preparation accepts them directly.
+   same functions on scalars. The private preparation compiler accepts
+   them, but no solve calls it yet ([3.6](#36-general-mathematical-compiler)).
 5. Done. [Contract](../../tests/test_pointwise_contract.py) and
    [workload](../../tests/test_pointwise_equivalence.py) tests compare
    every leaf and JAX gradients (features, initial durations, tables,
@@ -300,16 +305,17 @@ prepared arrays but no bytes, because the heuristic cuts inside each tree.
 Grouping is now a compiler decision ([results](../measurements/trees/README.md#grouping-as-a-compiler-decision)):
 sums are reassociated into one partial sum per dependency class and cut
 once per class. At 32 trees and 8,192 policies prepared storage fell from
-331 to 118 MB and Pallas from 23.74 to 15.91 ms. A JAX placement rule
-prepares time- and duration-dependent values only when they contain a
-lookup, so trees stay in the loop (87.76 against 88.14 ms ordinary) while
-interpolation is still prepared. The [tree comparison](../measurements/queries/README.md#after-grouping-by-dependency)
+331 to 118 MB and Pallas from 23.74 to 15.91 ms. A physical heuristic for
+ordinary JAX prepares time- and duration-dependent values only when they
+contain a lookup, so the trees stay in the loop (87.76 against 88.14 ms
+ordinary) while interpolation is still prepared. The [tree comparison](../measurements/queries/README.md#after-grouping-by-dependency)
 improved the combined Pallas solve from 17.29 to 14.82 ms, and the scale
 comparison was unchanged. `explain` reports each prepared value, its
-consumers and bytes through `Decision.preparation`. Remaining: the
-duration-only sub-branches of joint trees are still prepared one per tree
-(106 of 118 MB); a measured cost model should decide them. Automatic
-dispatch is unchanged.
+consumers and bytes through `Decision.preparation`. Remaining: in this
+fixture, duration-dependent candidates inside joint expressions are still
+prepared one per exact-point array (106 of 118 MB); measured costs, not the
+heuristic, should decide whether to recompute them. Automatic dispatch is
+unchanged.
 
 ### 3.5 Reuse across solves (rest of C10)
 
@@ -323,11 +329,37 @@ nonlinear result.
 transfers inputs once per run and sums terminal totals before any
 nonlinear result. This is batching, not bounded streaming: `run` moves
 the whole input tree to the device and concatenates every per-policy
-result, so device memory grows with the portfolio (next step 4). A cache of prepared values keyed on parameter identity
-is not built: none of the current workloads has an expensive
+result, so device memory grows with the portfolio (next step A4). A
+cache of prepared values keyed on parameter identity is not built: none of the current workloads has an expensive
 parameter-only expression, and XLA already hoists loop invariants within
 a batch. Build it with the first workload that needs it, for example a
 table derived from fitted parameters.
+
+### 3.6 General mathematical compiler
+
+The compiler must discover computational structure in traced graphs,
+independently of the statistical model family, as set out in the
+[principles](mathematical_compiler.md). The detailed stages are M1 in the
+[compiler implementation plan](jact_compiler_implementation_plan.md#6-m1--generalize-mathematical-compilation).
+
+**Current state.** The private preparation compiler
+([`_pointwise.py`](../../src/jact/_pointwise.py)) is a general foundation
+in places, but no solve calls it: benchmarks and tests bind
+`compile_rates` by hand, building each sampling domain and passing only
+`features` and `tables`.
+
+| Principle | In place | Missing |
+| --- | --- | --- |
+| Computation graphs | Several callbacks traced into one Jaxpr; dependencies and consumers for every variable | Shape, cost and sampling domain as properties of each expression |
+| Dependency classes | Transitive dependencies on time, duration, policy row and each parameter leaf | Individual policy input leaves; only P, PT and D can be prepared, not global, T, TD, PD or PTD |
+| Subexpression extraction | Slicing of any subexpression with explicit boundaries | Non-scalar and multi-output intermediates |
+| Algebraic rewrites | Interning of identical pure equations; dependency grouping of any scalar sum | Constant folding of global expressions, factorization, broadcast and reduction simplification; a floating-point policy (sums are regrouped unconditionally) |
+| Nested programs | Primitive names read inside nested programs | Analysis inside `jit`, `cond`, `scan` and `while`, which are opaque |
+| Model-wide sharing | Within one hand-wired `compile_rates` call | Across a model's intensities, payments, derived fields, events and weights |
+| Evaluation domains | None | Exact compression over regions where an expression is constant |
+| Sampling awareness | Midpoint grid, exact points, arrivals, chained transfers | Left-endpoint event clocks, duration targets, weights |
+| Analysis and execution | None | `Expressions.placements` discovers candidates and decides with a heuristic in one step |
+| Validation | Disability, tree, nine-state and income protection workloads | A suite organized by computational structure |
 
 ## Next steps
 
@@ -337,7 +369,10 @@ dependency and prepared float64 trees on Pallas are done (3.4 and Phase 1
 limitations), and the XLA CPU crash was dropped after two clean runs.
 The detailed steps and gates are in the [compiler implementation
 plan](jact_compiler_implementation_plan.md) and the [query migration
-roadmap](jact_query_migration_roadmap.md); this section fixes their order.
+roadmap](jact_query_migration_roadmap.md), and the [mathematical compiler
+principles](mathematical_compiler.md) govern the compiler track; this
+section fixes their order. Work runs in two tracks. Track A has priority;
+track B starts once A2 has settled the shared representation.
 
 **Decision.** Queries replace the old-style output requests: built-in
 `probability` reducers and `cashflow_views`. The legacy surfaces keep
@@ -346,67 +381,109 @@ then retired through Q7. Custom reducers need a supported route before
 their public name goes.
 
 **Milestone names.** Q1 is the canonical form of C7. M4.1 and Q5 are the
-same work and complete C10's compiled plan. M1 continues C8 and C9; M3 is
-C9's cost model.
+same work and complete C10's compiled plan. M1 generalizes C1–C6 (3.6);
+M3 is C9's cost model.
 
-Runtime work comes first.
+### Track A — runtime
 
-1. **Fast test loop (M0, Q0 test split).** Verification is too slow for
-   the edit loop: the CPU suite takes about 2.2 min on four workers and
-   6.5 min in one process (785 tests), and the two GPU lists another 3.5
-   min, mostly XLA compilation of full 30-year, 360-step solves. Measure
-   `--durations` once, shorten horizons where a test checks structure
-   rather than long-run numerics, share compiled solves through
-   module-scoped fixtures, trim redundant parametrizations and mark long
-   workloads `slow`, so a fast CPU subset runs in under 30 s. Keep the
-   full lists, the 864 schemas and CUDA-required checks for commits.
-2. **Canonical query IR (Q1).** Introduce the smallest typed IR that
-   covers the current `Occupancy`, `Payments`, `Exposure` and
-   `TransitionCount`, then route one legacy reducer (`StateProbability`)
-   and one legacy view (`Raw` or `Total`) through it with their existing
-   result adapters. It shares modules with M1.1 (`_planning.py`,
-   `_queries.py`, `_cashflow_ir.py`), so it comes first and M1.1 builds
-   on it rather than adding a second representation.
-3. **Queries in compiled plans (M4.1, Q5).** `compile_plan` takes only
-   legacy outputs. Bind the canonical query, keep fixed-shape reuse,
-   valid padding and explicit masks, and show table and coefficient
-   updates on the same executable.
-4. **Aggregate-only streaming (M4.2, Q5).** `run` moves the whole input
-   tree to the device and concatenates every per-policy result. Accept an
-   iterator of host batches, keep shared inputs resident, combine sums
-   without retaining per-policy results, and show that peak device memory
-   does not change between two portfolio sizes 10× apart at a fixed batch
-   size. Gate: Experiment C, one million policies through one executable
-   with portfolio present value and aggregate occupancy, compilation,
-   transfer, compute and aggregation reported separately. Ratios of
-   portfolio sums (Q4) follow once the sums exist.
-5. **Legacy coverage (Q2).** Lower the commonly used outputs first:
-   `StateProbability`, `Raw`, `Group`, `Total`, `ByState`, `ByKind`,
-   terminal views and view weights. The diagnostic outputs (`Density`,
-   `DensityProbability`, `PointMass`, `MarginalComponents`, `Tail`,
-   `Full`) need canonical lowering or a supported route before Q7 removes
-   the legacy names, but do not block steps 3 and 4.
+A1. **Fast test loop (M0, Q0 test split).** Verification is too slow for
+    the edit loop: the CPU suite takes about 2.2 min on four workers and
+    6.5 min in one process (785 tests), and the two GPU lists another 3.5
+    min, mostly XLA compilation of full 30-year, 360-step solves. Measure
+    `--durations` once, shorten horizons where a test checks structure
+    rather than long-run numerics, share compiled solves through
+    module-scoped fixtures, trim redundant parametrizations and mark long
+    workloads `slow`, so a fast CPU subset runs in under 30 s. Keep the
+    full lists, the 864 schemas and CUDA-required checks for commits.
 
-Compiler evidence follows, and step 6 can run alongside steps 2–5 because
-it is mostly CPU work.
+A2. **Canonical query IR (Q1).** Introduce the smallest typed IR that
+    covers the current `Occupancy`, `Payments`, `Exposure` and
+    `TransitionCount`, then route one legacy reducer (`StateProbability`)
+    and one legacy view (`Raw` or `Total`) through it with their existing
+    result adapters. Record the sampling contexts each request needs:
+    expressions are shared only with equivalent bindings and contexts, and
+    track B takes its contexts from here rather than building a second
+    representation.
 
-6. **Independently fitted ensemble (M1.3, Experiment A).** Every tree
-   result so far repeats one fitted eight-tree topology with scaled
-   leaves. Fit 80 shallow trees with policy-only, age, duration and joint
-   features, plus a GAM-like control, and validate predictions and
-   valuations against the source models. Use it as the Experiment C
-   workload once it exists.
-7. **Joint-tree sub-branches (M3.1).** Compare recomputing the
-   duration-only branches of joint trees with loading them prepared
-   (106 of 118 MB at 32 trees), on the new fixture.
-8. **Persistent kernel limits (M2), narrowed.** On one GPU with serial
-   timings, sweep recurrent states, steps and trees on the new fixture
-   first. Warps, predictor width and cashflow components come later.
+A3. **Queries in compiled plans (M4.1, Q5).** `compile_plan` takes only
+    legacy outputs. Bind the canonical query, keep fixed-shape reuse,
+    valid padding and explicit masks, and show table and coefficient
+    updates on the same executable.
+
+A4. **Aggregate-only streaming (M4.2, Q5).** `run` moves the whole input
+    tree to the device and concatenates every per-policy result. Accept an
+    iterator of host batches, keep shared inputs resident, combine sums
+    without retaining per-policy results, and show that peak device memory
+    does not change between two portfolio sizes 10× apart at a fixed batch
+    size. Gate: Experiment C, one million policies through one executable
+    with portfolio present value and aggregate occupancy, compilation,
+    transfer, compute and aggregation reported separately. Ratios of
+    portfolio sums (Q4) follow once the sums exist; the comparison of
+    selected against no preparation waits for B2.
+
+A5. **Legacy coverage (Q2).** Lower the commonly used outputs first:
+    `StateProbability`, `Raw`, `Group`, `Total`, `ByState`, `ByKind`,
+    terminal views and view weights. The diagnostic outputs (`Density`,
+    `DensityProbability`, `PointMass`, `MarginalComponents`, `Tail`,
+    `Full`) need canonical lowering or a supported route before Q7 removes
+    the legacy names.
+
+### Track B — general mathematical compiler
+
+Stages are general capabilities, not workloads. Before adding any
+optimization, check it against the questions in the
+[principles](mathematical_compiler.md#12-implementation-approach).
+
+B1. **Separate analysis from placement (M1 §6.1).** The analysis layer
+    annotates every intermediate expression with its dependency class (all
+    eight), parameter and input-leaf provenance, shape, dtype, estimated
+    cost, consumers and sampling contexts, and emits candidate partitions.
+    The current heuristic moves unchanged into the physical layer as the
+    baseline. Seed the validation suite (§6.7) here. Gate: identical
+    decisions, results and prepared bytes on current workloads.
+
+B2. **One graph per model in the solve path (§6.2).** Trace all pointwise
+    functions of a model into one graph with named input leaves from the
+    schema and sampling contexts from the plan, and prepare inside
+    `pointwise_solver` and `compile_plan`. Gate: a public pointwise model
+    with no hand wiring matches today's hand-wired automatic preparation
+    within noise; legacy outputs are unchanged; table updates reuse the
+    executable.
+
+B3. **Numerical policy and general rewrites (§6.3).** An explicit
+    floating-point policy that every rewrite respects, including the
+    existing sum grouping. Decide its default here. Then general rules:
+    constant folding of global expressions, grouping of associative
+    operations, factorization, simplification, and exponential or product
+    rewrites wherever their preconditions hold.
+
+B4. **Nested programs and non-scalar values (§6.4).**
+
+B5. **Exact evaluation-domain compression (§6.5).**
+
+B6. **Physical decisions from measured costs (M3).** Per backend, decide
+    whether to prepare or recompute each candidate, starting with the
+    duration-dependent candidates that hold 106 of 118 MB in the 32-tree
+    fixture. Widen automatic dispatch only where measurements support it.
+
+The validation suite (§6.7) grows at every stage: additive and
+multiplicative expressions, nonlinear compositions, nested mixtures, all
+eight dependency classes, sharing across transitions and payments,
+tables and splines, independently fitted tree ensembles, neural networks,
+inseparable joint functions, and cases where preparation loses or no
+decomposition exists. Fitting its models is mostly CPU work and can start
+alongside track A.
+
+### Later
+
+Persistent-kernel limits (M2), narrowed for one GPU with serial timings:
+sweep recurrent states, steps and model size on suite workloads first;
+warps, predictor width and cashflow components later.
 
 Deferred: the payment-definition redesign (Q3; its working name collides
 with the experimental `Payments` query and it blocks none of the steps
 above); composition beyond linear sums (Q4) and query-driven optimization
-(Q6) until step 4 is done; CPU planning (M5), Mosaic and multi-GPU (M6),
+(Q6) until A4 is done; CPU planning (M5), Mosaic and multi-GPU (M6),
 new query algorithms (M7); a prepared-value cache keyed on parameter
 identity; promoting `jact.experimental` names to the stable surface (a
 release decision); and a model calibrated to real product data (no data

@@ -145,6 +145,8 @@ Compiler-discovered intermediate values are effectively anonymous derived quanti
 
 The mathematical compiler answers: **What calculations are required, which inputs do they depend on, and where can their results be reused?**
 
+The [mathematical compiler principles](mathematical_compiler.md) govern this section. The compiler works on traced computation graphs, independently of the statistical model family a function comes from.
+
 ### 4.1 Trace using JAX
 
 Trace local intensities, payments, derived fields and weights using `jax.make_jaxpr` and abstract inputs. Preserve constants, nested programs, shapes, dtypes, PyTree metadata and output labels.
@@ -186,7 +188,7 @@ This simple analysis is sufficient to discover many useful separable computation
 
 ### 4.3 Partitioning and subprogram extraction
 
-Consider a log-link intensity:
+Consider an intensity whose parts depend on different axes:
 
 ```python
 def intensity(t, d, *, age, features):
@@ -232,22 +234,22 @@ Partitioning is not the same as materialization: a candidate may be evaluated be
 | Common subexpression elimination | Share demonstrably identical pure expressions |
 | Cross-callback sharing | Reuse calculations between hazards, payment cores, fields and queries |
 | Nested-program analysis | Improve dependency precision across JITs and control flow |
-| Structured predictor specialization | Use exact representative points, grid partitions or model-specific metadata |
-| Optional algebraic rewrites | Regroup additive terms, factor log links or exploit separability under a defined numerical policy |
+| Evaluation-domain compression | Evaluate an expression once per region where it is provably constant, using comparison predicates, representative points or exact separable forms |
+| Algebraic rewrites | General graph rules such as constant folding, dependency-aware grouping of associative operations, factorization and simplification, applied under an explicit numerical policy |
 
-Prefer underlying compiler optimizations for constant folding, instruction scheduling, register allocation and ordinary arithmetic simplification. Jact adds passes when its domain knowledge or cross-program boundaries make them valuable.
+Prefer underlying compiler optimizations for instruction scheduling, register allocation and arithmetic simplification within one program. Jact adds passes when its dependency, sampling and cross-program knowledge makes them valuable.
 
 Common expression sharing must account for primitive parameters, input identity, constants, dtype and numerical context. It should not attempt to prove that arbitrary independently written functions are mathematically equivalent.
 
-### 4.5 Log-link intensities and fitted models
+### 4.5 Evaluation domains and their cost
 
-An actuarial intensity may contain splines, interpolations, neural networks, XGBoost trees and interactions:
+An intensity may combine interpolations, splines, fitted trees, neural networks and interactions in any form:
 
 $$
-\mu(t,d,x)=\exp\{A(x)+B(t,x)+C(d,x)+J(t,d,x)\}.
+\mu(t,d,x)=g\{A(x),\,B(t,x),\,C(d,x),\,J(t,d,x)\},
 $$
 
-The complexity of `A`, `B` or `C` need not translate into repeated cell-level work. Only genuinely joint expressions necessarily require evaluation at each relevant cell.
+where $g$ need not be additive, multiplicative or a link function. The complexity of `A`, `B` or `C` need not translate into repeated cell-level work. Only genuinely joint expressions necessarily require evaluation at each relevant cell.
 
 For a rectangular grid with 8,192 policies and 360 time and duration samples:
 
@@ -261,13 +263,11 @@ For a rectangular grid with 8,192 policies and 360 time and duration samples:
 
 These are theoretical counts, not measured speedups. Actual sample counts depend on the integration method, progressive grids, cutoffs and special contexts.
 
-For the example above, a single policy-time interpolation and a shared duration interpolation require approximately 2.95 million evaluations in total when prepared, versus approximately 2.12 billion in a naive cellwise implementation. The prepared scalar float32 arrays require about 11.25 MiB, before extra sample contexts and other buffers.
+For example, a single policy-time interpolation and a shared duration interpolation require approximately 2.95 million evaluations in total when prepared, versus approximately 2.12 billion in a naive cellwise implementation. The prepared scalar float32 arrays require about 11.25 MiB, before extra sample contexts and other buffers.
 
-For XGBoost, preserve a canonical pointwise prediction function but allow an optional structured representation to describe tree dependence and exact representative duration points. Hoist independent trees or subexpressions, evaluate joint trees only as required, and preserve split boundaries, missing-value handling, objective/link and dtype semantics. Combining representative partitions across trees can reduce lookup overhead; it is not probability-grid compression.
+An expression may also be constant over large regions of an axis, as a function with duration-dependent comparisons is. Evaluating it once per region is exact evaluation-domain compression, discovered from the graph rather than from knowledge of the model family. It is distinct from approximate probability compression. Exact separable or low-rank structure can be exploited; approximate decompositions require an explicit approximation option.
 
-For tensor-product splines, prepare basis functions on their respective axes and retain only the necessary contraction inside the recurrence. Exact low-rank structure can be exploited; approximate low-rank decompositions require an explicit approximation option.
-
-Rewriting `exp(a + b)` into `exp(a) * exp(b)` or regrouping additions can change rounding, underflow and overflow. Such rewrites are not part of the initial strict-semantics optimizer.
+Rewrites such as `exp(a + b)` into `exp(a) * exp(b)`, or regrouping additions, can change rounding, underflow and overflow. They are general graph rules applied only where the numerical policy permits them.
 
 ### 4.6 Interpolation as a first-class capability
 
@@ -711,7 +711,7 @@ Prefer incremental extraction and compatibility adapters over a disruptive file 
 | C1 | Backend-independent Jaxpr tracing | Required model outputs trace into a common mathematical representation before GPU validation |
 | C2 | Policy, time and duration dependency analysis | Correct conservative dependency metadata, including runtime parameter identity and nested-program handling |
 | C3 | Automatic whole-function preparation | Independent interpolations and predictors can be prepared on correct numerical sample domains |
-| C4 | Subexpression partitioning | Separate interpolations inside a jointly dependent log-link intensity without manual decomposition |
+| C4 | Subexpression partitioning | Extract reusable subexpressions from any jointly dependent expression without manual decomposition |
 | C5 | Prepared expressions integrated into persistent kernels | XLA preparation plus Pallas residual recurrence matches manually prepared results and approaches its performance |
 | C6 | Cross-callback expression sharing | Reuse identical pure expressions across fields, intensities and payments; prune unused expressions |
 | C7 | Declarative query algebra | Existing output views lower to typed measure/evaluation/result expressions; add composition incrementally |
@@ -726,7 +726,6 @@ Prefer incremental extraction and compatibility adapters over a disruptive file 
 - **Mosaic GPU:** after the Triton proof of concept is mature, validate hardware and primitive support, port a minimal persistent recurrence, and compare correctness and performance against the frozen Triton baseline. The mathematical frontend and numerical IR should remain unchanged.
 - **CPU optimization:** develop shared mathematical compiler passes using JAX CPU as a validation target; add measured multicore blocking and layout selection. Consider native CPU only if optimized XLA is insufficient.
 - **Differentiation:** progress from validated reference gradients to hybrid execution and, if justified, specialized derivative kernels.
-- **Structured predictors:** extend representative-point and decomposition interfaces for XGBoost, splines and other fitted models without requiring model-specific dependencies in the core engine.
 
 ## 13. First decisive compiler experiment
 
@@ -743,7 +742,7 @@ Use compatible numerical methods and outputs, and test at multiple portfolio siz
 
 The principal acceptance criterion is not an arbitrary speedup. It is **numerical agreement and performance approaching manually optimized preparation without requiring performance-oriented user code**. Include preparation and dispatch costs in the comparison. If automatic preparation is slower, identify whether the bottleneck is memory traffic, poor placement, compilation, redundant sampling or residual execution.
 
-Once this succeeds, extend to decomposed XGBoost ensembles, multiple shared derived fields, more complex interactions, and query-dependent storage. These are successive tests of the same architecture, not separate optimization projects.
+Once this succeeds, extend to fitted tree ensembles, multiple shared derived fields, more complex interactions, and query-dependent storage. These are successive tests of the same architecture, not separate optimization projects.
 
 ## 14. End state
 

@@ -115,37 +115,61 @@ M0–M4 are the immediate work. M5–M7 are follow-on tracks, not prerequisites 
 
 ## 6. M1 — Generalize mathematical compilation
 
-### 6.1 Trace model mathematics once
+The [mathematical compiler principles](mathematical_compiler.md) govern this milestone. The compiler discovers structure in traced computation graphs, independently of any statistical model family. GLMs, GAMs, fitted trees, neural networks, interpolation and splines are validation workloads, not separate optimization architectures.
 
-Today, the private preparation compiler recognizes selected scalar callback signatures and preparation patterns. The public pointwise interface is broader. Bring them together so preparation is an automatic part of compiling a pointwise model, not an optional bespoke wrapper a user constructs.
+The private preparation compiler (`compile_rates` in `_pointwise.py`) already traces several callbacks into one Jaxpr, interns identical pure equations, groups the terms of any scalar sum by dependency class and slices arbitrary subexpressions with explicit boundaries. No solve calls it: benchmarks and tests bind it by hand, building each sampling domain and passing only `features` and `tables`. Candidate discovery and the placement decision form one heuristic, and only three dependency classes (P, PT, D) can be prepared. Build on this; do not add a parallel architecture.
 
-- [ ] Resolve named arguments and derived-field dependencies using the semantic frontend. Preserve grouped predictor output order and intrinsic feature axes.
-- [ ] Trace reachable, required pure callback expressions with abstract scalar time/duration, per-policy inputs and shared parameter PyTrees. Keep provenance of each input leaf; distinguish runtime parameters from captured static constants.
-- [ ] Include intensities, payments, derived fields and valuation weights where supported. General array-aware functions retain their existing path; do not infer locality from output shape.
-- [ ] Keep all required sampling domains explicit: midpoint and left-endpoint clocks, exact initial points, arrivals, chained transfers, duration targets, and distinct intensity/payment/probability limits.
-- [ ] Maintain conservative dependencies through nested programs; initially treat opaque subprograms as atomic. Add nested analysis selectively with tests for effects, shapes, branches and differentiation.
+Each stage should leave the branch testable.
 
-Represent dependencies as sets of execution axes (`P`, `T`, `D`) plus parameter/input provenance. The eight possible axis scopes identify candidate reuse, not a mandate to allocate arrays. A duration-only expression on regular cohorts may require policy-time evaluation for an exact initial point with heterogeneous initial duration.
+### 6.1 Separate analysis from placement
 
-### 6.2 Transformations and partitioning
+- [ ] Annotate every intermediate expression with its dependency class (all eight subsets of P, T and D), runtime parameter and input-leaf provenance, shape, dtype, estimated cost, consumers and applicable sampling contexts. Emit candidate partitions; decide nothing.
+- [ ] Move the current placement heuristic unchanged into the physical layer as the baseline.
+- [ ] Test dependency propagation, slicing, sharing and candidate generation on small Jaxprs (see M0).
 
-- [ ] Intern equivalent pure expressions only when primitive semantics, typed constants, operands and static parameters match. Never equate different runtime slots because their current values happen to agree.
-- [ ] Prune unreachable expression results and unused fields after validating declarations; retain all quantities needed for dynamics even if not returned.
-- [ ] Generalize additive grouping by dependencies, including shared log predictors. Preserve multi-consumer subgraphs and avoid duplicating expensive work.
-- [ ] Extract unchanged Jaxpr slices with explicit boundary operands, shapes, dtype and weak-type semantics. Preserve differentiation through the preparation programs.
-- [ ] Add multiplicative grouping and optional log-link factorization only after the additive pass is stable. Do not assume `exp(a+b) == exp(a)*exp(b)` in finite precision.
-- [ ] Define a numerical transformation policy: conservative mode preserves written arithmetic grouping; explicitly permitted reassociation can change rounding. Cover overflow, underflow, NaN, infinity and cancellation. Do not silently enable approximate low-rank models or fast-math.
-- [ ] Give each extracted value a sampling identity, dependencies, consumers, estimated work, prepared shape and bytes. Separate the candidate mathematical cuts from backend-specific decisions.
+**Gate:** identical decisions, results and prepared bytes on the current workloads.
 
-### 6.3 Residual lowering and interpolation
+### 6.2 One graph per model in the solve path
 
-The current Pallas callback interpreter scalar-expands feature arrays and supports a limited JAX primitive set. Keep complex statistical work in XLA when profitable, and validate only the residual program for native lowering. Support direct indexed loads for genuinely joint table lookups as a separate task: uniform-grid interpolation first, then irregular knots and boundary behavior. Test repeated knots, clipping/extrapolation, precision, exact durations and runtime table updates against the original JAX function. Unsupported operations should trigger explicit rejection or whole-solve fallback according to engine policy, not a silently altered model.
+- [ ] Trace every pointwise intensity, payment, derived field, grouped predictor, event function and query weight of a model into one shared representation, with named policy, shared and parameter leaves from the input schema. Users need not declare derived fields to obtain reuse.
+- [ ] Take sampling contexts from the numerical plan: midpoint and left-endpoint clocks, exact initial points (where a duration-only value becomes policy-time dependent), arrivals, chained transfers, duration targets, cutoffs and distinct intensity, payment and probability limits. Share only expressions with compatible inputs and contexts.
+- [ ] Prepare automatically inside `pointwise_solver` and `compile_plan`, and report candidates and decisions through `explain`. Array-aware callables keep their existing path; locality is never inferred from output shape.
 
-**Experiment A — independently fitted ensemble:** build a reproducible 80-tree, shallow depth-two XGBoost fixture with policy-only, attained-age, duration and joint features. Use genuinely fitted trees, not a repeated eight-tree topology. Combine with interpolated hazards, log links, shared payment expressions, heterogeneous initial durations and a waiting period. Include a GLM/GAM-like model with spline terms and a fully joint negative control. Validate raw predictor margins, missing-value routing, links, fitted coefficients and valuations independently against the source models.
+**Gate:** a public pointwise model with no hand wiring matches today's hand-wired automatic preparation within noise, legacy outputs are unchanged, and table updates reuse the executable.
 
-Compare ordinary JAX, hand-prepared JAX/Pallas, automatic JAX/Pallas and the non-prepared persistent candidate. Run the pointwise form without manual dependency grouping, explicit factor tables or model-specific compiler hints. A converter from fitted model format to faithful JAX functions is acceptable; execution-specific decomposition must not be required.
+### 6.3 Numerical policy and general rewrites
 
-**Gate:** supported disability/interpolation controls still match manual preparation within the existing numerical tolerances. For new supported models, aim for automatic performance within 10% of the best comparable hand-prepared strategy (proposed research target, not a guarantee); investigate and report misses. Prepared bytes should scale with useful dependency classes when separable; joint tree subbranches must be evaluated against the alternative of recomputing them. No full `P × T × D` table by default. Parameter updates at fixed shape reuse the executable and change results correctly.
+- [ ] Define an explicit floating-point policy that every transformation respects. The strict mode preserves written arithmetic; reassociation is explicitly permitted or not. Cover overflow, underflow, NaN, infinity and cancellation. Never enable fast-math or approximations silently.
+- [ ] Express rewrites as general graph rules: dead-code elimination, common subexpression elimination, constant folding of global expressions, dependency-aware grouping of any associative operation (the existing sum grouping moves under the policy), factorization of shared expressions, simplification of broadcasts, indexing and reductions, and loop-invariant motion. An exponential or product rewrite applies wherever its mathematical and numerical preconditions hold, never as a pipeline for one link function.
+- [ ] Intern expressions only when primitive semantics, typed constants, operands and static parameters match; never because runtime values happen to agree.
+- [ ] Preserve differentiation through extracted programs.
+
+### 6.4 Nested programs and non-scalar values
+
+- [ ] Extend analysis into nested `jit` programs, pure conditionals, fixed-size loops and scans, grouped outputs and vector- or PyTree-valued intermediates. Keep useful program boundaries rather than inlining everything. Treat anything that cannot be analyzed safely as opaque.
+
+### 6.5 Exact evaluation-domain compression
+
+- [ ] Detect where an expression is constant over regions of an axis (piecewise-constant analysis, comparison predicates, representative points, repeated inputs, exact separable or low-rank forms) and evaluate it once per region. Keep this distinct from approximate probability compression.
+
+### 6.6 Residual lowering
+
+Keep complex work in XLA when profitable and validate only the residual program for native lowering. Specialized primitive lowering, such as direct indexed loads for uniform-grid and then irregular-knot table lookups, is acceptable where measurements justify it, but never required to express a model. Test repeated knots, clipping and extrapolation, precision, exact durations and runtime table updates against the original JAX function. Unsupported operations trigger explicit rejection or whole-solve fallback according to engine policy, never a silently altered model.
+
+### 6.7 Validation suite
+
+Build the suite alongside 6.1 and extend it at every stage. Cover computational structures, not model families:
+
+- additive expressions without exponential links, and multiplicative expressions;
+- nonlinear compositions of independently reusable subexpressions;
+- nested functions with mixed dependencies, and all eight dependency classes in one model;
+- shared computation across transitions and payments;
+- interpolated tables and splines, independently fitted tree ensembles (genuinely fitted rather than a repeated topology, with missing-value routing) and neural networks;
+- genuinely inseparable joint functions, cases where preparation costs more than recomputation, and cases with no useful decomposition.
+
+Validate predictions and valuations independently against their source models. A converter from a fitted format to faithful JAX functions is acceptable; model-specific compiler hints or manual decomposition are not. Compare ordinary JAX, manually optimized and automatically optimized execution on JAX and Pallas, and measure numerical agreement, gradients, evaluation counts, compilation, preparation time and bytes, memory and end-to-end time.
+
+**Gate:** the compiler discovers valid opportunities generically and the physical layer makes sensible decisions about them; not every model has to become faster. Existing manually prepared controls are still matched within the numerical tolerances. Where a manual comparator exists, aim for automatic performance within 10% of the best hand-optimized strategy (a research target) and report misses. No full `P × T × D` table by default. Parameter updates at fixed shape reuse the executable.
 
 ## 7. M2 — Stress-test giant persistent kernels
 
@@ -204,7 +228,7 @@ prepare work   ~ unique sample count × expression cost
                + write/read traffic + launch overhead
 ```
 
-Include the additional exact-point arrays, shared consumers, lifetimes, scratch and possible register costs. Do not assume expression cost is proportional to Jaxpr equation count. Compare the cost of retaining duration-only branches in joint trees with loading their prepared arrays; this is a concrete next experiment given the nine exact-duration arrays accounting for roughly 106 of 118 MB in the current 32-tree fixture.
+Include the additional exact-point arrays, shared consumers, lifetimes, scratch and possible register costs. Do not assume expression cost is proportional to Jaxpr equation count. Compare recomputing duration-dependent candidates in the loop with loading their prepared exact-point arrays; in the current 32-tree fixture nine such arrays account for roughly 106 of 118 MB.
 
 - [ ] Represent placements independently of expression legality: pre-solve, policy-local initialization, per-time-step, tiled preparation, residual in-loop.
 - [ ] Always include a strong fused baseline when it is supported and safe.
@@ -275,7 +299,7 @@ result = plan.run_stream(
 )
 ```
 
-**Experiment C — million-policy valuation:** take the generalized fitted-model workload from M1, stream 1 million policies through one compiled query requesting portfolio present value and aggregate occupancy. Repeat with changed rates and benefit assumptions at fixed shapes. Test 10 million policies if input generation and hardware permit. Compare aggregate-only against per-policy output, resident against host-streamed batches, and full preparation against selected preparation. Report total elapsed time, policy throughput, peak host/device memory, compilation count and numerical results. Use the same model and outputs for each comparison.
+**Experiment C — million-policy valuation:** take a workload from the M1 validation suite, stream 1 million policies through one compiled query requesting portfolio present value and aggregate occupancy. Repeat with changed rates and benefit assumptions at fixed shapes. Test 10 million policies if input generation and hardware permit. Compare aggregate-only against per-policy output, resident against host-streamed batches, and full preparation against selected preparation. Report total elapsed time, policy throughput, peak host/device memory, compilation count and numerical results. Use the same model and outputs for each comparison.
 
 **Gate:** exactly one executable compilation for compatible repeated executions of a chosen plan, correct aggregate values and order, no hidden full input or output portfolio allocation in aggregate-only streaming mode, and peak device memory governed by batch size rather than portfolio size (allowing shared data and fixed overhead). At fixed batch size, compare memory for at least two portfolio sizes differing by 10×. Do not treat 500k or 1–2M policies/s as a universal requirement; report actual sustained host-to-result throughput.
 
@@ -337,7 +361,7 @@ Every experiment should produce reproducible evidence, not just a headline throu
 - Compare every output leaf against ordinary JAX with identical limits, topology, precision and discretization. Preserve shapes, state ordering, PyTree structure and finite outputs; retain exact comparisons where valid.
 - Apply existing tolerances (for the earlier float32 qualification, `rtol=3e-5`, `atol=1e-6`, normalized mass error at most `1e-5`) with workload-appropriate absolute/relative cashflow checks. Keep tighter existing float64 tests. Report maximum absolute and relative errors, not only pass/fail.
 - Test repeated and discontinuous interpolation knots, duration cutoffs, exact initial points, same-step arrivals/chained transfers, zero and non-unit initial masses, waiting periods, terminal/streamed sums and different recording schedules.
-- Test extreme log-link values and cancellation for reassociation passes. Test model parameter updates at fixed shapes and changed structural inputs requiring a new plan.
+- Test extreme exponent values, overflow, underflow and cancellation for every rewrite permitted by the numerical policy. Test model parameter updates at fixed shapes and changed structural inputs requiring a new plan.
 - Separate numerical modelling changes (e.g. duration cutoff/compression) from physical execution changes. Measure approximation error separately against uncompressed history.
 - Verify that forced Pallas really executes native kernels; unsupported cases must fail explicitly. Automatic fallback should be observable and correct.
 
@@ -366,11 +390,11 @@ Start with the following bounded sequence. Each step should leave the branch in 
 | Work item | First concrete change | Evidence to retain |
 | --- | --- | --- |
 | M0.1 | Test-duration report and fast subset | Timings and full-suite coverage mapping |
-| M1.1 | Generalized dependency/input binding and sampling representation | Small Jaxpr tests, legacy parity |
-| M1.2 | Natural pointwise model automatically prepared at plan compilation | Disability manual/auto comparison |
-| M1.3 | Independently fitted 80-tree model and GAM control | Prediction and valuation parity, prepared bytes and timings |
+| M1.1 | Separate analysis from placement (6.1) and seed the validation suite (6.7) | Small Jaxpr tests; identical decisions on current workloads |
+| M1.2 | One graph per model in the solve path (6.2) | Public model without hand wiring against hand-wired automatic preparation |
+| M1.3 | Numerical policy and general rewrites (6.3), suite extended | Agreement, gradients, evaluation counts, prepared bytes and timings |
 | M2.1 | Benchmark-only warp and fusion controls | Kernel resource and throughput sweep |
-| M3.1 | Candidate selection for residual joint-tree subbranches | Recompute versus prepare comparison |
+| M3.1 | Recompute versus prepare for duration-dependent candidates | Measured comparison on the validation suite |
 | M4.1 | Bind declarative query into compiled plan | Fixed-shape executable reuse tests |
 | M4.2 | Aggregate-only host-streamed execution | Million-policy benchmark, memory scaling |
 
@@ -380,7 +404,7 @@ After each item: document the result, run the focused correctness tests, check r
 
 The immediate phase is successful when the following can be demonstrated together:
 
-- A nontrivial, independently fitted statistical model is expressed using ordinary pointwise JAX functions without bespoke execution decomposition.
+- A nontrivial, independently fitted statistical model is expressed using ordinary pointwise JAX functions without bespoke execution decomposition, and can be replaced by a different mathematical function without redesigning the execution.
 - Jact automatically extracts and shares useful computations, selects a suitable fused execution strategy, and matches its reference valuation.
 - Its performance approaches a comparable manually optimized implementation on the supported workloads; exceptions are characterized rather than hidden.
 - A compiled declarative query can execute over a large portfolio with one compatible executable and bounded device memory, reporting real end-to-end throughput.
