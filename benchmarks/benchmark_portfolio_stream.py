@@ -6,8 +6,8 @@ chunks. Portfolio present value, claim counts and aggregate occupancy are
 combined on the device without retaining per-policy results.
 
 Each portfolio size runs in a fresh process so the allocator peak belongs
-to that size. Within it the script times compilation, then the end-to-end
-``stream`` call, then a synchronized replica of the same loop that
+to that size. Within it the script times compilation, then three end-to-end
+``stream`` calls, then a synchronized replica of the same loop that
 separates host preparation, transfer, compute and aggregation. Before
 timing, the aggregate sums of the first chunk are checked against a plan
 that keeps per-policy results.
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import resource
 import subprocess
 import sys
 import time
@@ -76,7 +77,9 @@ def chunk(model, n: int, seed: int):
     return initial, data
 
 
-def plan_for(model, flows, batch: int, policy_results: bool, engine: str):
+def plan_for(
+    model, flows, batch: int, policy_results: bool, engine: str, prepare: bool = False
+):
     sample = members(2, 0)
     del sample["claim_share"], sample["claim_duration"]
     schema = InputSchema.of(
@@ -95,6 +98,7 @@ def plan_for(model, flows, batch: int, policy_results: bool, engine: str):
         engine=engine,
         dtype=jnp.float32,
         policy_results=policy_results,
+        prepare=prepare,
         cashflows=flows,
         occupancy=Occupancy(),
         payments={"pv": Payments(weight=discount, terminal=True)},
@@ -106,7 +110,9 @@ def ready(tree: Any) -> Any:
     return jax.block_until_ready(tree)
 
 
-def single(policies: int, batch: int, chunk_size: int, engine: str) -> dict:
+def single(
+    policies: int, batch: int, chunk_size: int, engine: str, prepare: bool = False
+) -> dict:
     model, flows = product.pointwise_model()
     sizes = [chunk_size] * (policies // chunk_size)
     if policies % chunk_size:
@@ -118,10 +124,10 @@ def single(policies: int, batch: int, chunk_size: int, engine: str) -> dict:
             yield chunk(model, n, seed)
 
     # Correctness before timing: aggregate sums against per-policy results.
-    check = plan_for(model, flows, batch, True, engine)
+    check = plan_for(model, flows, batch, True, "jax")
     first = check.stream(iter([chunk(model, sizes[0], 0)]), rates=rates)
     start = time.perf_counter()
-    plan = plan_for(model, flows, batch, False, engine)
+    plan = plan_for(model, flows, batch, False, engine, prepare)
     compile_s = time.perf_counter() - start
     probe = plan.stream(iter([chunk(model, sizes[0], 0)]), rates=rates)
     reference = first.result
@@ -142,12 +148,26 @@ def single(policies: int, batch: int, chunk_size: int, engine: str) -> dict:
     np.testing.assert_allclose(
         probe.totals["pv"], reference.payments["pv"].sum(), rtol=1e-4
     )
-    del check, first, reference
+    np.testing.assert_allclose(
+        probe.totals["claims"], reference.measures["claims"].sum(), rtol=1e-4
+    )
+    changed = dict(rates, recovery=rates["recovery"] * 1.2)
+    updated = plan.stream([chunk(model, sizes[0], 0)], rates=changed)
+    fresh = check.stream([chunk(model, sizes[0], 0)], rates=changed)
+    for a, b in zip(
+        jax.tree.leaves(updated.sums), jax.tree.leaves(fresh.sums), strict=True
+    ):
+        np.testing.assert_allclose(a, b, rtol=1e-4, atol=1e-5)
+    assert float(updated.totals["pv"]) != float(probe.totals["pv"])
+    del check, first, reference, fresh
 
-    start = time.perf_counter()
-    out = plan.stream(chunks(), rates=rates)
-    ready(out.sums)
-    stream_s = time.perf_counter() - start
+    samples = []
+    for _ in range(3):
+        start = time.perf_counter()
+        out = plan.stream(chunks(), rates=rates)
+        ready(out.sums)
+        samples.append(time.perf_counter() - start)
+    stream_s = float(np.median(samples))
 
     # Synchronized replica of CompiledPlan.stream, phase by phase.
     phases = dict(host=0.0, transfer=0.0, compute=0.0, aggregate=0.0)
@@ -172,8 +192,10 @@ def single(policies: int, batch: int, chunk_size: int, engine: str) -> dict:
             clock = time.perf_counter()
             phases["aggregate"] += clock - now
     assert sums is not None
-    np.testing.assert_allclose(sums.payments["pv"], out.totals["pv"], rtol=1e-6)
+    for a, b in zip(jax.tree.leaves(sums), jax.tree.leaves(out.sums), strict=True):
+        np.testing.assert_allclose(a, b, rtol=1e-6)
 
+    assert plan.compilations == 1
     stats = jax.devices()[0].memory_stats() or {}
     return dict(
         experiment="C",
@@ -186,6 +208,13 @@ def single(policies: int, batch: int, chunk_size: int, engine: str) -> dict:
         compilations=plan.compilations,
         compile_s=compile_s,
         stream_s=stream_s,
+        stream_samples_s=samples,
+        prepare=prepare,
+        policies_per_second=policies / stream_s,
+        peak_host_bytes=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
+        scratch_bytes=plan._executable.memory_analysis().temp_size_in_bytes,
+        probe_pv=float(probe.totals["pv"]),
+        changed_probe_pv=float(updated.totals["pv"]),
         **{f"{k}_s": v for k, v in phases.items()},
         peak_bytes=stats.get("peak_bytes_in_use"),
         bytes_in_use=stats.get("bytes_in_use"),
@@ -203,11 +232,16 @@ def main() -> None:
     parser.add_argument("--batch", type=int, default=8192)
     parser.add_argument("--chunk", type=int, default=65536)
     parser.add_argument("--engine", default="jax")
+    parser.add_argument("--prepare", action="store_true")
     parser.add_argument("--single", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.single:
         (policies,) = args.policies
-        print(json.dumps(single(policies, args.batch, args.chunk, args.engine)))
+        print(
+            json.dumps(
+                single(policies, args.batch, args.chunk, args.engine, args.prepare)
+            )
+        )
         return
     for policies in args.policies:
         # A fresh process per size: the allocator peak belongs to that size.
@@ -225,9 +259,10 @@ def main() -> None:
                     str(args.chunk),
                     "--engine",
                     args.engine,
+                    *(["--prepare"] if args.prepare else []),
                 ],
                 check=True,
-                capture_output=True,
+                stdout=subprocess.PIPE,
                 text=True,
             )
             .stdout.strip()

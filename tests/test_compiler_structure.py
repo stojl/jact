@@ -2,7 +2,7 @@
 
 Each case is a structure, not a model family: additive and multiplicative
 forms, nonlinear compositions, all eight dependency classes, sharing across
-outputs, nested programs and inseparable joint functions. Tests trace and
+outputs, nested programs and inseparable joint functions. Most tests trace and
 analyze only, so they run in the fast loop.
 """
 
@@ -226,6 +226,7 @@ def test_reassociation_groups_sums_and_products_by_class():
     } <= partial
     run = ir.project(ir.outputs["rate"])
     for t, d, i in [(0.0, 0.25, 0), (1.5, 2.0, 2)]:
+        t, d = jnp.float32(t), jnp.float32(d)
         np.testing.assert_allclose(
             run(t, d, X[i], *TABLES), _mixed(t, d, X[i], TABLES), rtol=1e-6
         )
@@ -242,8 +243,9 @@ def test_constant_folding_is_exact_including_nan_and_infinity():
     ir = Expressions.trace({("a", "b", "c"): constants}, X, TABLES)
     names = [eq.primitive.name for eq in ir.program.eqns]
     assert "exp" not in names and "log" not in names and "div" not in names
-    for label, expected in zip("abc", constants(0.0, 0.5, X[0], TABLES)):
-        observed = ir.project(ir.outputs[label])(0.0, 0.5, X[0], *TABLES)
+    t, d = jnp.float32(0.0), jnp.float32(0.5)
+    for label, expected in zip("abc", constants(t, d, X[0], TABLES)):
+        observed = ir.project(ir.outputs[label])(t, d, X[0], *TABLES)
         np.testing.assert_array_equal(observed, expected)  # NaN equals NaN here
 
 
@@ -272,10 +274,12 @@ def test_gradients_flow_through_extracted_programs():
     residual = ir.project(ir.outputs["rate"], (cut,))
 
     def split(params):
-        value = prepared(0.0, 0.75, X[0], *params)
-        return residual(0.0, 0.75, X[0], *params, value)
+        value = prepared(jnp.float32(0.0), jnp.float32(0.75), X[0], *params)
+        return residual(jnp.float32(0.0), jnp.float32(0.75), X[0], *params, value)
 
-    expected = jax.grad(lambda p: rate(0.0, 0.75, X[0], p))(TABLES)
+    expected = jax.grad(lambda p: rate(jnp.float32(0.0), jnp.float32(0.75), X[0], p))(
+        TABLES
+    )
     observed = jax.grad(split)(TABLES)
     for a, b in zip(jax.tree.leaves(expected), jax.tree.leaves(observed)):
         np.testing.assert_allclose(b, a, rtol=1e-6)
@@ -300,3 +304,120 @@ def test_comparisons_make_values_regional_in_an_axis():
     # A smooth function of duration has no regions.
     assert "duration" not in output(a, "smooth").regional
     assert set(output(a, "time").regional) == {"time"}
+
+
+def test_nested_comparisons_require_original_coordinates():
+    split = jax.jit(lambda u: u < 1)
+    nested = jax.jit(lambda d: (split(d), split(2 * d)))
+    a = analysis({("direct", "scaled"): lambda t, d, x, params: nested(d)})
+    assert {c.value for c in output(a, "direct").regional["duration"]} == {1}
+    assert "duration" not in output(a, "scaled").regional
+
+
+@pytest.mark.slow
+def test_local_vector_cuts_across_all_classes_and_sampling_contexts():
+    @jax.jit
+    def inner(t, d, x, w):
+        return sum(
+            jnp.sin(z).sum()
+            for z in (w, w + t, w + d, x, x + t, x + d, w + t * d, x + t * d)
+        )
+
+    def rate(t, d, x, params):
+        return inner(t, d, x, params[0]) + inner(2 * t, d, x, params[0])
+
+    ir = Expressions.trace({"rate": rate}, X, TABLES, group=False)
+    # Open one of two calls to the same body, leaving the other intact.
+    ir = ir.open_call(0)
+    candidates = [a for a in ir.analysis().candidates() if a.primitive == "sin"]
+    assert len({c.dependencies for c in candidates}) == 8
+    assert all(c.shape == (2,) for c in candidates)
+    x = jnp.arange(6, dtype=jnp.float32).reshape(3, 2)
+    t = jnp.float32(0.75)
+    for d in (
+        jnp.array([[0.25, 0.75]], x.dtype),
+        jnp.array([[0.5], [1.0], [1.5]], x.dtype),
+        jnp.array([[0.25]], x.dtype),
+        jnp.array([[0.0]], x.dtype),
+    ):
+        expected = jax.vmap(
+            lambda row, ds: jax.vmap(lambda u: rate(t, u, row, TABLES))(ds)
+        )(x, jnp.broadcast_to(d, (len(x), d.shape[1])))
+        for cut in [None, *(a.var for a in candidates)]:
+            actual = ir.at_step("rate", cut=cut)(t, d, x, TABLES)
+            np.testing.assert_allclose(actual, expected, rtol=2e-6)
+        joint = next(a for a in candidates if len(a.dependencies) == 3)
+        tiled = ir.at_step("rate", cut=joint.var, block=2)(t, d, x, TABLES)
+        np.testing.assert_allclose(tiled, expected, rtol=2e-6)
+
+
+def test_local_costs_distinguish_exact_points_and_grid_reuse():
+    from jact._physical import local_placements
+
+    def rate(t, d, row, p):
+        return jnp.sin(p[0] + d).sum() * row[0]
+
+    a = analysis({"rate": rate})
+    v = next(c.var for c in a.candidates() if c.primitive == "sin")
+
+    def options(shared):
+        plans = local_placements(a, "rate", 7, 3, shared_grid=shared, blocks=(0, 2))
+        assert plans[0].cut is None
+        return [r for r in plans if r.cut == v]
+
+    grid, tiled = options(True)
+    assert grid.peak_bytes == tiled.peak_bytes == 3 * 2 * 4
+    assert grid.evaluations == 3 and grid.uses == 21
+    exact, tiled = options(False)
+    assert exact.write_bytes == tiled.write_bytes == exact.read_bytes == 21 * 2 * 4
+    assert tiled.peak_bytes == 2 * 3 * 2 * 4
+
+
+def test_solve_costs_share_policy_across_clocks_and_consumers():
+    from jact._physical import policy_cut, solve_costs
+
+    def rates(t, d, x, w):
+        z = jnp.tanh(x * w[0])
+        return (z + jnp.sin(t + d)).sum(), (z * d).sum()
+
+    a = analysis({("rate", "payment"): rates})
+    calls = [
+        ("rate", Context("grid", "mid"), 4),
+        ("rate", Context("point", "mid", state=0), 1),
+        ("payment", Context("grid", "left"), 2),
+    ]
+    costs = solve_costs(a, 7, 360, calls, engine="jax", block=3)
+    cut = policy_cut(a, costs)
+    assert a[cut].primitive == "tanh"
+    prepared = next(c for c in costs if c.cut == cut)
+    assert prepared.evaluations == 7 and prepared.uses == 7 * 360 * 7
+    assert prepared.peak_bytes == prepared.write_bytes == 7 * 8
+    assert prepared.read_bytes == prepared.uses * 8
+    local = next(c for c in costs if a[c.cut].primitive == "sin")
+    assert local.evaluations == 360 * (4 + 7)
+    assert local.peak_bytes == 4 * 4
+    gpu = solve_costs(a, 7, 360, calls, engine="pallas")
+    inline = next(c for c in gpu if c.cut == local.cut)
+    assert inline.evaluations == inline.uses == 360 * 7 * 5
+    assert inline.peak_bytes == inline.write_bytes == inline.read_bytes == 0
+    assert prepared in gpu
+
+
+def test_strict_layout_rewrites_preserve_axes_and_stack_dependencies():
+    def outputs(t, d, x, w):
+        y = jnp.broadcast_to(jnp.broadcast_to(x, (1, 2)), (4, 2))
+        values = jnp.stack([jnp.sin(t), jnp.sum(y), d])
+        return values[1], values[0], values[2]
+
+    ir = Expressions.trace({("p", "t", "d"): outputs}, X, TABLES, group=False)
+    a = ir.analysis()
+    assert output(a, "p").dependencies == {"policy"}
+    assert output(a, "t").dependencies == {"time"}
+    assert ir.outputs["d"] == ir.program.invars[1]
+    assert [eq.primitive.name for eq in ir.program.eqns].count("broadcast_in_dim") == 1
+    for label, expected in zip(
+        ("p", "t", "d"), outputs(0.0, -0.0, X[0], TABLES), strict=True
+    ):
+        actual = ir.project(ir.outputs[label])(0.0, -0.0, X[0], *TABLES)
+        np.testing.assert_array_equal(actual, expected)
+        np.testing.assert_equal(np.signbit(actual), np.signbit(expected))

@@ -7,7 +7,7 @@ import numpy as np
 import xgboost as xgb
 
 
-def fit():
+def fit(rounds=2):
     rng = np.random.default_rng(42)
     rows = rng.uniform(0, 3, (2048, 3)).astype(np.float32)
     rows[::11, 0] = np.nan
@@ -20,7 +20,7 @@ def fit():
         base_score=0,
         tree_method="hist",
         max_depth=2,
-        learning_rate=0.6,
+        learning_rate=1.2 / rounds,
         seed=7,
         nthread=1,
     )
@@ -36,7 +36,7 @@ def fit():
         data = np.full_like(rows, np.nan)
         data[:, columns] = rows[:, columns]
         batch = xgb.DMatrix(data, label=target, nthread=1)
-        model = xgb.train(params, batch, num_boost_round=2, xgb_model=model)
+        model = xgb.train(params, batch, num_boost_round=rounds, xgb_model=model)
 
     assert model is not None
     probes = rows[:16].tolist()
@@ -80,3 +80,6 @@ def fit():
 if __name__ == "__main__":
     path = Path(__file__).resolve().parents[1] / "tests/data/trees.json"
     path.write_text(json.dumps(fit(), allow_nan=False) + "\n")
+    path.with_name("trees80.json").write_text(
+        json.dumps(fit(20), allow_nan=False) + "\n"
+    )

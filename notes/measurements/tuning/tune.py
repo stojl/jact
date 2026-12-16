@@ -168,8 +168,30 @@ def run(name, engine):
     _, held_initial, held_policy, held_shared, _ = WORKLOADS[name](1)
     arguments, _ = next(plan._batches(held_initial, {**held_policy, **held_shared}))
     samples = {k: [] for k in candidates}
-    for exe in candidates.values():
-        jax.block_until_ready(exe(*arguments))
+    required = {"prepared-jax-rule", "prepared-pallas-rule"}
+    if engine == "jax" or name == "trees":
+        required.add("ordinary")
+    if not required.issubset(candidates) or any(
+        r["candidate"] in candidates
+        and (r["status"] == "rejected" or not r["max_scaled_error"] <= 1e-4)
+        for r in plan.tuning
+    ):
+        raise RuntimeError(plan.tuning)
+    baseline = "ordinary" if "ordinary" in candidates else "prepared-jax-rule"
+    reference = jax.tree.leaves(candidates[baseline](*arguments))
+    errors = {}
+    for key, exe in candidates.items():
+        actual = jax.tree.leaves(jax.block_until_ready(exe(*arguments)))
+        errors[key] = float(
+            np.max(
+                [
+                    float(jnp.max(jnp.abs(a - b)) / (1 + jnp.max(jnp.abs(a))))
+                    for a, b in zip(reference, actual, strict=True)
+                ]
+            )
+        )
+        if not errors[key] <= 1e-4:
+            raise ValueError((key, errors[key]))
     names = list(candidates)
     for i in range(10):
         for k in names[i % len(names) :] + names[: i % len(names)]:
@@ -185,7 +207,12 @@ def run(name, engine):
         selected=plan.selected,
         best_held_out=best,
         selected_over_best=held[plan.selected] / held[best],
-        tuning=[{k: v for k, v in r.items() if k != "samples_ms"} for r in plan.tuning],
+        tuning=plan.tuning,
+        held_out_max_scaled_error=errors,
+        peak_bytes=(jax.devices()[0].memory_stats() or {}).get("peak_bytes_in_use"),
+        scratch_bytes={
+            k: exe.memory_analysis().temp_size_in_bytes for k, exe in candidates.items()
+        },
         held_out_median_ms=held,
         held_out_samples_ms=samples,
     )

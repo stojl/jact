@@ -302,3 +302,58 @@ def test_output_bytes_match_requirements_without_dense_history(request_kind):
     steps = 10 * 12
     dense_history = steps * n * steps * len(out.states) * 4
     assert memory.temp_size_in_bytes < dense_history / 20
+
+
+def test_ratio_requires_aligned_flows_and_masks_zero_derivatives():
+    model, flows, inputs = _model()
+    result = pointwise_solver(model, engine="jax").query(
+        cashflows=flows,
+        payments={"paid": Payments(), "groups": Payments(group_by="state")},
+        measures={
+            "time": Exposure("disabled"),
+            "annual": Exposure("active", every=12),
+            "terminal": Exposure("active", terminal=True),
+        },
+        **inputs,
+    )
+    actual = jax.jit(lambda r: r.ratio("paid", "time", zero=0.0))(result)
+    assert actual.shape == (6, 5)
+    np.testing.assert_allclose(
+        actual, result.payments["paid"] / result.measures["time"]
+    )
+    for other in ("annual", "terminal"):
+        with pytest.raises(ValueError, match="schedule"):
+            result.ratio("time", other, zero=0.0)
+    with pytest.raises(ValueError, match="ungrouped"):
+        result.ratio("groups", "time", zero=0.0)
+
+    def loss(b):
+        r = QueryResult((), None, {}, {"n": jnp.ones_like(b), "d": b})
+        return r.ratio("n", "d", zero=-1.0).sum()
+
+    value, grad = jax.value_and_grad(loss)(jnp.array([0.0, 2.0]))
+    np.testing.assert_allclose(value, -0.5)
+    np.testing.assert_allclose(grad, [0.0, -0.25])
+
+
+def test_snapshot_schedules_share_one_history_per_minimum():
+    from jact._planning import OccupancySet, OccupancySnapshot
+    from jact.probability import StateCarry
+
+    requests = OccupancySet(
+        (
+            OccupancySnapshot(("fast",), 1, 1),
+            OccupancySnapshot(("slow",), 1, 2),
+            OccupancySnapshot(("all",), 0, 1),
+        ),
+        steps_per_unit=4,
+    )
+    state = (StateCarry(density=jnp.array([[0.3, 0.7]]), point_mass=None, tail=None),)
+    histories = jax.vmap(lambda i: requests(state, i))(jnp.arange(5))
+    assert set(histories) == {0, 1}
+    selected = requests.select(histories)
+    assert selected["fast"].shape == (5, 1, 1)
+    assert selected["slow"].shape == (3, 1, 1)
+    np.testing.assert_array_equal(selected["slow"], selected["fast"][::2])
+    np.testing.assert_allclose(selected["fast"], 0.7)
+    np.testing.assert_allclose(selected["all"], 1.0)

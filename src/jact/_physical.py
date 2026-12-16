@@ -12,6 +12,7 @@ from ._cashflow_ir import DurationEventSpec, ScheduledEventSpec
 if TYPE_CHECKING:
     from ._analysis import Analysis
     from ._planning import SolverPlan
+    from ._sampling import Context
 
 
 class Placement(NamedTuple):
@@ -168,7 +169,7 @@ def place(analysis: Analysis, engine: str | None = None) -> dict[str, dict[Any, 
     for a in analysis.annotations:
         v = a.var
         upstream_uses[v] = max((upstream_uses.get(o, 0) for o in a.operands), default=0)
-        if not a.candidate:
+        if not a.candidate or a.shape:
             continue
         axes = a.dependencies
         expensive = a.heavy
@@ -191,3 +192,146 @@ def place(analysis: Analysis, engine: str | None = None) -> dict[str, dict[Any, 
         }
         for name, output in analysis.outputs.items()
     }
+
+
+class LocalPlacement(NamedTuple):
+    """Logical work and storage for a single cut at one sampling clock."""
+
+    cut: Any
+    block: int
+    evaluations: int
+    uses: int
+    peak_bytes: int
+    write_bytes: int
+    read_bytes: int
+
+
+def local_placements(
+    analysis: Analysis,
+    label: str,
+    rows: int,
+    cells: int,
+    *,
+    shared_grid: bool,
+    blocks: Sequence[int] = (0,),
+) -> tuple[LocalPlacement, ...]:
+    """Enumerate recomputation and per-step cuts, independently of dispatch.
+
+    Count logical traffic before fusion. A duration-only expression on
+    exact points reads a different duration for each row. On shared grids
+    the same expression is evaluated once outside all policy tiles.
+    """
+    from math import prod
+
+    if rows <= 0 or cells <= 0 or any(b < 0 for b in blocks):
+        raise ValueError("Expected positive rows and cells and nonnegative blocks.")
+    uses = rows * cells
+    options = [LocalPlacement(None, 0, uses, uses, 0, 0, 0)]
+    for a in analysis.candidates():
+        if label not in a.consumers:
+            continue
+        durations = "duration" in a.dependencies
+        varying = "policy" in a.dependencies or (durations and not shared_grid)
+        width = cells if durations else 1
+        samples = width * (rows if varying else 1)
+        size = prod(a.shape) * a.dtype.itemsize
+        for block in dict.fromkeys(b if b < rows else 0 for b in blocks):
+            live = width * ((block or rows) if varying else 1)
+            options.append(
+                LocalPlacement(
+                    a.var,
+                    block,
+                    samples,
+                    uses,
+                    live * size,
+                    samples * size,
+                    uses * size,
+                )
+            )
+    return tuple(options)
+
+
+class SolveCost(NamedTuple):
+    """Logical cost of one intermediate over a complete solve, before fusion."""
+
+    cut: Any
+    evaluations: int
+    uses: int
+    peak_bytes: int
+    write_bytes: int
+    read_bytes: int
+
+
+def solve_costs(
+    analysis: Analysis,
+    rows: int,
+    steps: int,
+    samples: Sequence[tuple[str, Context, int]],
+    *,
+    engine: str,
+    block: int = 0,
+) -> tuple[SolveCost, ...]:
+    """Estimate one independently placed cut per candidate.
+
+    Each entry describes a callback, clock/context and sampled width per
+    step. Count repeated calls separately. Global and policy values can be
+    prepared once and shared by all consumers. Other values stay local to
+    one invocation. JAX can broadcast across a tile or a shared grid.
+    For Pallas assume scalar recomputation per cell, without spilling.
+    Bytes exclude solver state, inputs, outputs and compiler temporaries.
+    """
+    from math import prod
+
+    if engine not in ("jax", "pallas") or rows <= 0 or steps <= 0 or block < 0:
+        raise ValueError("Invalid solve dimensions or engine.")
+    if any(label not in analysis.outputs or width <= 0 for label, _, width in samples):
+        raise ValueError("Expected known outputs with positive sample widths.")
+    costs = []
+    for a in analysis.candidates():
+        calls = [(c, n) for label, c, n in samples if label in a.consumers]
+        if not calls:
+            continue
+        uses = rows * steps * sum(n for _, n in calls)
+        size = prod(a.shape) * a.dtype.itemsize
+        axes = a.dependencies
+        if axes <= {"policy"}:
+            count = rows if axes else 1
+            peak = writes = count * size
+            reads = uses * size
+        elif engine == "pallas":
+            count = uses
+            peak = writes = reads = 0
+        else:
+            count = peak = 0
+            for context, width in calls:
+                durations = "duration" in axes
+                varying = "policy" in axes or (
+                    durations and context.kind in ("point", "target")
+                )
+                cells = width if durations else 1
+                count += steps * cells * (rows if varying else 1)
+                live = min(block or rows, rows) if varying else 1
+                peak = max(peak, live * cells * size)
+            writes = count * size
+            reads = uses * size
+        costs.append(SolveCost(a.var, count, uses, peak, writes, reads))
+    return tuple(costs)
+
+
+def policy_cut(analysis: Analysis, costs: Sequence[SolveCost]) -> Any:
+    """Rank one reusable policy cut by avoided equation visits per live byte."""
+    choices = [
+        c
+        for c in costs
+        if analysis[c.cut].dependencies == {"policy"}
+        and c.uses > c.evaluations
+        and c.peak_bytes
+    ]
+    best = max(
+        choices,
+        key=lambda c: (
+            (c.uses - c.evaluations) * analysis[c.cut].operations / c.peak_bytes
+        ),
+        default=None,
+    )
+    return best.cut if best is not None else None

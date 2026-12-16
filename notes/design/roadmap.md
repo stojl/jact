@@ -1,13 +1,10 @@
 # Jact development roadmap
 
-**16 December 2026 · Baseline `0af6ff5` on `perf/gpu-solver-throughput`**
+**16 December 2026 · Reviewed through `eecccb8` on `perf/gpu-solver-throughput`**
 
-This roadmap follows the three phases of the [compiler architecture](jact_compiler_architecture.md#12-development-roadmap).
-Phase 1 is closed with the limitations listed below. Phase 2 is the active
-phase. Phase 3 milestones C1–C6 already exist as private code on the
-Phase 1 execution path. The remaining Phase 3 milestones follow Phase 2,
-except for the minimal compiled plan, which starts as soon as Phase 2
-defines an input schema.
+**Phase 3 is active.** The runtime track (A1–A5) is complete. The
+[correctness checks](#compiler-correctness) passed. The first [combined placement comparison](#general-placement-and-optimization)
+passed on CUDA. Keep automatic selection unchanged and continue Q4 and Q6.
 
 Two detailed plans continue this roadmap: the [compiler implementation
 plan](jact_compiler_implementation_plan.md) (milestones M0–M7) and the
@@ -21,12 +18,20 @@ from model families. [Next steps](#next-steps) fixes the combined order.
 | Phase | Status |
 | --- | --- |
 | 1. Complete the Triton implementation | Closed with limitations |
-| 2. Pointwise mathematical formulations | **Implemented, opt-in** in `jact.experimental`; one open performance gap |
-| 3. Jact compiler | C1–C6 private; C7 public in `jact.experimental`, with one canonical query IR for queries and legacy outputs (A2, A5); C8 adds field pruning and byte checks; C9 first measured decision (region tables), cost model not started; general mathematical compiler: analysis separated from placement, opt-in preparation inside the solve, explicit floating-point policy, nested calls and duration regions ([3.6](#36-general-mathematical-compiler), B1–B5); C10 compiled plans with queries, batching and bounded streaming done, prepared-value cache not started |
+| 2. Pointwise mathematical formulations | Implemented and validated in `jact.experimental`. Opt-in, with a residual ordinary-JAX interpolation slowdown (step 7). |
+| 3. Jact compiler | Runtime complete for A1–A5. Compiler analysis is in place and B2–B6 are partially implemented. |
 
-Progress notes below each section record what was done on 15 December
-2026 after `c63b973`; the notes under [Next steps](#next-steps) record
-16 December 2026 after `dc29d92`.
+| Phase 3 milestone | Current scope | Remaining work |
+| --- | --- | --- |
+| C1–C6, M1 | Graph analysis separated from placement (B1). Opt-in preparation inside solves, floating-point policy, nested dependency analysis and duration regions (B2–B5). | Extend callback coverage, rewrites, nested programs and evaluation domains. |
+| C7, Q1–Q2 | Public experimental queries and built-in legacy outputs share one query IR. | Result composition (Q4) and a supported route for custom reducers before retirement (Q7). |
+| C8 | Derived-field pruning, output byte checks and scratch bounds. | Further state pruning and query-driven optimization (Q6). |
+| C9, M3 | Duration region tables and optional tuning across three whole-plan candidates (B6). | Validate per-expression costs inside full solves before widening dispatch. |
+| C10, M4, Q5 | Compiled queries, fixed-size batch reuse and bounded aggregate streaming. | Defer caching prepared values until a workload justifies it. |
+
+The Phase 1 results and early compiler evidence below are historical.
+The [track notes](#next-steps) cover the work from `dc29d92` through
+`eecccb8`.
 
 ### Phase 1 outcome
 
@@ -68,7 +73,7 @@ solve by hand.
   float64 operands to float32 libdevice overloads, so the kernel
   evaluator now keeps scalar operands strong.
 
-### Phase 3 work already in place
+### Early Phase 3 evidence at the Phase 1 baseline
 
 | Milestone | Evidence |
 | --- | --- |
@@ -90,11 +95,11 @@ checks throughout Phases 2 and 3.
 
 **Objective.** Users write each intensity, payment, derived field and
 weight for one policy at one time and duration. Jact decides how to
-evaluate it. The current opt-in [`pointwise_solver`](../../docs/api_spec.md#experimental-pointwise-gpu-solver)
-promises locality but still takes array-aware callbacks. Its own example
-writes `age[:, None]`.
+evaluate it. The opt-in
+[`pointwise` marker](../../docs/api_spec.md#pointwise-functions) provides
+this contract alongside existing array-aware callbacks.
 
-**Decisions needed before public syntax.**
+**Design questions resolved below.**
 
 - How a model declares pointwise functions: a per-function marker, a
   model-level flag or a separate constructor. Array-aware callbacks must
@@ -175,8 +180,8 @@ example in the specification manages evaluation axes.
    mapped with `vmap` only over the policy and duration axes its result
    depends on, so duration-independent rates keep marginal storage. Exact
    points and duration limits use the existing contexts. Pallas traces the
-   same functions on scalars. The private preparation compiler accepts
-   them, but no solve calls it yet ([3.6](#36-general-mathematical-compiler)).
+   same functions on scalars. Eligible callbacks now enter the
+   preparation compiler with `prepare=True` ([3.6](#36-general-mathematical-compiler)).
 5. Done. [Contract](../../tests/test_pointwise_contract.py) and
    [workload](../../tests/test_pointwise_equivalence.py) tests compare
    every leaf and JAX gradients (features, initial durations, tables,
@@ -208,12 +213,12 @@ example in the specification manages evaluation axes.
 
 ## Phase 3 — Remaining compiler milestones
 
-Follow this order. The minimal compiled plan comes first because the
-architecture requires plan boundaries before the cost optimizer.
+The minimal compiled plan established the execution boundary used by the
+cost optimizer. The sections below pair each original goal with its progress.
 
 ### 3.1 Minimal compiled plan (start of C10)
 
-Start once Phase 2 defines the input schema. Compile a plan from a
+Compile a plan from a
 model, output request, schema, horizon, grid, dtype, batch size and
 engine. Execute fixed-size batches on that executable. Pad the final
 batch with valid inputs and zero initial mass, and mask its outputs.
@@ -232,8 +237,8 @@ grid or output arguments at run time.
 
 ### 3.2 Public queries (C7)
 
-Promote the [private query binder](../../src/jact/_queries.py) only
-after these decisions:
+The [query binder](../../src/jact/_queries.py) became public through
+`PointwiseSolver.query` after the following design decisions.
 
 - The public result layout for named occupancy snapshots, and how payment
   totals stay separate from counts and exposure.
@@ -263,7 +268,7 @@ duration events.
 **Progress.** Public in `jact.experimental` ([spec](../../docs/api_spec.md#queries),
 [tests](../../tests/test_public_queries.py)), with occupancy, payment,
 count and exposure equivalence to legacy outputs as regressions, JAX and
-Pallas. Composition and nonlinear results are not started.
+Pallas. Aligned ratios of ungrouped flows are available on individual results and portfolio sums.
 
 ### 3.3 Query-driven numerical planning (C8)
 
@@ -314,9 +319,9 @@ improved the combined Pallas solve from 17.29 to 14.82 ms, and the scale
 comparison was unchanged. `explain` reports each prepared value, its
 consumers and bytes through `Decision.preparation`. The duration-dependent
 candidates inside joint expressions, once 106 of the 118 MB, are now
-evaluated by region (B5), leaving 11.84 MB. Measured costs, not the
-heuristic, should still decide what to prepare. Automatic dispatch is
-unchanged.
+evaluated by region (B5), leaving 11.84 MB. B6 now times whole plans
+with `tune=True`. Placement within each plan remains heuristic and
+automatic dispatch is unchanged.
 
 ### 3.5 Reuse across solves (rest of C10)
 
@@ -353,27 +358,63 @@ bind `compile_rates` by hand as comparators.
 | --- | --- | --- |
 | Computation graphs | Several callbacks traced into one Jaxpr; every value annotated with dependency class, parameters, shape, dtype, depth, operation count, consumers and sampling contexts ([`_analysis.py`](../../src/jact/_analysis.py)) | Measured rather than structural cost |
 | Dependency classes | All eight classes of time, duration and policy annotated, with parameter leaves | Individual policy input leaves; only P, PT and D can be prepared, not global, T, TD, PD or PTD |
-| Subexpression extraction | Slicing of any subexpression with explicit boundaries | Non-scalar and multi-output intermediates |
+| Subexpression extraction | Explicit slice boundaries and local vector cuts on JAX | Multi-output cuts and non-scalar operands in persistent kernels |
 | Algebraic rewrites | [`_rewrite.py`](../../src/jact/_rewrite.py) under an explicit `FloatPolicy`: interning, exact constant folding, grouping of sums and products by dependency class when reassociation is permitted | Factorization, broadcast and reduction simplification, exponential and product rewrites with their overflow preconditions |
-| Nested programs | Dependencies through nested calls (each output reads only what its body reads) and pure conditionals, with call boundaries kept; primitive names read inside nested programs | Loops and scans (opaque), vector- and PyTree-valued intermediates, preparing values inside a nested program |
-| Model-wide sharing | A model's pointwise intensities, midpoint payments and the pointwise derived fields they read, in one graph inside the solve (`prepare=True`) | Grouped and `exits` intensities, events and weights |
+| Nested programs | Dependencies through nested calls (each output reads only what its body reads) and pure conditionals, with call boundaries kept; ordinary jit bodies can be opened individually for local JAX evaluation | Loops and scans (opaque), arbitrary PyTree values and automatic selection of nested cuts |
+| Model-wide sharing | A model's pointwise intensities, midpoint payments and the pointwise derived fields they read, in one graph inside the solve (`prepare=True`) | Events and weights |
 | Evaluation domains | Values that read duration only through comparisons are evaluated once per region in prepared JAX and Pallas solves; detection also covers time | Time regions, thresholds that depend on the policy |
 | Sampling awareness | Midpoint grid, exact points, arrivals, chained transfers; `SolverPlan.contexts()` records every context of a plan, including event clocks, duration targets and weights | Preparation for left-endpoint event clocks, duration targets and weights |
 | Analysis and execution | Analysis emits candidates and decides nothing; `_physical.place` holds the baseline heuristic | Decisions from measured costs (B6) |
-| Validation | Workloads, plus a [structure suite](../../tests/test_compiler_structure.py) on small programs | Fitted ensembles, neural networks and cases where preparation loses |
+| Validation | Workloads, [structure tests](../../tests/test_compiler_structure.py) and [single-cut comparisons](../measurements/compiler/README.md) | Multi-cut choices in the solve |
 
 ## Next steps
 
-Agreed on 16 December 2026 at `b7467a3`. The previous next steps are
-closed: the ordinary-JAX gap is attributed (Phase 2 step 7), grouping by
-dependency and prepared float64 trees on Pallas are done (3.4 and Phase 1
-limitations), and the XLA CPU crash was dropped after two clean runs.
-The detailed steps and gates are in the [compiler implementation
-plan](jact_compiler_implementation_plan.md) and the [query migration
-roadmap](jact_query_migration_roadmap.md), and the [mathematical compiler
-principles](mathematical_compiler.md) govern the compiler track; this
-section fixes their order. Work runs in two tracks. Track A has priority;
-track B starts once A2 has settled the shared representation.
+### General placement and optimization
+
+**Progress.** The private JAX [step evaluator](../../src/jact/_pointwise.py)
+can recompute or cut one expression in all eight classes, including
+vectors inside an explicitly opened ordinary jit call. The [physical
+layer](../../src/jact/_physical.py) enumerates policy tiles, unique
+evaluations, reuse and logical traffic for shared grids and exact points.
+[Tests](../../tests/test_compiler_structure.py) also cover arrival and
+chained durations. A [limited solve](../../tests/test_compiler_workloads.py)
+uses a joint vector in transitions and both kinds of midpoint payment.
+The [full-solve comparison](../measurements/compiler/README.md#applying-step-choices-to-full-solves)
+uses the selected single cut through a benchmark adapter. Production
+preparation still uses the three original classes.
+
+**Keep whole-plan tuning and automatic dispatch unchanged.** On CUDA,
+the neural network took 11.13 ms with the placement chosen from one
+step and 8.33 ms with whole-plan tuning, a 33.5% slowdown. Its hidden
+layer depends only on policy. Computing it once per step misses reuse
+across all 360 steps. The [whole-plan comparison](../measurements/tuning/README.md#keeping-pointwise-callbacks-without-cuts)
+met the 10% target on all six workload and engine combinations.
+
+**16 December checkpoint.** Steps 1–3 passed for four workloads on both
+engines in the [combined comparison](../measurements/compiler/README.md#combining-policy-preparation-with-local-evaluation).
+The private cost model counts logical evaluations, traffic and live bytes
+across steps, contexts and consumers. A benchmark adapter prepares one
+policy cut and evaluates the residual on demand or in JAX tiles. At 1,025
+policies the network took 8.04 ms on JAX against 10.50 ms ordinary and
+22.78 ms tiled. Ordinary Pallas won at 1.54 ms. All eight held-out
+selections were within 0.3% of best. Fixed-shape updates and short JAX
+gradient comparisons passed. Production tuning and dispatch are unchanged.
+
+Step 4 started. Preparation now includes pointwise groups and exits with
+original vector slots. Exact layout rewrites compose broadcasts and recover
+stacked scalars. Q4 adds `QueryResult.ratio(..., zero=...)` on aligned
+ungrouped flows, including `portfolio.sums` after streaming. Q6 shares
+one JAX snapshot history per duration minimum across schedules.
+
+**Resume here.** The full CPU run passed (685 passed, 174 skipped) before
+the final query edits. Four focused query tests, Pyright and Ruff passed
+afterward. Logical sharding passed and the schema digest
+starts with `a0ddc067`. Rerun the full CPU and CUDA regression commands
+below on the final checkpoint, including float64. Continue Q4 with
+coordinate-aware composition and duration-weighted occupancy, and Q6
+with measurements of shared histories. Remaining compiler work includes
+events, weights, reduction simplification and guarded arithmetic rewrites.
+Recheck placement on larger portfolios before any dispatch change.
 
 **Decision.** Queries replace the old-style output requests: built-in
 `probability` reducers and `cashflow_views`. The legacy surfaces keep
@@ -385,7 +426,82 @@ their public name goes.
 same work and complete C10's compiled plan. M1 generalizes C1–C6 (3.6);
 M3 is C9's cost model.
 
-### Track A — runtime
+## Completed checks and measurements
+
+### Compiler correctness
+
+**Completed on the working tree after `eecccb8`.** The public
+[regression](../../tests/test_pointwise_compiler.py) exercises a constant
+rate alongside a computed rate and a payment. Both precisions agree with
+ordinary execution on the adjacent representable values and at 0.5 and 1.
+Only a direct axis binding reaches the nested comparison as a coordinate.
+The scaled argument uses exact samples. Tracing and regional and fixed
+samples use the solve clock dtype. Literal outputs stay in the result and
+only variables enter the final-value set. In the [final repeat](../measurements/tuning/README.md#keeping-pointwise-callbacks-without-cuts)
+all three tree plans compiled on both engines. The largest selected/best
+ratio over all six comparisons was 1.0055 rounded up.
+
+The CPU suite passed 676 tests, the main CUDA suite passed 178 and
+the CUDA precision suite passed 66. The 864 legacy output schemas
+retained their expected hash. Pyright, Ruff and `git diff --check` passed.
+
+The original reproduction steps follow.
+
+1. **Preserve the original axis through nested calls.** In a CPU trace,
+   [`regions`](../../src/jact/_analysis.py) reported a threshold of 1 for
+   both `f(d)` and `f(2 * d)` with `f(u) = u < 1`. The latter changes at
+   0.5. Replaying the original region analysis with just the literal and
+   dtype fixes changed 12 of 90 probability entries in the new regression.
+   The maximum absolute error was 0.06354 in both precisions.
+   Fall back to pointwise evaluation unless the
+   threshold is proven in the original coordinates. Compare prepared and
+   ordinary values immediately below, at and above both thresholds.
+2. **Handle dictionary inputs in regional preparation.** A CPU regression
+   case with policy inputs wrapped in a dictionary reproduced
+   `AttributeError: 'dict' object has no attribute 'dtype'` in
+   [`compile_rates`](../../src/jact/_pointwise.py). Use the solve
+   dtype for thresholds and fixed durations. Test the public preparation
+   path in float32 and float64.
+3. **Fix literal outputs in compiler analysis.** Reproduced on CPU at
+   `eecccb8` with the public [32-tree workload](../measurements/tuning/tune.py)
+   and `compile_plan(..., engine="jax", prepare=True)`. The model combines
+   constant rates (0.25 and 0.03) with a tree-based rate. In
+   [`analyze`](../../src/jact/_analysis.py),
+   `finals = set(outputs.values())` attempts to hash a JAX literal and
+   raises `TypeError: unhashable type: 'Literal'` before region analysis.
+   Preserve constant outputs while tracking which computed variables
+   are final. Add a regression test with both constant and computed rates
+   and check prepared results against an ordinary solve.
+4. **Repeat the held-out comparison.** Run the [tuning benchmark](../measurements/tuning/README.md)
+   on JAX and forced Pallas. Check that both prepared tree candidates
+   compile and agree with the reference before comparing timings. Save
+   fresh results and check the existing target of at most 10% above the
+   best held-out median. With `tune=True`, a failed candidate is recorded
+   in `plan.tuning` and excluded, so a successful run alone cannot verify
+   the fix.
+
+### Validation and performance
+
+The [compiler suite](../measurements/compiler/README.md) includes native
+XGBoost probes for 80 fitted trees, gradient and parameter updates, and
+a public valuation benchmark across eight computational structures.
+[Experiment C](../measurements/streaming/README.md#final-streaming-comparison)
+now includes ordinary JAX, prepared JAX and forced prepared Pallas.
+All three modes matched aggregate checks and reused one executable
+after recovery rates changed. Peak memory stayed nearly flat as the
+portfolio grew from 100,000 to one million policies at a batch size of
+8,192. The following medians cover three end-to-end streams on one RTX
+A4000. Device peaks include the reference probe.
+
+| One million policies | Median stream time | Peak device memory |
+| --- | ---: | ---: |
+| Ordinary JAX | 12.25 s | 39.61 MB |
+| Prepared JAX | 9.20 s | 69.64 MB |
+| Forced prepared Pallas | 2.21 s | 70.46 MB |
+
+## Track progress
+
+### Track A — runtime (A1–A5 complete)
 
 A1. **Fast test loop (M0, Q0 test split).** Verification is too slow for
     the edit loop: the CPU suite takes about 2.2 min on four workers and
@@ -435,9 +551,8 @@ A2. **Canonical query IR (Q1).** Introduce the smallest typed IR that
     Result-expression nodes and `explain` for normalized requests remain
     for Q4.
 
-A3. **Queries in compiled plans (M4.1, Q5).** `compile_plan` takes only
-    legacy outputs. Bind the canonical query, keep fixed-shape reuse,
-    valid padding and explicit masks, and show table and coefficient
+A3. **Queries in compiled plans (M4.1, Q5).** Bind the canonical query,
+    keep fixed-shape reuse, valid padding and explicit masks, and show table and coefficient
     updates on the same executable.
 
     **Progress.** Done. `compile_plan` takes `occupancy`, `payments`,
@@ -457,9 +572,8 @@ A4. **Aggregate-only streaming (M4.2, Q5).** `run` moves the whole input
     does not change between two portfolio sizes 10× apart at a fixed batch
     size. Gate: Experiment C, one million policies through one executable
     with portfolio present value and aggregate occupancy, compilation,
-    transfer, compute and aggregation reported separately. Ratios of
-    portfolio sums (Q4) follow once the sums exist; the comparison of
-    selected against no preparation waits for B2.
+    transfer, compute and aggregation reported separately. A follow-up
+    comparison of selected against no preparation is now possible with B2.
 
     **Progress.** Done ([measurements](../measurements/streaming/README.md)).
     Every compiled executable returns `sums`, each output summed over valid
@@ -582,8 +696,9 @@ B4. **Nested programs and non-scalar values (§6.4).**
     stay opaque. Interning, grouping and annotation all use it; the 48
     workload fingerprints are unchanged, and structure tests cover a nested
     call, a multi-output call, a conditional and an opaque loop. Remaining:
-    fixed-size loops and scans, vector- and PyTree-valued intermediates and
-    cuts inside nested programs.
+    fixed-size loops and scans, PyTree-valued intermediates and automatic
+    placement inside nested programs. The private step evaluator now
+    supports vector cuts inside individual ordinary jit calls.
 
 B5. **Exact evaluation-domain compression (§6.5).**
 
@@ -620,19 +735,18 @@ B6. **Physical decisions from measured costs (M3).** Per backend, decide
     compiles no preparation and preparation under each placement rule,
     rejects candidates that fail or differ, times the rest on the first
     batch, keeps the fastest and caches it by structural key. On held-out
-    batches every selection was within 1% of the best candidate
-    ([measurements](../measurements/tuning/README.md)). Open defect: the
-    public 32-tree model's prepared candidates fail with
-    `unhashable type: 'Literal'`. Still to do: per-candidate cost estimates
-    inside one placement, and wider automatic dispatch.
+    income protection and disability batches, selections were within 1%
+    of the fastest viable candidate ([measurements](../measurements/tuning/README.md)).
+    Both prepared candidates initially failed on the public 32-tree model.
+    After the [correctness fixes](#compiler-correctness), ordinary JAX
+    won by over 56 ms in the first comparison. Retaining pointwise
+    callbacks without cuts brought the JAX-rule median to 87.86 ms
+    against 88.61 ms ordinary on JAX, and 14.77 ms against 15.68 ms
+    ordinary on Pallas.
 
-The validation suite (§6.7) grows at every stage: additive and
-multiplicative expressions, nonlinear compositions, nested mixtures, all
-eight dependency classes, sharing across transitions and payments,
-tables and splines, independently fitted tree ensembles, neural networks,
-inseparable joint functions, and cases where preparation loses or no
-decomposition exists. Fitting its models is mostly CPU work and can start
-alongside track A.
+Extend the [permanent suite](#validation-and-performance) at each stage
+with small tests for all eight dependency classes and sharing across
+transitions and payments.
 
 ### Later
 
@@ -642,8 +756,7 @@ warps, predictor width and cashflow components later.
 
 Deferred: the payment-definition redesign (Q3; its working name collides
 with the experimental `Payments` query and it blocks none of the steps
-above); composition beyond linear sums (Q4) and query-driven optimization
-(Q6) until A4 is done; CPU planning (M5), Mosaic and multi-GPU (M6),
+above); CPU planning (M5), Mosaic and multi-GPU (M6),
 new query algorithms (M7); a prepared-value cache keyed on parameter
 identity; promoting `jact.experimental` names to the stable surface (a
 release decision); and a model calibrated to real product data (no data

@@ -370,6 +370,24 @@ class QueryResult:
     payments: dict[str, Any]
     measures: dict[str, Any]
 
+    def ratio(self, numerator: str, denominator: str, *, zero: float) -> jax.Array:
+        """Divide aligned flows. Use on portfolio sums for a ratio of sums."""
+        flows = {**self.payments, **self.measures}
+        a, b = flows[numerator], flows[denominator]
+        if isinstance(a, Mapping) or isinstance(b, Mapping):
+            raise ValueError("Ratios require ungrouped payments or measures.")
+        # Within one result every interval series covers the same horizon.
+        # Rank distinguishes terminal from interval, even with one interval.
+        if a.shape != b.shape:
+            raise ValueError("Ratio operands must have the same recording schedule.")
+        if jnp.ndim(zero):
+            raise ValueError("The zero-denominator replacement must be scalar.")
+        missing = jnp.equal(b, 0)
+        # Avoid dividing by zero even in the inactive branch of reverse mode.
+        safe_a = jax.lax.select(missing, jnp.full_like(a, zero), a)
+        safe_b = jax.lax.select(missing, jnp.ones_like(b), b)
+        return safe_a / safe_b
+
     def tree_flatten(self):
         return (self.occupancy, self.payments, self.measures), self.states
 

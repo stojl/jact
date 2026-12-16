@@ -17,10 +17,55 @@ A4000; [raw results](results.jsonl). Held-out medians in ms.
 | 32 trees | JAX | 88.40 | rejected* | rejected* | 1.000 |
 | 32 trees | Pallas | 15.31 | rejected* | rejected* | 1.000 |
 
-Every selection was within 1% of the best held-out candidate (target 10%).
+The two historical tree ratios compare ordinary execution only. Both
+prepared candidates failed while hashing literal outputs in analysis.
 
-\* **Open defect.** Both prepared candidates of the public 32-tree model
-failed to compile with `unhashable type: 'Literal'`. The same trees bound
-by hand (`tests/tree_ensemble.py`) and a reduced trace of the public form
-both work, so the failure lies in the plan-level path (`prepare_plan` and
-region analysis); it was not located before the session ended.
+## Corrected tree comparison
+
+[Fresh results](results-corrected.jsonl) include five tuning samples, ten
+interleaved held-out samples, compilation times, scratch and scaled errors.
+The runner now fails if a prepared candidate is missing or rejected, or if
+ordinary execution fails for trees. The two interpolation workloads still
+cannot lower their ordinary search loops to Pallas. Their Pallas reference
+is the first prepared plan. All other comparisons use ordinary execution
+on the same engine. The device high-water mark is cumulative across cases.
+
+Held-out medians [minimum–maximum] in ms, with the selected plan in bold.
+
+| Workload | Engine | Ordinary | JAX rule | Pallas rule | Selected / best |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Income protection | JAX | 108.53 [108.08–108.64] | **83.55 [83.31–83.82]** | 83.75 [83.36–83.82] | 1.000 |
+| Income protection | Pallas | unsupported | **16.57 [15.86–16.76]** | 16.45 [15.88–16.68] | 1.007 |
+| Disability | JAX | 67.01 [65.98–79.37] | 48.87 [48.48–52.74] | **48.87 [48.57–49.34]** | 1.000 |
+| Disability | Pallas | unsupported | **11.00 [10.60–19.51]** | 10.96 [10.61–11.43] | 1.003 |
+| 32 trees | JAX | **88.49 [88.37–88.65]** | 144.59 [144.54–147.18] | 145.30 [145.18–152.81] | 1.000 |
+| 32 trees | Pallas | 15.49 [15.08–20.06] | **15.58 [15.26–18.85]** | 15.75 [14.84–26.12] | 1.006 |
+
+Both prepared tree candidates agreed with ordinary execution on both
+batches and engines to within 2e-7 maximum scaled error. Every selection
+met the 1.10 target. Preparing the public tree model on JAX added over
+56 ms. The Pallas ranges overlap. These data support retaining the
+ordinary candidate and keeping dispatch unchanged.
+
+## Keeping pointwise callbacks without cuts
+
+The [compiler suite](../compiler/README.md) exposed unnecessary grid
+evaluation of constant callbacks. The [final run](results-retained.jsonl)
+kept the original pointwise evaluator wherever no cut was selected.
+Same setup and checks as above. Held-out medians [minimum–maximum] in ms.
+
+| Workload | Engine | Ordinary | JAX rule | Pallas rule | Selected / best |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Income protection | JAX | 109.82 [109.67–109.96] | **83.91 [83.72–84.19]** | 84.13 [83.72–84.28] | 1.0000 |
+| Income protection | Pallas | unsupported | **16.93 [16.08–17.12]** | 16.84 [16.26–17.10] | 1.0054 |
+| Disability | JAX | 64.81 [64.65–66.54] | **39.29 [39.15–39.40]** | 39.31 [39.22–39.38] | 1.0000 |
+| Disability | Pallas | unsupported | **10.87 [10.77–11.00]** | 10.88 [10.77–10.98] | 1.0000 |
+| 32 trees | JAX | 88.61 [88.46–88.92] | **87.86 [87.68–88.03]** | 89.18 [89.08–89.53] | 1.0000 |
+| 32 trees | Pallas | 15.68 [15.34–15.73] | **14.77 [14.50–14.91]** | 15.34 [15.19–15.39] | 1.0000 |
+
+All six selections used the JAX placement rule, including the three
+forced Pallas executions. Backend selection was fixed throughout.
+The largest selection penalty was 0.55% rounded up. Both preparations
+of the tree model agreed with ordinary execution to within 2e-7 scaled
+error. The earlier substantial JAX penalty for prepared trees did not
+recur. These measurements do not establish a general winner.

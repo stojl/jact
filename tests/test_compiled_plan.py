@@ -12,7 +12,7 @@ import pytest
 
 import jact
 from jact import cashflows as cf
-from jact.experimental import InputSchema, Shared, compile_plan, pointwise
+from jact.experimental import Exposure, InputSchema, Shared, compile_plan, pointwise
 from tests import product_workload as product
 
 N = 11
@@ -162,7 +162,7 @@ def test_scalar_initial_and_probability_only():
 
 
 def _queries():
-    from jact.experimental import Exposure, Occupancy, Payments, TransitionCount
+    from jact.experimental import Occupancy, Payments, TransitionCount
 
     discount = pointwise(lambda t: jnp.exp(-0.025 * t))
     return dict(
@@ -229,18 +229,21 @@ def test_stream_aggregates_without_policy_results():
         np.asarray(members["claim_share"]),
         np.asarray(members["claim_duration"]),
     )
+
+    queries: dict[str, Any] = _queries()
+    queries["measures"]["active"] = Exposure("active", terminal=True)
     aggregate = compile_plan(
         model,
         _schema(inputs),
         batch_size=7,
         policy_results=False,
         **request,
-        **_queries(),
+        **queries,
     )
     # Outputs of the executable carry no policy axis.
     for leaf in jax.tree.leaves(aggregate._executable.out_info):
         assert 7 not in leaf.shape
-    whole = compile_plan(model, _schema(inputs), batch_size=7, **request, **_queries())
+    whole = compile_plan(model, _schema(inputs), batch_size=7, **request, **queries)
     expected = whole.run(initial, **inputs, rates=product.tables())
     # Uneven chunks; each chunk's last batch is padded and masked.
     out = aggregate.stream(_chunks(*rows, inputs, (5, 4, 2)), rates=product.tables())
@@ -254,9 +257,18 @@ def test_stream_aggregates_without_policy_results():
         )
     for name, value in {**reference.payments, **reference.measures}.items():
         flows = {**sums.payments, **sums.measures}
-        axis = 0 if name in ("pv", "claims") else 1
+        axis = 0 if name in ("pv", "claims", "active") else 1
         _close(flows[name], jax.tree.map(lambda x: x.sum(axis), value))
     _close(out.totals, expected.totals)
+    incidence = sums.ratio("claims", "active", zero=0.0)
+    np.testing.assert_allclose(
+        incidence,
+        reference.measures["claims"].sum() / reference.measures["active"].sum(),
+        rtol=2e-5,
+    )
+    assert not np.isclose(
+        incidence, reference.ratio("claims", "active", zero=0.0).mean()
+    )
     # Per-policy results stream to the host in input order.
     streamed = whole.stream(_chunks(*rows, inputs, (6, 5)), rates=product.tables())
     _close(streamed.result, expected.result)

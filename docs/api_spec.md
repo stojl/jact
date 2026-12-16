@@ -1189,9 +1189,10 @@ duration, and computes them once before the time loop. Policy inputs form
 one row and `Shared` inputs are parameters, so new tables at the same
 shapes reuse a compiled solve. Pointwise derived fields that a function
 reads are computed in the same program, so values shared through them are
-prepared once. Functions that read array-aware fields or `**kwargs`,
-grouped and `exits` intensities, events and array-aware callables are
-evaluated as usual. Sums and products may be regrouped so
+prepared once. Pointwise `groups` and `exits` assignments participate in
+the same program and keep their original vector slots when states are
+pruned. Functions that read array-aware fields or `**kwargs`, events and
+array-aware callables are evaluated as usual. Sums and products may be regrouped so
 that operands with the same dependencies combine first, so results can
 differ from `prepare=False` by rounding; `reassociate=False` keeps the
 written order. Constants are folded exactly in either case. Prepared values are
@@ -1394,6 +1395,24 @@ occupancy query, one array for a single `Occupancy` and a mapping for a
 mapping of them. `payments` and `measures` are separate mappings, so a
 payment total never includes a count or exposure. Payment and measure
 names must be distinct.
+
+`result.ratio(numerator, denominator, *, zero)` divides two named
+ungrouped payments or measures from the same result. Both must be
+terminal or cover identical recording intervals. The result keeps the
+operand shape. Supply a scalar `zero` to return wherever the denominator
+is zero. Those entries have zero derivative with respect to the operands.
+For example, given transition counts named `claims` and exposure named
+`active` on the same schedule, use the following expressions.
+
+```python
+policy_incidence = result.ratio("claims", "active", zero=0.0)
+portfolio_incidence = portfolio.sums.ratio("claims", "active", zero=0.0)
+```
+
+The second expression divides counts summed over all valid policies by
+exposure summed over the same policies, including across streamed chunks.
+It works with `policy_results=False`. Averaging the first expression gives
+each policy equal weight and generally yields a different value.
 
 Occupancy with no `minimum_duration` equals `StateProbability()` from
 `solve`. A payment query equals the corresponding cashflow view: no

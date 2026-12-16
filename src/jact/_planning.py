@@ -194,9 +194,10 @@ class OccupancySnapshot(NamedTuple):
 class OccupancySet(NamedTuple):
     """Occupancy requests sharing a base snapshot interval and one solve.
 
-    The reference scan reduces each request at every base boundary and keeps
-    every ``stride``-th snapshot afterwards. Reverse mode then saves no output
-    buffer in the scan carry. Pallas writes each request on its own schedule.
+    The reference scan stores one history per distinct minimum on the base
+    grid and selects each request's boundaries afterwards. Reverse mode
+    saves no output buffer in the scan carry. Pallas writes each request
+    on its own schedule.
     """
 
     requests: tuple[OccupancySnapshot, ...]
@@ -212,19 +213,21 @@ class OccupancySet(NamedTuple):
 
     def __call__(
         self, state: tuple[StateCarry, ...], step: int | jnp.ndarray = 0
-    ) -> dict[tuple[str, ...], jnp.ndarray]:
+    ) -> dict[int, jnp.ndarray]:
         unrestricted = resolve_callback(StateProbability(), ())
-        values: dict[tuple[str, ...], jnp.ndarray] = {}
+        values: dict[int, jnp.ndarray] = {}
         for request in self.requests:
+            if request.minimum in values:
+                continue
             reducer = self.reducer(request)
-            values[request.path] = (
+            values[request.minimum] = (
                 unrestricted(state) if reducer is None else reducer(state, step)
             )
         return values
 
-    def select(self, history: dict[tuple[str, ...], jnp.ndarray]) -> Any:
+    def select(self, history: dict[int, jnp.ndarray]) -> Any:
         """Keep each request's boundaries, including time zero."""
-        values = {r.path: history[r.path][:: r.stride] for r in self.requests}
+        values = {r.path: history[r.minimum][:: r.stride] for r in self.requests}
         if values.keys() == {()}:
             return values[()]
         return {path[0]: value for path, value in values.items()}

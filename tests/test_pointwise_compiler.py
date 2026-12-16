@@ -1,6 +1,7 @@
 """Private scalar program, sampling and placement regressions."""
 
 from functools import partial
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -576,3 +577,118 @@ def test_regional_cuts_are_exact_at_and_between_thresholds():
         observed = rate.evaluate(context, t, d[:, None], x)[:, 0]
         expected = jax.vmap(lambda u, row: _branches(t, u, row, params))(d, x)
         np.testing.assert_allclose(observed, expected, rtol=2e-6)
+
+
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_nested_duration_splits_in_public_solve(dtype):
+    from jax.experimental import enable_x64
+
+    with enable_x64(dtype == jnp.float64):
+        _check_nested_splits(dtype)
+
+
+def _check_nested_splits(dtype):
+    from jact.experimental import Shared, pointwise, pointwise_solver
+
+    @jax.jit
+    def split(u, table):
+        return table[(u < 1).astype(jnp.int32)]
+
+    @pointwise
+    def rate(t, d, *, scale, table):
+        return scale * split(d, table) + split(2 * d, table)
+
+    model = jact.Model(
+        states=("a", "b", "c"),
+        transitions={
+            ("a", "b"): rate,
+            ("a", "c"): pointwise(lambda t, d: 0.03),
+        },
+    )
+    thresholds = jnp.array([0.5, 1.0], dtype)
+    d = jnp.concatenate(
+        (
+            jnp.nextafter(thresholds, -jnp.inf),
+            thresholds,
+            jnp.nextafter(thresholds, jnp.inf),
+        )
+    )
+    prior = d - 0.125
+    np.testing.assert_array_equal(prior + 0.125, d)
+    space = model.state_space
+    args: dict[str, Any] = dict(
+        initial=space.initial_distribution({"a": {"mass": 1.0, "duration": prior}}),
+        horizon=1,
+        steps_per_unit=4,
+        scale=jnp.ones_like(d),
+        table=Shared(jnp.array([0.1, 0.4], dtype)),
+        cashflows=space.cashflows({"income": jact.cashflows.StateRate({"a": rate})}),
+    )
+    solver = pointwise_solver(model, engine="jax", prepare=True)
+    records = solver.explain(**args).preparation
+    assert any(r["reason"] == "evaluate once per duration region" for r in records)
+    assert any(r["reason"] == "share exact durations within a source" for r in records)
+    actual = solver.solve(**args)
+    expected = pointwise_solver(model, engine="jax").solve(**args)
+    for a, b in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
+        assert a.dtype == dtype
+        np.testing.assert_allclose(a, b, rtol=float(10 * jnp.finfo(dtype).eps))
+
+
+def test_no_cut_keeps_pointwise_evaluation():
+    from jact.experimental import pointwise, pointwise_solver
+
+    model = jact.Model(
+        states=("a", "b"),
+        transitions={
+            ("a", "b"): pointwise(lambda t, d, *, x: 0.1 * jnp.sin((x + t) * d) ** 2),
+            ("b", "a"): pointwise(lambda t, d: 0.2),
+        },
+    )
+    decision = pointwise_solver(model, engine="jax", prepare=True).explain(
+        initial="a", horizon=1, steps_per_unit=4, x=jnp.ones(3)
+    )
+    assert decision.preparation == ()
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("assignment", ["groups", "exits"])
+def test_automatic_group_preparation(engine, assignment):
+    from jact.experimental import Shared, pointwise, pointwise_solver
+
+    @pointwise
+    def hazards(t, d, *, risk, weights):
+        z = jnp.dot(risk, weights)
+        values = [0.02 * jnp.exp(z + 0.01 * t), 0.01 * jnp.exp(z - 0.1 * d)]
+        if assignment == "groups":
+            values.insert(0, 0.03 + t)
+        return jnp.stack(values)
+
+    edges = [("a", "b"), ("a", "c")]
+    if assignment == "groups":
+        # The unreachable source occupies slot zero in the full model.
+        edges.insert(0, ("x", "c"))
+        model = jact.StateSpace(states=("a", "b", "c", "x"), transitions=edges).build(
+            groups={hazards: edges}
+        )
+    else:
+        model = jact.StateSpace(states=("a", "b", "c"), transitions=edges).build(
+            exits={"a": hazards}
+        )
+    x = jnp.arange(10, dtype=jnp.float32).reshape(5, 2) / 10
+    w = jnp.array([0.1, 0.2], x.dtype)
+    args: dict[str, Any] = dict(
+        initial="a", horizon=2, steps_per_unit=4, initial_duration=x[:, 0], risk=x
+    )
+    solver = pointwise_solver(model, engine=engine, prepare=True)
+    records = solver.explain(**args, weights=Shared(w)).preparation
+    assert any(
+        set(r["consumers"]) == {"intensity 0 1", "intensity 0 2"} for r in records
+    )
+    exe = jax.jit(lambda w: solver.solve(**args, weights=Shared(w))).lower(w).compile()
+    for weights in (w, -w):
+        expected = model.solve(**args, weights=Shared(weights))
+        for a, b in zip(
+            jax.tree.leaves(exe(weights)), jax.tree.leaves(expected), strict=True
+        ):
+            np.testing.assert_allclose(a, b, rtol=2e-5, atol=2e-6)

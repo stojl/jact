@@ -146,11 +146,18 @@ def regions(program: Any, inputs: list[Any]) -> dict[Any, Any]:
     any other nested program is continuous if an operand depends on the
     axis. Thresholds are atoms of ``program``.
     """
-    state: dict[Any, Any] = dict(zip(program.invars, inputs, strict=True))
-    state.update(dict.fromkeys(program.constvars))
     axis_vars = {
         v for v, s in zip(program.invars, inputs, strict=True) if s is CONTINUOUS
     }
+
+    return _regions(program, inputs, axis_vars)
+
+
+def _regions(program: Any, inputs: list[Any], axis_vars: set[Any]) -> dict[Any, Any]:
+    # Only direct bindings preserve the coordinate. A continuous expression
+    # passed to a call need not cross a threshold at the same axis value.
+    state: dict[Any, Any] = dict(zip(program.invars, inputs, strict=True))
+    state.update(dict.fromkeys(program.constvars))
 
     def on_axis(x: Any) -> bool:
         return isinstance(x, core.Var) and x in axis_vars
@@ -163,8 +170,8 @@ def regions(program: Any, inputs: list[Any]) -> dict[Any, Any]:
         body = _body(eq)
         if eq.primitive.name in COMPARISONS and len(eq.invars) == 2:
             x, y = eq.invars
-            if x is y:  # A NaN test: constant wherever the value is not NaN.
-                out = frozenset() if args[0] is CONTINUOUS else args[0]
+            if x is y and on_axis(x):  # The sampled axis is never NaN.
+                out = frozenset()
             elif (on_axis(x) and args[1] is None) or (on_axis(y) and args[0] is None):
                 out = frozenset((_atom(y if on_axis(x) else x),))
             elif CONTINUOUS in args:
@@ -174,7 +181,9 @@ def regions(program: Any, inputs: list[Any]) -> dict[Any, Any]:
                 out = frozenset().union(*found) if found else None
             outs = [out]
         elif body is not None and len(body.invars) == len(args):
-            inner = regions(body, args)
+            mapping = dict(zip(body.invars, eq.invars, strict=True))
+            direct = {v for v, arg in mapping.items() if on_axis(arg)}
+            inner = _regions(body, args, direct)
             outs = []
             for v in body.outvars:
                 value = inner.get(v) if isinstance(v, core.Var) else None
@@ -182,8 +191,9 @@ def regions(program: Any, inputs: list[Any]) -> dict[Any, Any]:
                     # Name thresholds in this program: a body input maps to
                     # its operand; atoms from outside stay; a value computed
                     # inside the body cannot be named here.
-                    mapping = dict(zip(body.invars, eq.invars, strict=True))
-                    inside = {o for e in body.eqns for o in e.outvars}
+                    inside = set(body.constvars) | {
+                        o for e in body.eqns for o in e.outvars
+                    }
                     if any(a in inside for a in value if not isinstance(a, Constant)):
                         value = CONTINUOUS
                     else:
@@ -214,7 +224,7 @@ class Annotation:
     ``heavy`` marks a call or contraction, or a grouped sum of heavy terms;
     ``lookup`` a time- or duration-dependent value that reads a table or
     reduces. ``contexts`` are the sampling contexts of its consumers. A
-    ``candidate`` can be cut out of the loop: a scalar floating-point value
+    ``candidate`` can be cut out of the loop: a floating-point value
     with one producer output that some output needs but is not one itself.
     """
 
@@ -295,7 +305,7 @@ def analyze(
         )
 
     contexts = contexts or {}
-    finals = set(outputs.values())
+    finals = {v for v in outputs.values() if isinstance(v, core.Var)}
     by_axis = {}
     for i, name in ((0, "time"), (1, "duration")):
         start: list[Any] = [None] * len(program.invars)
@@ -353,8 +363,7 @@ def analyze(
                         if isinstance(found := axis_state.get(v), frozenset)
                     },
                     candidate=(
-                        not v.aval.shape
-                        and v not in finals
+                        v not in finals
                         and bool(readers)
                         and v.aval.dtype in (jnp.float32, jnp.float64)
                         # Splitting one result of a multi-result instruction

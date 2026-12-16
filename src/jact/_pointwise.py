@@ -12,7 +12,15 @@ from jax.extend import core
 from ._analysis import Analysis, Constant, analyze, dependencies
 from ._local import Pointwise
 from ._physical import place
-from ._rewrite import REASSOCIATE, STRICT, fold_constants, group_associative, intern
+from ._rewrite import (
+    REASSOCIATE,
+    STRICT,
+    fold_constants,
+    group_associative,
+    intern,
+    open_jit,
+    simplify_layout,
+)
 from ._sampling import Context, GridSamples
 
 
@@ -161,7 +169,7 @@ class Expressions:
     policy: int = 1
 
     @classmethod
-    def trace(cls, callbacks, x, tables, group=True, numerics=None):
+    def trace(cls, callbacks, x, tables, group=True, numerics=None, *, dtype=None):
         """Trace callbacks on one policy row of ``x``, an array or a PyTree.
 
         ``numerics`` is the floating-point policy for rewrites; by default
@@ -171,7 +179,7 @@ class Expressions:
             numerics = REASSOCIATE if group else STRICT
         row = jax.tree.map(lambda a: a[0], x)
         policy = len(jax.tree.leaves(row))
-        scalar = jax.ShapeDtypeStruct((), jax.tree.leaves(x)[0].dtype)
+        scalar = jax.ShapeDtypeStruct((), dtype or jax.tree.leaves(x)[0].dtype)
 
         labels = [
             name
@@ -196,7 +204,7 @@ class Expressions:
         closed = jax.make_jaxpr(together)(scalar, scalar, row, tables)
         if closed.jaxpr.effects:
             raise ValueError("Only pure pointwise expressions can be shared.")
-        program = fold_constants(intern(closed.jaxpr))
+        program = fold_constants(intern(simplify_layout(closed.jaxpr)))
         grouped = {}
         if numerics.reassociate:
             program, grouped = group_associative(program, lambda i: _axis(i, policy))
@@ -222,6 +230,97 @@ class Expressions:
         return cls(
             program, constants, dict(pairs), deps, consumers, grouped or {}, policy
         )
+
+    def open_call(self, index):
+        """Reanalyze after exposing the intermediates of one nested call."""
+        return self.analyze(
+            open_jit(self.program, index),
+            self.outputs,
+            self.constants,
+            policy=self.policy,
+        )
+
+    def split_policy(self, label, cut):
+        """Return a batch preparation and scalar residual with augmented rows.
+
+        The caller passes the augmented rows to the solve as policy inputs.
+        Preparation stays inside the differentiated function, outside the scan.
+        """
+        a = self.analysis()[cut]
+        if not a.candidate or label not in a.consumers or a.dependencies != {"policy"}:
+            raise ValueError("Expected a policy-only intermediate for this output.")
+        project = self.project(cut)
+        residual = self.project(self.outputs[label], (cut,))
+        t, d = (jnp.zeros((), v.aval.dtype) for v in self.program.invars[:2])
+
+        def prepare(x, tables):
+            def row_value(row):
+                return project(t, d, *jax.tree.leaves(row), *jax.tree.leaves(tables))
+
+            return x, jax.vmap(row_value)(x)
+
+        def evaluate(t, d, augmented, tables):
+            row, value = augmented
+            return residual(
+                t, d, *jax.tree.leaves(row), *jax.tree.leaves(tables), value
+            )
+
+        return prepare, evaluate
+
+    def at_step(self, label, *, cut=None, block=0):
+        """Build a JAX evaluator for one clock with an optional local cut.
+
+        Durations have shape (1, cells) on the shared grid or (rows, cells)
+        for exact points. A cut with no duration dependence is computed once
+        per row or step. A grid-only cut is shared across policy tiles.
+        Joint intermediates live for at most one policy tile at this step.
+        With no cut the whole expression is recomputed in each cell.
+        """
+        if block < 0:
+            raise ValueError("Block size must be nonnegative.")
+        output = self.outputs[label]
+        cuts = () if cut is None else (cut,)
+        residual = self.project(output, cuts)
+        axes = frozenset()
+        if cut is not None:
+            annotation = self.analysis()[cut]
+            if not annotation.candidate or label not in annotation.consumers:
+                raise ValueError("Expected an intermediate used by this output.")
+            axes = annotation.dependencies
+        prepare = self.project(cut) if cut is not None else None
+        cells = "duration" in axes
+
+        def evaluate(t, d, x, tables):
+            params = jax.tree.leaves(tables)
+            shared = d.shape[0] == 1
+            varying = "policy" in axes or (cells and not shared)
+
+            def build(row, ds):
+                if prepare is None:
+                    return ()
+
+                operands = (*jax.tree.leaves(row), *params)
+                if cells:
+                    mapped = jax.vmap(prepare, (None, 0, *([None] * len(operands))))
+                    return (mapped(t, ds, *operands),)
+                return (prepare(t, ds[0], *operands),)
+
+            common = () if varying else build(jax.tree.map(lambda a: a[0], x), d[0])
+
+            def policy(args):
+                row, durations = args
+                ds = d[0] if shared else durations
+                values = build(row, ds) if varying else common
+
+                def run(u, *values):
+                    return residual(t, u, *jax.tree.leaves(row), *params, *values)
+
+                value_axes = (0 if cells else None,) * len(values)
+                return jax.vmap(run, (0, *value_axes))(ds, *values)
+
+            return policies(policy, (x, None if shared else d), block)
+
+        return evaluate
 
     def slice(self, output, cuts=()):
         """Extract an unchanged Jaxpr slice, making prepared values explicit inputs."""
@@ -312,7 +411,7 @@ def compile_rates(
     if block < 0:
         raise ValueError("Block size must be nonnegative.")
     try:
-        ir = Expressions.trace(callbacks, x, tables, group, numerics)
+        ir = Expressions.trace(callbacks, x, tables, group, numerics, dtype=times.dtype)
     except ValueError as exc:
         if diagnostics is not None:
             diagnostics.append(
@@ -453,12 +552,12 @@ def compile_rates(
                     key = frozenset(thresholds)
                     if key not in breaks:
                         found = [
-                            jnp.asarray(a.value, x.dtype)
+                            jnp.asarray(a.value, times.dtype)
                             if isinstance(a, Constant)
                             else ir.project(a)(None, None, *blank, *params)
                             for a in thresholds
                         ]
-                        breaks[key] = jnp.sort(jnp.stack(found).astype(x.dtype))
+                        breaks[key] = jnp.sort(jnp.stack(found).astype(times.dtype))
                     b = breaks[key]
 
                     def table(b=b):
@@ -478,7 +577,7 @@ def compile_rates(
                         ("fixed", grid.context.limit),
                         lambda: durations(
                             grid.context.clamp(
-                                jnp.array([0.5 / frequency, 0.0], dtype=x.dtype)
+                                jnp.array([0.5 / frequency, 0.0], dtype=times.dtype)
                             )
                         ),
                     )
@@ -553,6 +652,22 @@ def _private(fn: Pointwise, fields=None):
     return call
 
 
+def _group_outputs(fn, fields, slots):
+    """Trace a grouped intensity once, retaining original slots after reduction."""
+    call = _private(fn, fields)
+
+    def evaluate(t, d, row, tables):
+        values = jnp.asarray(call(t, d, row, tables))
+        if values.ndim != 1:
+            raise ValueError(
+                "Grouped intensity must return a vector with one entry per transition "
+                f"for one policy and cell, got shape {values.shape}."
+            )
+        return tuple(slot.select(values) for slot in slots)
+
+    return evaluate
+
+
 def prepare_plan(plan, inputs, engine=None, diagnostics=None, numerics=REASSOCIATE):
     """Prepare a model's pointwise intensities and payments in one graph.
 
@@ -560,9 +675,9 @@ def prepare_plan(plan, inputs, engine=None, diagnostics=None, numerics=REASSOCIA
     core that reads only solve inputs is traced into a single program, with
     the policy inputs as one row and the shared inputs as parameters. The
     placement layer then decides what to prepare, and each function is
-    replaced by its prepared rate. Functions reading derived fields, grouped
-    and ``exits`` intensities, events and array-aware callables keep their
-    ordinary evaluation. Runs inside the traced solve, so prepared values
+    replaced by its prepared rate. Eligible groups and exits retain their original
+    output slots. Pointwise fields are traced inline. Events and array-aware
+    callables keep their ordinary evaluation. Prepared values
     are runtime operands: new tables at fixed shapes reuse the executable.
     ``numerics`` is the floating-point policy for the program's rewrites.
     """
@@ -575,6 +690,7 @@ def prepare_plan(plan, inputs, engine=None, diagnostics=None, numerics=REASSOCIA
         TransitionPayment,
     )
     from ._sampling import SamplingPlan
+    from .model import _GroupedSlice
 
     batch = inputs.batch_size
     policy, shared = {}, {}
@@ -631,13 +747,21 @@ def prepare_plan(plan, inputs, engine=None, diagnostics=None, numerics=REASSOCIA
 
     callbacks, domains, eligible_fns = {}, {}, []
     matrix = plan.reduced.solver_matrix
+    groups = {}
     for i, row in enumerate(matrix):
         for j, fn in enumerate(row):
-            if eligible(fn):
-                label = f"intensity {i} {j}"
+            label = f"intensity {i} {j}"
+            if isinstance(fn, _GroupedSlice) and eligible(fn.group):
+                groups.setdefault(fn.group, {})[label] = fn
+            elif eligible(fn):
                 callbacks[label] = _private(fn, fields)
                 eligible_fns.append(fn)
-                domains[label] = Domain(sampling.intensity, i, prior(i))
+            else:
+                continue
+            domains[label] = Domain(sampling.intensity, i, prior(i))
+    for group, slots in groups.items():
+        callbacks[tuple(slots)] = _group_outputs(group, fields, tuple(slots.values()))
+        eligible_fns.append(group)
     for spec in plan.components:
         if not isinstance(spec, (StateRateSpec, TransitionLumpSpec)):
             continue
@@ -674,6 +798,11 @@ def prepare_plan(plan, inputs, engine=None, diagnostics=None, numerics=REASSOCIA
         engine=engine,
         numerics=numerics,
     )
+    # Without a cut, retain the original pointwise evaluator. In particular,
+    # constant rates must keep singleton policy and duration axes.
+    rates = {label: rate for label, rate in rates.items() if rate.factors}
+    if not rates:
+        return plan
     names = tuple(policy)
     for rate in rates.values():
         rate.inputs = names

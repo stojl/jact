@@ -56,6 +56,69 @@ def _key(atom: Any) -> Any:
     return atom
 
 
+def simplify_layout(program: Any) -> Any:
+    """Compose static broadcasts and recover individual stacked scalars.
+
+    A scalar selected from a stack must not inherit the dependencies of
+    its siblings. Track only unsharded scalar broadcasts, length-one slices
+    and the matching squeeze. Preserve conversions and all arithmetic.
+    """
+    aliases: dict[Any, Any] = {}
+    broadcasts: dict[Any, Any] = {}
+    stacks: dict[Any, tuple[Any, ...]] = {}
+    body = []
+
+    def resolve(x: Any) -> Any:
+        return aliases.get(x, x) if isinstance(x, core.Var) else x
+
+    for eq in program.eqns:
+        args = [resolve(x) for x in eq.invars]
+        eq = eq.replace(invars=args)
+        name = eq.primitive.name
+        if not args or not isinstance(args[0], core.Var) or len(eq.outvars) != 1:
+            body.append(eq)
+            continue
+        x, out = args[0], eq.outvars[0]
+        if (
+            name == "broadcast_in_dim"
+            and len(args) == 1
+            and eq.params.get("sharding") is None
+        ):
+            if x in broadcasts:
+                source = broadcasts[x]
+                dims = eq.params["broadcast_dimensions"]
+                composed = tuple(dims[i] for i in source.params["broadcast_dimensions"])
+                eq = eq.replace(
+                    invars=source.invars,
+                    params={**eq.params, "broadcast_dimensions": composed},
+                )
+            broadcasts[out] = eq
+            if out.aval.shape == (1,) and eq.invars[0].aval.shape == ():
+                stacks[out] = (eq.invars[0],)
+        elif name == "concatenate" and all(
+            isinstance(v, core.Var) and v in stacks for v in args
+        ):
+            stacks[out] = tuple(s for v in args for s in stacks[v])
+        elif name == "slice" and x in stacks and out.aval.shape == (1,):
+            stacks[out] = (stacks[x][eq.params["start_indices"][0]],)
+        elif name == "squeeze" and x in stacks and out.aval.shape == ():
+            scalar = stacks[x][0]
+            if scalar.aval == out.aval:
+                aliases[out] = scalar
+                continue
+        body.append(eq)
+    outputs = list(map(resolve, program.outvars))
+    if aliases:
+        live = {x for x in outputs if isinstance(x, core.Var)}
+        kept = []
+        for eq in reversed(body):
+            if eq.effects or live.intersection(eq.outvars):
+                kept.append(eq)
+                live.update(operands(eq))
+        body = kept[::-1]
+    return program.replace(eqns=body, outvars=outputs)
+
+
 def intern(program: Any) -> Any:
     """Merge pure equations with equal primitive, operands and parameters."""
     aliases: dict[Any, Any] = {}
@@ -243,3 +306,46 @@ def _group(
     flush()
     assert not pending_eqns
     return program.replace(eqns=eqns), grouped
+
+
+def open_jit(program: Any, index: int) -> Any:
+    """Expose one ordinary jit body for local cuts, preserving other calls.
+
+    Fresh variables are essential when the same body is invoked twice.
+    Keep calls with constants, effects or explicit execution constraints
+    opaque. The caller must analyze the resulting graph again.
+    """
+    call = program.eqns[index]
+    p = call.params
+    if call.primitive.name not in ("jit", "pjit"):
+        raise ValueError("Only ordinary jit calls can be opened.")
+    body = p["jaxpr"].jaxpr
+    if (
+        call.effects
+        or body.constvars
+        or any(p.get("donated_invars", ()))
+        or p.get("compiler_options_kvs")
+        or any(
+            x is not None for k in ("in_layouts", "out_layouts") for x in p.get(k, ())
+        )
+        or any(
+            isinstance(x, jax.sharding.Sharding)
+            for k in ("in_shardings", "out_shardings")
+            for x in p.get(k, ())
+        )
+    ):
+        raise ValueError("Cannot open a constrained or closed-over jit call.")
+    names = dict(zip(body.invars, call.invars, strict=True))
+
+    def resolve(x):
+        return names.get(x, x) if isinstance(x, core.Var) else x
+
+    eqns = list(program.eqns[:index])
+    for eq in body.eqns:
+        fresh = [core.Var(v.aval) for v in eq.outvars]
+        eqns.append(eq.replace(invars=list(map(resolve, eq.invars)), outvars=fresh))
+        names.update(zip(eq.outvars, fresh, strict=True))
+    names = dict(zip(call.outvars, map(resolve, body.outvars), strict=True))
+    for eq in program.eqns[index + 1 :]:
+        eqns.append(eq.replace(invars=list(map(resolve, eq.invars))))
+    return program.replace(eqns=eqns, outvars=list(map(resolve, program.outvars)))
