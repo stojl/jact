@@ -1,6 +1,6 @@
 # Jact development roadmap
 
-**15 December 2026 · Baseline `0af6ff5` on `perf/gpu-solver-throughput`**
+**16 December 2026 · Baseline `0af6ff5` on `perf/gpu-solver-throughput`**
 
 This roadmap follows the three phases of the [compiler architecture](jact_compiler_architecture.md#12-development-roadmap).
 Phase 1 is closed with the limitations listed below. Phase 2 is the active
@@ -9,13 +9,18 @@ Phase 1 execution path. The remaining Phase 3 milestones follow Phase 2,
 except for the minimal compiled plan, which starts as soon as Phase 2
 defines an input schema.
 
+Two detailed plans continue this roadmap: the [compiler implementation
+plan](jact_compiler_implementation_plan.md) (milestones M0–M7) and the
+[query migration roadmap](jact_query_migration_roadmap.md) (Q0–Q7).
+[Next steps](#next-steps) fixes their combined order.
+
 ## Status
 
 | Phase | Status |
 | --- | --- |
 | 1. Complete the Triton implementation | Closed with limitations |
 | 2. Pointwise mathematical formulations | **Implemented, opt-in** in `jact.experimental`; one open performance gap |
-| 3. Jact compiler | C1–C6 private; C7 public in `jact.experimental`; C8 adds field pruning and byte checks; C9 tree measurements done, cost model not started; C10 minimal plan and streaming done, prepared-value cache not started |
+| 3. Jact compiler | C1–C6 private; C7 public in `jact.experimental`; C8 adds field pruning and byte checks; C9 tree measurements done, cost model not started; C10 minimal plan and fixed-size batching done, bounded streaming next, prepared-value cache not started |
 
 Progress notes below each section record what was done on 15 December
 2026 after `c63b973`.
@@ -314,9 +319,11 @@ Stream large portfolios through a session and keep shared data resident
 on the device. Combine sufficient statistics across batches before any
 nonlinear result.
 
-**Progress.** The compiled plan streams batches through one executable,
+**Progress.** The compiled plan runs batches through one executable,
 transfers inputs once per run and sums terminal totals before any
-nonlinear result. A cache of prepared values keyed on parameter identity
+nonlinear result. This is batching, not bounded streaming: `run` moves
+the whole input tree to the device and concatenates every per-policy
+result, so device memory grows with the portfolio (next step 4). A cache of prepared values keyed on parameter identity
 is not built: none of the current workloads has an expensive
 parameter-only expression, and XLA already hoists loop invariants within
 a batch. Build it with the first workload that needs it, for example a
@@ -324,52 +331,87 @@ table derived from fitted parameters.
 
 ## Next steps
 
-Agreed on 15 December 2026 after `1191cda`, in priority order.
+Agreed on 16 December 2026 at `b7467a3`. The previous next steps are
+closed: the ordinary-JAX gap is attributed (Phase 2 step 7), grouping by
+dependency and prepared float64 trees on Pallas are done (3.4 and Phase 1
+limitations), and the XLA CPU crash was dropped after two clean runs.
+The detailed steps and gates are in the [compiler implementation
+plan](jact_compiler_implementation_plan.md) and the [query migration
+roadmap](jact_query_migration_roadmap.md); this section fixes their order.
 
-1. **Close the Phase 2 ordinary-JAX gap.** Pointwise interpolating models
-   are 2–5% slower than hand-broadcast ones on ordinary JAX (100.50 against
-   97.38 ms for disability at 8,192 policies). Profile both forms on the
-   GPU kernel by kernel; HLO operation counts did not explain it. Try
-   cheaper execution-axis bookkeeping in [`_local.apply`](../../src/jact/_local.py)
-   and cache its per-call-site dependency trace, which also accounts for
-   up to 25% longer compilation.
-2. **Group by dependency in the compiler (3.4).** Cut once at the sum of
-   all trees with the same dependency set, so prepared storage scales with
-   dependency classes rather than trees, and keep trees in the loop on
-   JAX. Rerun the scale and tree comparisons, then report placement
-   decisions and bytes through `explain`. Widen automatic dispatch only
-   where the measurements support it.
-3. **Fix prepared float64 trees on Pallas.** Triton lowering mixes `f64`
-   and `f32` blocks for eight trees, or two trees with payments; it fails
-   at `0af6ff5` too. Remove the expected failures in
-   [the equivalence tests](../../tests/test_pointwise_equivalence.py) and
-   the float64 skip in the [interface benchmark](../../benchmarks/benchmark_pointwise.py).
-4. **Find the XLA CPU crash.** The full CPU suite in one process
-   segfaulted twice in XLA's CPU compiler (in
-   `test_recurrent_count_is_not_first_exit_probability`, which passes
-   alone). `pytest -n 4` avoids it. Not reproduced after `8460b50`: two
-   full single-process CPU runs passed (616 tests each, about 6.5 min).
-   Dropped; keep `-n 4` and revisit only if it recurs, with
-   `python -X faulthandler` to capture the native stack.
+**Decision.** Queries replace the old-style output requests: built-in
+`probability` reducers and `cashflow_views`. The legacy surfaces keep
+working through adapters until the replacement meets its gates, and are
+then retired through Q7. Custom reducers need a supported route before
+their public name goes.
 
-5. **Make the test suites cheaper.** Verification is too slow for the
-   edit loop: the CPU suite takes about 2.2 min on four workers and 6.5
-   min in one process (785 tests), and the two GPU lists take another
-   3.5 min. Most cost is XLA compilation of full 30-year, 360-step solves,
-   repeated per parameter combination. Measure per-test durations once
-   (`--durations`), then shorten horizons and grids where a test checks
-   structure rather than long-run numerics, share compiled solves through
-   module-scoped fixtures, trim redundant parametrizations, and mark the
-   long equivalence and benchmark-derived workloads `slow` so a fast
-   default subset runs in under 30 s. Keep the full lists for commits.
+**Milestone names.** Q1 is the canonical form of C7. M4.1 and Q5 are the
+same work and complete C10's compiled plan. M1 continues C8 and C9; M3 is
+C9's cost model.
 
-Deferred: validating a model calibrated to real product data (no data
+Runtime work comes first.
+
+1. **Fast test loop (M0, Q0 test split).** Verification is too slow for
+   the edit loop: the CPU suite takes about 2.2 min on four workers and
+   6.5 min in one process (785 tests), and the two GPU lists another 3.5
+   min, mostly XLA compilation of full 30-year, 360-step solves. Measure
+   `--durations` once, shorten horizons where a test checks structure
+   rather than long-run numerics, share compiled solves through
+   module-scoped fixtures, trim redundant parametrizations and mark long
+   workloads `slow`, so a fast CPU subset runs in under 30 s. Keep the
+   full lists, the 864 schemas and CUDA-required checks for commits.
+2. **Canonical query IR (Q1).** Introduce the smallest typed IR that
+   covers the current `Occupancy`, `Payments`, `Exposure` and
+   `TransitionCount`, then route one legacy reducer (`StateProbability`)
+   and one legacy view (`Raw` or `Total`) through it with their existing
+   result adapters. It shares modules with M1.1 (`_planning.py`,
+   `_queries.py`, `_cashflow_ir.py`), so it comes first and M1.1 builds
+   on it rather than adding a second representation.
+3. **Queries in compiled plans (M4.1, Q5).** `compile_plan` takes only
+   legacy outputs. Bind the canonical query, keep fixed-shape reuse,
+   valid padding and explicit masks, and show table and coefficient
+   updates on the same executable.
+4. **Aggregate-only streaming (M4.2, Q5).** `run` moves the whole input
+   tree to the device and concatenates every per-policy result. Accept an
+   iterator of host batches, keep shared inputs resident, combine sums
+   without retaining per-policy results, and show that peak device memory
+   does not change between two portfolio sizes 10× apart at a fixed batch
+   size. Gate: Experiment C, one million policies through one executable
+   with portfolio present value and aggregate occupancy, compilation,
+   transfer, compute and aggregation reported separately. Ratios of
+   portfolio sums (Q4) follow once the sums exist.
+5. **Legacy coverage (Q2).** Lower the commonly used outputs first:
+   `StateProbability`, `Raw`, `Group`, `Total`, `ByState`, `ByKind`,
+   terminal views and view weights. The diagnostic outputs (`Density`,
+   `DensityProbability`, `PointMass`, `MarginalComponents`, `Tail`,
+   `Full`) need canonical lowering or a supported route before Q7 removes
+   the legacy names, but do not block steps 3 and 4.
+
+Compiler evidence follows, and step 6 can run alongside steps 2–5 because
+it is mostly CPU work.
+
+6. **Independently fitted ensemble (M1.3, Experiment A).** Every tree
+   result so far repeats one fitted eight-tree topology with scaled
+   leaves. Fit 80 shallow trees with policy-only, age, duration and joint
+   features, plus a GAM-like control, and validate predictions and
+   valuations against the source models. Use it as the Experiment C
+   workload once it exists.
+7. **Joint-tree sub-branches (M3.1).** Compare recomputing the
+   duration-only branches of joint trees with loading them prepared
+   (106 of 118 MB at 32 trees), on the new fixture.
+8. **Persistent kernel limits (M2), narrowed.** On one GPU with serial
+   timings, sweep recurrent states, steps and trees on the new fixture
+   first. Warps, predictor width and cashflow components come later.
+
+Deferred: the payment-definition redesign (Q3; its working name collides
+with the experimental `Payments` query and it blocks none of the steps
+above); composition beyond linear sums (Q4) and query-driven optimization
+(Q6) until step 4 is done; CPU planning (M5), Mosaic and multi-GPU (M6),
+new query algorithms (M7); a prepared-value cache keyed on parameter
+identity; promoting `jact.experimental` names to the stable surface (a
+release decision); and a model calibrated to real product data (no data
 is available; the [income protection model](../../tests/product_workload.py)
-has a real product's structure with illustrative parameters); promoting
-`jact.experimental` names to the stable surface (a
-release decision); the remaining Phase 3 items (a prepared-value cache
-keyed on parameter identity, composed and nonlinear queries, pruning
-unobserved states); and multi-GPU validation, which needs hardware.
+has a real product's structure with illustrative parameters).
 
 ## Parallel and deferred tracks
 
