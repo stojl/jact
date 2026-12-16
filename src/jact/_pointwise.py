@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, TypeGuard
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 from jax.extend import core
 
+from ._analysis import Analysis, Constant, analyze, dependencies
 from ._local import Pointwise
+from ._physical import place
+from ._rewrite import REASSOCIATE, STRICT, fold_constants, group_associative, intern
 from ._sampling import Context, GridSamples
 
 
@@ -38,14 +40,33 @@ class Domain:
 
 @dataclass(eq=False)
 class Factor:
+    """Prepared values of one cut.
+
+    A ``duration`` cut stores grid values, exact-point values per policy and
+    step, and fixed same-step durations. A ``regions`` cut is constant
+    between duration thresholds: ``regions`` holds the sorted thresholds,
+    the value in each of the K + 1 intervals and the value at each
+    threshold, replacing the per-policy point array.
+    """
+
     kind: str
     values: Any
     points: Any = None
     fixed: Any = None
+    regions: tuple[Any, Any, Any] | None = None
 
     @property
     def arrays(self):
-        return tuple(v for v in (self.values, self.points, self.fixed) if v is not None)
+        found = (self.values, self.points, *(self.regions or ()), self.fixed)
+        return tuple(v for v in found if v is not None)
+
+
+def region_value(regions, d):
+    """The value of a regional cut at durations ``d``: count thresholds below."""
+    breaks, below, at = regions
+    less = jnp.sum(breaks < d[..., None], axis=-1)
+    equal = jnp.sum(breaks <= d[..., None], axis=-1) > less
+    return jnp.where(equal, at[jnp.minimum(less, len(breaks) - 1)], below[less])
 
 
 @dataclass(eq=False)
@@ -56,6 +77,15 @@ class PreparedRate:
     domain: Domain
     # Placement records for this rate's prepared values and loop residual.
     placement: tuple[dict, ...] = ()
+    # Policy inputs the residual reads as one row; None is the private
+    # single ``features`` array.
+    inputs: tuple[str, ...] | None = None
+
+    def row(self, values):
+        """The policy inputs this rate reads, from the solve's input values."""
+        if self.inputs is None:
+            return values["features"]
+        return {name: values[name] for name in self.inputs}
 
     @property
     def operands(self):
@@ -80,9 +110,11 @@ class PreparedRate:
         values = []
         axes = []
         for f in self.factors:
-            if f.kind == "duration":
+            if f.kind in ("duration", "regions"):
                 if context.kind == "grid":
                     values.append(f.values)
+                elif context.kind == "point" and f.regions is not None:
+                    values.append(region_value(f.regions, context.clamp(d)))
                 elif context.kind == "point":
                     values.append(f.points[:, i, None])
                 else:
@@ -108,174 +140,13 @@ class PreparedRate:
         return self.evaluate(context, t, d, features)
 
 
-def _key(atom):
-    if isinstance(atom, core.Literal):
-        return atom.aval, np.asarray(atom.val).tobytes()
-    return atom
-
-
-def _canonical(program):
-    """Intern pure equations by operand identity, typed literals and static params."""
-    aliases = {}
-    seen = {}
-    body = []
-
-    def resolve(x):
-        return aliases.get(x, x) if isinstance(x, core.Var) else x
-
-    for eq in program.eqns:
-        args = [resolve(x) for x in eq.invars]
-        key = (eq.primitive, tuple(map(_key, args)), tuple(sorted(eq.params.items())))
-        try:
-            outputs = seen.setdefault(key, eq.outvars)
-        except TypeError:  # Opaque unhashable parameters cannot prove equality.
-            outputs = eq.outvars
-        if outputs is eq.outvars:
-            body.append(eq.replace(invars=args))
-        else:
-            aliases.update(zip(eq.outvars, outputs, strict=True))
-    return program.replace(eqns=body, outvars=list(map(resolve, program.outvars)))
-
-
 def _vars(eq):
     return [v for v in eq.invars if isinstance(v, core.Var)]
 
 
-AXES = frozenset((0, 1, 2))  # time, duration and policy row
-
-
-def _group_sums(program):
-    """Add the terms of each scalar sum that share their dependencies first.
-
-    A sum of fitted trees mixes terms that read only the policy, only the
-    duration, or attained age. Reassociating it into one partial sum per
-    dependency class gives placement a single expression to prepare per
-    class instead of one per tree. Returns the rewritten program and the
-    class sums with their terms. Rounding can differ from the written order.
-    """
-    deps = {v: frozenset((i,)) for i, v in enumerate(program.invars)}
-    deps.update(dict.fromkeys(program.constvars, frozenset()))
-    uses: dict[Any, int] = {}
-    for eq in program.eqns:
-        deps.update(
-            dict.fromkeys(eq.outvars, frozenset().union(*(deps[v] for v in _vars(eq))))
-        )
-        for v in _vars(eq):
-            uses[v] = uses.get(v, 0) + 1
-    for v in program.outvars:
-        if isinstance(v, core.Var):
-            uses[v] = uses.get(v, 0) + 1
-
-    def is_sum(eq):
-        return (
-            eq.primitive.name == "add"
-            and len(eq.outvars) == 1
-            and not eq.outvars[0].aval.shape
-            and len(eq.invars) == 2
-        )
-
-    sums = {eq.outvars[0]: eq for eq in program.eqns if is_sum(eq)}
-    interior = {
-        v for eq in sums.values() for v in _vars(eq) if v in sums and uses.get(v) == 1
-    }
-
-    def terms(eq):
-        found = []
-        for x in eq.invars:
-            if isinstance(x, core.Var) and x in interior:
-                found.extend(terms(sums[x]))
-            else:
-                found.append(x)
-        return found
-
-    def key(x):
-        return deps[x] & AXES if isinstance(x, core.Var) else frozenset()
-
-    grouped = {}
-    removed = set()
-    replacements = {}
-    for root, eq in sums.items():
-        if root in interior:
-            continue
-        parts = terms(eq)
-        classes: dict[frozenset, list] = {}
-        for x in parts:
-            classes.setdefault(key(x), []).append(x)
-        if len(classes) == 1:
-            grouped[root] = tuple(parts)
-            continue
-        if all(len(c) == 1 for c in classes.values()):
-            continue
-        body = []
-
-        def add(a, b, out=None):
-            out = core.Var(eq.outvars[0].aval) if out is None else out
-            body.append(eq.replace(invars=[a, b], outvars=[out]))
-            return out
-
-        totals = []
-        for members in classes.values():
-            total = members[0]
-            for x in members[1:]:
-                total = add(total, x)
-            if len(members) > 1:
-                grouped[total] = tuple(members)
-            totals.append(total)
-        total = totals[0]
-        for x in totals[1:-1]:
-            total = add(total, x)
-        add(total, totals[-1], root)
-        replacements[root] = body
-        pending = [x for x in _vars(eq) if x in interior]
-        while pending:
-            v = pending.pop()
-            removed.add(v)
-            pending.extend(x for x in _vars(sums[v]) if x in interior)
-    if not replacements:
-        return program, grouped
-    # Emit each new addition as soon as its operands exist, which keeps
-    # class sums next to their terms and the program order otherwise intact.
-    defined = {*program.invars, *program.constvars}
-    pending = [e for body in replacements.values() for e in body]
-    roots = set(replacements)
-    eqns = []
-
-    def flush():
-        while pending:
-            ready = next((e for e in pending if defined.issuperset(_vars(e))), None)
-            if ready is None:
-                return
-            pending.remove(ready)
-            eqns.append(ready)
-            defined.update(ready.outvars)
-
-    for eq in program.eqns:
-        out = eq.outvars[0] if eq.outvars else None
-        if out in removed or out in roots:
-            continue
-        eqns.append(eq)
-        defined.update(eq.outvars)
-        flush()
-    flush()
-    assert not pending
-    return program.replace(eqns=eqns), grouped
-
-
-LOOKUPS = frozenset(
-    ("gather", "dynamic_slice", "while", "scan", "dot_general", "sort", "cumsum")
-)
-
-
-def _primitives(eq):
-    """Primitive names of an equation, including nested programs."""
-    names = {eq.primitive.name}
-    for param in eq.params.values():
-        for inner in param if isinstance(param, (tuple, list)) else (param,):
-            inner = getattr(inner, "jaxpr", inner)
-            if isinstance(inner, core.Jaxpr):
-                for nested in inner.eqns:
-                    names |= _primitives(nested)
-    return names
+def _axis(i, policy):
+    """Time 0, duration 1 and policy 2 for program input ``i``, else None."""
+    return i if i < 2 else 2 if i < 2 + policy else None
 
 
 @dataclass
@@ -286,10 +157,21 @@ class Expressions:
     dependencies: dict[Any, frozenset]
     consumers: dict[Any, set[str]]
     grouped: dict[Any, tuple] = field(default_factory=dict)
+    # Number of policy-row leaves after (t, d) among the program inputs.
+    policy: int = 1
 
     @classmethod
-    def trace(cls, callbacks, x, tables, group=True):
-        scalar = jax.ShapeDtypeStruct((), x.dtype)
+    def trace(cls, callbacks, x, tables, group=True, numerics=None):
+        """Trace callbacks on one policy row of ``x``, an array or a PyTree.
+
+        ``numerics`` is the floating-point policy for rewrites; by default
+        ``group`` permits reassociating sums by dependency class.
+        """
+        if numerics is None:
+            numerics = REASSOCIATE if group else STRICT
+        row = jax.tree.map(lambda a: a[0], x)
+        policy = len(jax.tree.leaves(row))
+        scalar = jax.ShapeDtypeStruct((), jax.tree.leaves(x)[0].dtype)
 
         labels = [
             name
@@ -311,26 +193,24 @@ class Expressions:
                     results.append(value)
             return tuple(results)
 
-        closed = jax.make_jaxpr(together)(scalar, scalar, x[0], tables)
+        closed = jax.make_jaxpr(together)(scalar, scalar, row, tables)
         if closed.jaxpr.effects:
             raise ValueError("Only pure pointwise expressions can be shared.")
-        program = _canonical(closed.jaxpr)
-        program, grouped = _group_sums(program) if group else (program, {})
+        program = fold_constants(intern(closed.jaxpr))
+        grouped = {}
+        if numerics.reassociate:
+            program, grouped = group_associative(program, lambda i: _axis(i, policy))
         if len(program.outvars) != len(labels) or any(
             v.aval.shape for v in program.outvars
         ):
             raise ValueError("Expected one scalar per named prediction.")
-        return cls.analyze(program, labels, closed.consts, grouped)
+        return cls.analyze(program, labels, closed.consts, grouped, policy)
 
     @classmethod
-    def analyze(cls, program, labels, constants=(), grouped=None):
+    def analyze(cls, program, labels, constants=(), grouped=None, policy=1):
         """Record input dependencies and all consumers, including nested validation."""
         pairs = list(zip(labels, program.outvars, strict=True))
-        deps = {v: frozenset((i,)) for i, v in enumerate(program.invars)}
-        deps.update(dict.fromkeys(program.constvars, frozenset()))
-        for eq in program.eqns:
-            used = frozenset().union(*(deps[v] for v in _vars(eq)))
-            deps.update(dict.fromkeys(eq.outvars, used))
+        deps = dependencies(program)
         consumers = {v: set() for v in deps}
         for label, v in pairs:
             if isinstance(v, core.Var):
@@ -339,7 +219,9 @@ class Expressions:
             for v in _vars(eq):
                 for out in eq.outvars:
                     consumers[v].update(consumers[out])
-        return cls(program, constants, dict(pairs), deps, consumers, grouped or {})
+        return cls(
+            program, constants, dict(pairs), deps, consumers, grouped or {}, policy
+        )
 
     def slice(self, output, cuts=()):
         """Extract an unchanged Jaxpr slice, making prepared values explicit inputs."""
@@ -364,77 +246,21 @@ class Expressions:
         run = core.jaxpr_as_fun(core.ClosedJaxpr(part, self.constants))
         return lambda *args: run(*args)[0]
 
-    def placements(self, engine=None):
-        """Choose the values to prepare outside the loop for each output.
+    def analysis(self, contexts=None) -> Analysis:
+        """Annotate every value and emit candidate cuts; see ``_analysis``."""
+        return analyze(
+            self.program,
+            self.outputs,
+            self.dependencies,
+            self.consumers,
+            self.grouped,
+            contexts,
+            self.policy,
+        )
 
-        Keep links and cheap arithmetic in the loop. Cut at expensive scalar
-        operations, at the sum of expensive terms with one dependency class,
-        or at the boundary of a reused policy predictor. With
-        ``engine="jax"`` time- and duration-dependent values are prepared
-        only when they contain a lookup such as interpolation: measured
-        tree ensembles ran faster in the loop on JAX, where prepared storage
-        grew with every tree.
-        """
-        if engine not in (None, "jax", "pallas"):
-            raise ValueError("engine must be 'jax', 'pallas' or None.")
-        kinds = {}
-        cost = {}
-        upstream_uses = {}
-        heavy = {}
-        lookup = {}
-        for eq in self.program.eqns:
-            names = _primitives(eq)
-            for v in eq.outvars:
-                cost[v] = 1 + max((cost.get(a, 0) for a in _vars(eq)), default=0)
-                upstream_uses[v] = max(
-                    (upstream_uses.get(a, 0) for a in _vars(eq)), default=0
-                )
-                axes = self.dependencies[v] & AXES
-                lookup[v] = bool(axes and names & LOOKUPS) or any(
-                    lookup.get(a, False) for a in _vars(eq)
-                )
-                heavy[v] = eq.primitive.name in ("jit", "pjit", "dot_general") or (
-                    v in self.grouped
-                    and any(
-                        heavy.get(t, False)
-                        for t in self.grouped[v]
-                        if isinstance(t, core.Var)
-                    )
-                )
-                if v.aval.shape or v in self.outputs.values() or not self.consumers[v]:
-                    continue
-                if v.aval.dtype not in (jnp.float32, jnp.float64):
-                    continue
-                # Multi-result instructions stay intact. Splitting one output
-                # could rebind a prepared input when another result is live.
-                if len(eq.outvars) != 1:
-                    continue
-                expensive = heavy[v]
-                if engine == "jax" and axes != {2}:
-                    expensive = expensive and lookup[v]
-                if axes == {2} and (cost[v] >= 5 or expensive):
-                    if upstream_uses[v] <= len(self.consumers[v]):
-                        kinds[v] = "policy"
-                        upstream_uses[v] = len(self.consumers[v])
-                elif expensive and axes == {0, 2}:
-                    kinds[v] = "policy_time"
-                elif expensive and axes == {1}:
-                    kinds[v] = "duration"
-        # Stop walking at each cut. Prefer the common predictor to cheap
-        # consumer-specific transformations of that predictor.
-        roots = {}
-        for name, output in self.outputs.items():
-            needed = {output} if isinstance(output, core.Var) else set()
-            for eq in reversed(self.program.eqns):
-                for v in eq.outvars:
-                    if v not in needed:
-                        continue
-                    if v in kinds:
-                        continue
-                    needed.remove(v)
-                    needed.update(_vars(eq))
-            roots[name] = {v: kind for v, kind in kinds.items() if v in needed}
-        return roots
+    def placements(self, engine=None, contexts=None):
+        """Values to prepare outside the loop for each output (``_physical.place``)."""
+        return place(self.analysis(contexts), engine)
 
 
 def vectorize(fn, tables):
@@ -453,7 +279,8 @@ def vectorize(fn, tables):
 
 
 def policies(fn, x, block):
-    if block and block < len(x):
+    """Map ``fn`` over policies of ``x`` (an array or PyTree), in blocks if set."""
+    if block and block < len(jax.tree.leaves(x)[0]):
         return jax.lax.map(fn, x, batch_size=block)
     return jax.vmap(fn)(x)
 
@@ -469,20 +296,23 @@ def compile_rates(
     diagnostics=None,
     engine=None,
     group=True,
+    numerics=None,
 ):
     """Bind scalar or tuple-labelled predictions to a common midpoint clock.
 
     A block size of zero requests whole-array preparation. The default caps
     interpolation scratch space for large portfolios on the measured grid.
     ``engine`` selects the placement rule (see ``Expressions.placements``).
-    ``group=False`` keeps sums in their written order, one cut per term.
+    ``group=False`` keeps sums in their written order, one cut per term;
+    ``numerics`` (a ``FloatPolicy``) states the permitted rewrites instead.
     """
+    size = len(jax.tree.leaves(x)[0])
     if block is None:
-        block = 1024 if len(x) * len(times) >= 8192 * 360 else 0
+        block = 1024 if size * len(times) >= 8192 * 360 else 0
     if block < 0:
         raise ValueError("Block size must be nonnegative.")
     try:
-        ir = Expressions.trace(callbacks, x, tables, group)
+        ir = Expressions.trace(callbacks, x, tables, group, numerics)
     except ValueError as exc:
         if diagnostics is not None:
             diagnostics.append(
@@ -495,9 +325,14 @@ def compile_rates(
             )
         raise
     params = jax.tree.leaves(tables)
+    first = 2 + ir.policy  # Program inputs: t, d, policy leaves, parameters.
+    blank = (None,) * ir.policy
     cache = {}
     rates = {}
     records = []
+
+    def leaves(row):
+        return jax.tree.leaves(row)
 
     def reason(context):
         if isinstance(context, Context):
@@ -506,6 +341,8 @@ def compile_rates(
             return "share exact durations within a source"
         if context == "policy":
             return "reuse across steps and cells"
+        if context[0] == "regions":
+            return "evaluate once per duration region"
         if context[0] == "policy_time":
             return "reuse across duration cells"
         return "same-step arrival and chained exit"
@@ -516,11 +353,11 @@ def compile_rates(
             value = build()
             entry = dict(
                 domain=context._asdict() if isinstance(context, Context) else context,
-                parameters=sorted(i - 3 for i in ir.dependencies[v] if i >= 3),
+                parameters=sorted(i - first for i in ir.dependencies[v] if i >= first),
                 consumers=[],
                 samples=value.size,
                 bytes=value.nbytes,
-                block=block if value.ndim == 2 and block < len(x) else 0,
+                block=block if value.ndim == 2 and block < size else 0,
                 reason=reason(context),
             )
             cache[key] = value, entry
@@ -529,7 +366,34 @@ def compile_rates(
         entry["consumers"].append(label)
         return value
 
-    for label, cuts in ir.placements(engine).items():
+    contexts = {}
+    for label, domain in domains.items():
+        state = domain.state
+        found = {domain.grid.context, domain.grid.point(state)}
+        if domain.payment:
+            limit = domain.grid.context.limit
+            found |= {
+                Context("arrival", "mid", state=state),
+                Context("chained", "mid", limit, state),
+            }
+        contexts[label] = frozenset(found)
+    analysis = ir.analysis(contexts)
+    breaks = {}  # Sorted thresholds by threshold set, shared by regional cuts.
+
+    def regional(v):
+        """Duration thresholds of ``v`` if each is a constant or parameter-only."""
+        found = analysis[v].regional.get("duration")
+        if not found:
+            return None
+        for a in found:
+            if (
+                not isinstance(a, Constant)
+                and min(ir.dependencies[a], default=first) < first
+            ):
+                return None
+        return tuple(found)
+
+    for label, cuts in place(analysis, engine).items():
         domain = domains[label]
         grid = domain.grid
         if grid.context.phase != "mid":
@@ -543,13 +407,18 @@ def compile_rates(
 
             if kind == "policy":
                 values = get(
-                    kind, lambda: jax.vmap(lambda row: run(None, None, row, *params))(x)
+                    kind,
+                    lambda: jax.vmap(
+                        lambda row: run(None, None, *leaves(row), *params)
+                    )(x),
                 )
                 factors.append(Factor(kind, values))
             elif kind == "policy_time":
 
                 def ages(row):
-                    return jax.vmap(lambda t: run(t, None, row, *params))(times)
+                    return jax.vmap(lambda t: run(t, None, *leaves(row), *params))(
+                        times
+                    )
 
                 factors.append(
                     Factor(
@@ -562,16 +431,47 @@ def compile_rates(
             else:
 
                 def durations(ds):
-                    return jax.vmap(lambda d: run(None, d, None, *params))(ds)
+                    return jax.vmap(lambda d: run(None, d, *blank, *params))(ds)
 
                 point = grid.point(domain.state)
                 values = get(grid.context, lambda: durations(grid.durations[0]))
-                points = get(
-                    point,
-                    lambda: policies(
-                        lambda p: durations(point.clamp(p + times)), domain.prior, block
-                    ),
-                )
+                thresholds = regional(v)
+                points = regions = None
+                if thresholds is None:
+                    points = get(
+                        point,
+                        lambda: policies(
+                            lambda p: durations(point.clamp(p + times)),
+                            domain.prior,
+                            block,
+                        ),
+                    )
+                else:
+                    count = len(thresholds)
+                    # Cuts with the same thresholds share one sorted array,
+                    # so the kernel counts thresholds once per point for all.
+                    key = frozenset(thresholds)
+                    if key not in breaks:
+                        found = [
+                            jnp.asarray(a.value, x.dtype)
+                            if isinstance(a, Constant)
+                            else ir.project(a)(None, None, *blank, *params)
+                            for a in thresholds
+                        ]
+                        breaks[key] = jnp.sort(jnp.stack(found).astype(x.dtype))
+                    b = breaks[key]
+
+                    def table(b=b):
+                        # Values in each interval (at a representative strictly
+                        # inside it) and at each threshold; exact because the
+                        # cut reads duration only through these comparisons.
+                        inside = jnp.concatenate(
+                            (jnp.nextafter(b[:1], -jnp.inf), jnp.nextafter(b, jnp.inf))
+                        )
+                        return jnp.concatenate((durations(inside), durations(b)))
+
+                    stacked = get(("regions", point), table)
+                    regions = (b, stacked[: count + 1], stacked[count + 1 :])
                 fixed = None
                 if domain.payment:
                     fixed = get(
@@ -582,10 +482,13 @@ def compile_rates(
                             )
                         ),
                     )
-                factors.append(Factor(kind, values, points, fixed))
+                if thresholds is None:
+                    factors.append(Factor(kind, values, points, fixed))
+                else:
+                    factors.append(Factor("regions", values, None, fixed, regions))
 
         def bind(run):
-            return lambda t, d, row, *values: run(t, d, row, *params, *values)
+            return lambda t, d, row, *values: run(t, d, *leaves(row), *params, *values)
 
         residual = bind(ir.project(ir.outputs[label], tuple(cuts)))
         loop = dict(
@@ -622,3 +525,176 @@ def prepare_pointwise(fn, features, prior, tables, times, grid, frequency):
     return compile_rates(
         {"rate": fn}, {"rate": domain}, features, tables, times, frequency
     )["rate"]
+
+
+def _private(fn: Pointwise, fields=None):
+    """A public pointwise function in the private ``(t, d, row, tables)`` form.
+
+    ``fields`` maps pointwise derived field names to their graph nodes; the
+    fields a function reads are computed inline, in the same program, from
+    the row, the parameters, ``t`` and ``d``.
+    """
+    fields = fields or {}
+
+    def call(t, d, row, tables):
+        values = {"t": t, "d": d, **row, **tables}
+
+        def field(name):
+            if name not in values:
+                node = fields[name]
+                arguments = {dep: field(dep) for dep in node.dependencies}
+                values[name] = node.fn.fn(**node.fn.select(arguments))
+            return values[name]
+
+        for name in (fn.reads() or ()) & fields.keys():
+            field(name)
+        return fn.fn(t, d, **fn.select(values, 2))
+
+    return call
+
+
+def prepare_plan(plan, inputs, engine=None, diagnostics=None, numerics=REASSOCIATE):
+    """Prepare a model's pointwise intensities and payments in one graph.
+
+    Every pointwise intensity and every state-rate or transition-lump payment
+    core that reads only solve inputs is traced into a single program, with
+    the policy inputs as one row and the shared inputs as parameters. The
+    placement layer then decides what to prepare, and each function is
+    replaced by its prepared rate. Functions reading derived fields, grouped
+    and ``exits`` intensities, events and array-aware callables keep their
+    ordinary evaluation. Runs inside the traced solve, so prepared values
+    are runtime operands: new tables at fixed shapes reuse the executable.
+    ``numerics`` is the floating-point policy for the program's rewrites.
+    """
+    from dataclasses import replace
+
+    from ._cashflow_ir import (
+        IdentityCallable,
+        StateRateSpec,
+        TransitionLumpSpec,
+        TransitionPayment,
+    )
+    from ._sampling import SamplingPlan
+
+    batch = inputs.batch_size
+    policy, shared = {}, {}
+    for name, value in inputs.covariates.items():
+        leaves = jax.tree.leaves(value)
+        if name in plan.fields.shared or all(jnp.ndim(x) == 0 for x in leaves):
+            shared[name] = value
+        elif all(jnp.ndim(x) >= 1 and jnp.shape(x)[0] == batch for x in leaves):
+            policy[name] = value
+
+    # Pointwise derived fields computable from inputs, t and d, in graph order,
+    # with the solve inputs each one reads transitively.
+    fields, needs = {}, {}
+    for node in plan.fields.nodes:
+        deps = set(node.dependencies) - {"t", "d"}
+        if node.pointwise and all(
+            dep in policy or dep in shared or dep in fields for dep in deps
+        ):
+            fields[node.name] = node
+            needs[node.name] = set().union(
+                *({dep} if dep not in fields else needs[dep] for dep in deps)
+            )
+
+    def reads_of(fn):
+        """Solve inputs ``fn`` reads directly or through fields, or None."""
+        reads = fn.reads()
+        if reads is None:
+            return None
+        # Inputs are the names after the positional time and duration.
+        positional = [p.name for p in (fn._parameters or ())[:2]]
+        reads = reads - set(positional)
+        if not reads <= {*policy, *shared, *fields}:
+            return None
+        return set().union(*(needs[r] if r in fields else {r} for r in reads))
+
+    def eligible(fn) -> TypeGuard[Pointwise]:
+        return isinstance(fn, Pointwise) and reads_of(fn) is not None
+
+    sampling = SamplingPlan.build(
+        inputs.duration_mid,
+        inputs.duration_left,
+        plan.step_size,
+        plan.config.intensity_limit,
+        plan.config.payment_limit,
+        plan.config.probability_limit,
+    )
+
+    def prior(state):
+        index = plan.rows[state].point_index
+        if index is None:
+            return jnp.zeros(batch, inputs.dtype)
+        value = jnp.asarray(inputs.initial.durations[index], inputs.dtype)
+        return jnp.broadcast_to(value, (batch,))
+
+    callbacks, domains, eligible_fns = {}, {}, []
+    matrix = plan.reduced.solver_matrix
+    for i, row in enumerate(matrix):
+        for j, fn in enumerate(row):
+            if eligible(fn):
+                label = f"intensity {i} {j}"
+                callbacks[label] = _private(fn, fields)
+                eligible_fns.append(fn)
+                domains[label] = Domain(sampling.intensity, i, prior(i))
+    for spec in plan.components:
+        if not isinstance(spec, (StateRateSpec, TransitionLumpSpec)):
+            continue
+        for payment in spec.payments:
+            core = getattr(payment.payment, "fn", payment.payment)
+            label = f"task {payment.task_id}"
+            if eligible(core) and label not in callbacks:
+                state = (
+                    payment.source_index
+                    if isinstance(payment, TransitionPayment)
+                    else payment.state_index
+                )
+                callbacks[label] = _private(core, fields)
+                eligible_fns.append(core)
+                domains[label] = Domain(sampling.payment, state, prior(state), True)
+    # Only the inputs that prepared functions read enter the program.
+    used = set().union(*(reads_of(fn) or set() for fn in eligible_fns))
+    policy = {k: v for k, v in policy.items() if k in used}
+    shared = {k: v for k, v in shared.items() if k in used}
+    if not callbacks or not policy:
+        return plan
+
+    steps, frequency = plan.config.n_steps, round(1 / plan.step_size)
+    i = jnp.arange(steps, dtype=inputs.dtype)
+    times = (i // frequency) + (i % frequency) * (1 / frequency) + 0.5 / frequency
+    rates = compile_rates(
+        callbacks,
+        domains,
+        policy,
+        shared,
+        times,
+        frequency,
+        diagnostics=diagnostics,
+        engine=engine,
+        numerics=numerics,
+    )
+    names = tuple(policy)
+    for rate in rates.values():
+        rate.inputs = names
+    bound = replace(
+        plan.reduced,
+        solver_matrix=tuple(
+            tuple(rates.get(f"intensity {i} {j}", fn) for j, fn in enumerate(row))
+            for i, row in enumerate(matrix)
+        ),
+    )
+    components = []
+    for spec in plan.components:
+        if isinstance(spec, (StateRateSpec, TransitionLumpSpec)):
+            spec = spec._replace(
+                payments=tuple(
+                    p._replace(payment=IdentityCallable(rates[f"task {p.task_id}"]))
+                    if f"task {p.task_id}" in rates
+                    else p
+                    for p in spec.payments
+                )
+            )
+        components.append(spec)
+    # Derived fields read only by prepared functions are no longer evaluated.
+    return plan._replace(reduced=bound, components=tuple(components)).prune_fields()

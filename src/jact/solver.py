@@ -2030,6 +2030,9 @@ def _format_cashflow_view_values(
     raw_result: _SolverResult,
     prepared_views: PreparedCashflowViews,
 ) -> FormattedCashflows:
+    if not prepared_views:
+        # An empty view mapping, or every component pruned for other outputs.
+        return {}
     streams = raw_result.cashflow_streams
     terminals = raw_result.cashflow_terminal
     if streams is None or terminals is None:

@@ -19,7 +19,7 @@ from jact._cashflow_ir import (
     StatePayment,
     StateRateSpec,
 )
-from jact._planning import _prepare_cashflow_components, prepare_cashflow_views
+from jact._planning import prepare_solve
 from jact.probability import (
     Density,
     DensityProbability,
@@ -1322,20 +1322,17 @@ class TestBuiltInCallbacks:
         cashflows = illness_death_model.state_space.cashflows({
             "annuity": jact.cashflows.StateRate({"healthy": payment})
         })
-        reduced = illness_death_model.reduce(("healthy",))
-        components = _prepare_cashflow_components(
-            cashflows,
-            reduced.reachable_states,
-            reduced.solver_matrix,
-        )
-        views = prepare_cashflow_views(
-            cashflows,
-            {"pv": jact.cashflows.Total(terminal=True)},
-            reduced.reachable_states,
+        plan, _, _ = prepare_solve(
+            illness_death_model,
+            "healthy",
+            1,
+            8,
+            cashflows=cashflows,
+            cashflow_views={"pv": jact.cashflows.Total(terminal=True)},
         )
 
-        assert isinstance(hash(components), int)
-        assert isinstance(hash(views), int)
+        assert isinstance(hash(plan.components), int)
+        assert isinstance(hash(plan.views), int)
 
         kwargs = dict(
             initial="healthy",

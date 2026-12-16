@@ -105,11 +105,11 @@ M0–M4 are the immediate work. M5–M7 are follow-on tracks, not prerequisites 
 **Goal:** make compiler iteration inexpensive without weakening correctness gates.
 
 - [ ] Freeze a source revision, package pins and hardware manifest. Preserve existing baseline raw results rather than overwrite them.
-- [ ] Profile test durations and distinguish mathematical transformation, structural planning, numerical conformance, GPU lowering, and long workload tests.
-- [ ] Test dependency propagation, expression slicing, common subexpressions, grouping and placement on small Jaxprs independently of full valuation.
-- [ ] Shorten horizons only where the test does not depend on long-time behavior, progressive stage boundaries or duration cutoffs. Share immutable compiled fixtures where safe; avoid leaking JAX configuration across tests.
-- [ ] Separate `slow` / full-workload tests from the fast edit loop. Run the full suites and pinned-stack checks at milestone boundaries. Keep CUDA-required tests from silently passing through JAX fallback.
-- [ ] Keep correctness runs parallel where useful; run timing experiments serially with synchronized outputs.
+- [x] Profile test durations and distinguish mathematical transformation, structural planning, numerical conformance, GPU lowering, and long workload tests.
+- [x] Test dependency propagation, expression slicing, common subexpressions, grouping and placement on small Jaxprs independently of full valuation.
+- [x] Shorten horizons only where the test does not depend on long-time behavior, progressive stage boundaries or duration cutoffs. Share immutable compiled fixtures where safe; avoid leaking JAX configuration across tests.
+- [x] Separate `slow` / full-workload tests from the fast edit loop. Run the full suites and pinned-stack checks at milestone boundaries. Keep CUDA-required tests from silently passing through JAX fallback.
+- [x] Keep correctness runs parallel where useful; run timing experiments serially with synchronized outputs.
 
 **Gate:** target a routine CPU compiler/contract subset under 30 seconds on the recorded development host. Treat the target as provisional until durations are measured. No loss of required long-horizon, event, precision, gradient or schema coverage. Retain the 864 historical schema comparisons.
 
@@ -123,9 +123,9 @@ Each stage should leave the branch testable.
 
 ### 6.1 Separate analysis from placement
 
-- [ ] Annotate every intermediate expression with its dependency class (all eight subsets of P, T and D), runtime parameter and input-leaf provenance, shape, dtype, estimated cost, consumers and applicable sampling contexts. Emit candidate partitions; decide nothing.
-- [ ] Move the current placement heuristic unchanged into the physical layer as the baseline.
-- [ ] Test dependency propagation, slicing, sharing and candidate generation on small Jaxprs (see M0).
+- [x] Annotate every intermediate expression with its dependency class (all eight subsets of P, T and D), runtime parameter and input-leaf provenance, shape, dtype, estimated cost, consumers and applicable sampling contexts. Emit candidate partitions; decide nothing.
+- [x] Move the current placement heuristic unchanged into the physical layer as the baseline.
+- [x] Test dependency propagation, slicing, sharing and candidate generation on small Jaxprs (see M0).
 
 **Gate:** identical decisions, results and prepared bytes on the current workloads.
 
@@ -139,18 +139,18 @@ Each stage should leave the branch testable.
 
 ### 6.3 Numerical policy and general rewrites
 
-- [ ] Define an explicit floating-point policy that every transformation respects. The strict mode preserves written arithmetic; reassociation is explicitly permitted or not. Cover overflow, underflow, NaN, infinity and cancellation. Never enable fast-math or approximations silently.
+- [x] Define an explicit floating-point policy that every transformation respects. The strict mode preserves written arithmetic; reassociation is explicitly permitted or not. Cover overflow, underflow, NaN, infinity and cancellation. Never enable fast-math or approximations silently.
 - [ ] Express rewrites as general graph rules: dead-code elimination, common subexpression elimination, constant folding of global expressions, dependency-aware grouping of any associative operation (the existing sum grouping moves under the policy), factorization of shared expressions, simplification of broadcasts, indexing and reductions, and loop-invariant motion. An exponential or product rewrite applies wherever its mathematical and numerical preconditions hold, never as a pipeline for one link function.
-- [ ] Intern expressions only when primitive semantics, typed constants, operands and static parameters match; never because runtime values happen to agree.
-- [ ] Preserve differentiation through extracted programs.
+- [x] Intern expressions only when primitive semantics, typed constants, operands and static parameters match; never because runtime values happen to agree.
+- [x] Preserve differentiation through extracted programs.
 
 ### 6.4 Nested programs and non-scalar values
 
-- [ ] Extend analysis into nested `jit` programs, pure conditionals, fixed-size loops and scans, grouped outputs and vector- or PyTree-valued intermediates. Keep useful program boundaries rather than inlining everything. Treat anything that cannot be analyzed safely as opaque.
+- [ ] Extend analysis into nested `jit` programs, pure conditionals, fixed-size loops and scans, grouped outputs and vector- or PyTree-valued intermediates. *Started: dependencies through nested calls and pure conditionals; loops, scans and non-scalar values remain.* Keep useful program boundaries rather than inlining everything. Treat anything that cannot be analyzed safely as opaque.
 
 ### 6.5 Exact evaluation-domain compression
 
-- [ ] Detect where an expression is constant over regions of an axis (piecewise-constant analysis, comparison predicates, representative points, repeated inputs, exact separable or low-rank forms) and evaluate it once per region. Keep this distinct from approximate probability compression.
+- [ ] Detect where an expression is constant over regions of an axis (piecewise-constant analysis, comparison predicates, representative points, repeated inputs, exact separable or low-rank forms) and evaluate it once per region. Keep this distinct from approximate probability compression. *Started: comparison-based regions in time and duration are detected; evaluation per region remains.*
 
 ### 6.6 Residual lowering
 
@@ -228,7 +228,7 @@ prepare work   ~ unique sample count × expression cost
                + write/read traffic + launch overhead
 ```
 
-Include the additional exact-point arrays, shared consumers, lifetimes, scratch and possible register costs. Do not assume expression cost is proportional to Jaxpr equation count. Compare recomputing duration-dependent candidates in the loop with loading their prepared exact-point arrays; in the current 32-tree fixture nine such arrays account for roughly 106 of 118 MB.
+Include the additional exact-point arrays, shared consumers, lifetimes, scratch and possible register costs. Do not assume expression cost is proportional to Jaxpr equation count. Compare recomputing duration-dependent candidates in the loop with loading prepared values: in the 32-tree fixture the nine exact-point arrays (106 of 118 MB) are now region tables (11.84 MB in all), and with one cut per tree the per-point threshold count cost Pallas 15% ([measurements](../measurements/trees/README.md#duration-splits-evaluated-by-region-b5-b6)).
 
 - [ ] Represent placements independently of expression legality: pre-solve, policy-local initialization, per-time-step, tiled preparation, residual in-loop.
 - [ ] Always include a strong fused baseline when it is supported and safe.
@@ -253,15 +253,15 @@ Proposed internal modes: heuristic-only, default bounded tuning, and thorough tu
 
 ## 9. M4 — Complete compiled queries and portfolio execution
 
-The existing `CompiledPlan` compiles from an abstract schema and reuses a fixed-size executable, but `run` currently transfers the full input tree to the device and collects every per-policy result before concatenation. This is batching, not bounded-memory streaming. The existing public compiled plan also takes legacy solve outputs rather than the full declarative query request.
+`CompiledPlan` compiles from an abstract schema, binds either a query or legacy outputs through the canonical query IR, and reuses one fixed-size executable that sums every output under a valid-row mask. `stream` takes host chunks with resident shared inputs, and `policy_results=False` keeps device memory independent of the portfolio size ([Experiment C](../measurements/streaming/README.md)). Remaining here: prepared-value caching, a declared accumulation precision, prefetching if measurements justify it, and the comparisons with changed assumptions and selected preparation.
 
 ### 9.1 Unify the plan interfaces
 
-- [ ] Lower legacy outputs and declarative queries into the same validated numerical output requirements. Allow the compiled plan to bind either request without duplicating recurrence code.
+- [x] Lower legacy outputs and declarative queries into the same validated numerical output requirements. Allow the compiled plan to bind either request without duplicating recurrence code.
 - [ ] Keep structural model topology, initial-state set, output structure/schedules, time grid, precision, input schema, device placement and numerical policy fixed for each executable. Treat policy data and compatible parameter values as runtime inputs.
 - [ ] Store the actual selected physical plan and compiled preparation/solver executables in the plan. Report compilation and execution counts through diagnostics.
 - [ ] Specify what changes invalidate the executable. Verify fixed-shape table and fitted-coefficient updates without retracing or recompilation.
-- [ ] Retain order and exact output semantics for uneven batches; pad with valid inputs at zero initial mass and explicitly discard or mask padded outputs in reductions. Do not rely on multiplying zero by invalid numerical values to remove them.
+- [x] Retain order and exact output semantics for uneven batches; pad with valid inputs at zero initial mass and explicitly discard or mask padded outputs in reductions. Do not rely on multiplying zero by invalid numerical values to remove them.
 
 ### 9.2 Bounded execution session
 
@@ -273,7 +273,7 @@ Introduce a session abstraction only if necessary to separate immutable executab
 | Aggregate-only | Combine batch sufficient statistics, retaining no full portfolio history |
 | Mixed | Aggregate selected quantities and stream requested per-policy results |
 
-- [ ] Accept an iterator of host-side batches or slices rather than require a full device-resident input dataset.
+- [x] Accept an iterator of host-side batches or slices rather than require a full device-resident input dataset.
 - [ ] Keep shared parameters and reusable device buffers resident within a session. Bound the number of outstanding batches and result buffers.
 - [ ] Sum terminal values and interval/occupancy statistics across valid policy rows using a declared accumulation precision. Combine counts and exposures before taking ratios; do not average policy ratios by accident.
 - [ ] Specify reduction order, reproducibility expectations and handling of empty inputs. Compare against a small unbatched reference and a higher-precision reduction when feasible.

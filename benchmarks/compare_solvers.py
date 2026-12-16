@@ -13,7 +13,7 @@ import jaxlib
 import numpy as np
 
 
-def check(expected, actual, mass=None):
+def check(expected, actual, mass=None, atol=1e-6):
     """Check arbitrary numerical trees, including ModelResult static state order.
 
     Supply mass for state probabilities, marginal components and Full. Other
@@ -29,7 +29,7 @@ def check(expected, actual, mass=None):
             errors.append(0.0)
             continue
         assert np.isfinite(a).all() and np.isfinite(b).all()
-        np.testing.assert_allclose(b, a, rtol=3e-5, atol=1e-6)
+        np.testing.assert_allclose(b, a, rtol=3e-5, atol=atol)
         errors.append(float(np.max(np.abs(b - a), initial=0)))
     if mass is not None and actual.probability is not None:
         p = actual.probability
@@ -112,9 +112,21 @@ def environment():
 
 
 def compare(
-    functions, args, batch, repeats=15, mass=None, *, eager=(), transfers=False
+    functions,
+    args,
+    batch,
+    repeats=15,
+    mass=None,
+    *,
+    eager=(),
+    transfers=False,
+    atol=1e-6,
 ):
-    """First callable is the oracle. Optionally time a separate host round trip."""
+    """First callable is the oracle. Optionally time a separate host round trip.
+
+    ``atol`` is the absolute tolerance of the correctness check, for leaves
+    whose scale makes the default meaningless (such as monetary values).
+    """
     jax.block_until_ready(args)
     compiled, stats = {}, {}
     expected = None
@@ -148,7 +160,7 @@ def compare(
         actual = jax.device_get(result)
         if not stats:
             expected = actual
-        errors = check(expected, actual, mass)
+        errors = check(expected, actual, mass, atol)
         memory = run.memory_analysis() if name not in eager else None
         stats[name] = dict(
             compile_ms=cold,

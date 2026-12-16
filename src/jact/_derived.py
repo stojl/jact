@@ -267,7 +267,7 @@ def _reads(fn: Any) -> frozenset[str] | None:
     if isinstance(fn, _GroupedSlice):
         fn = fn.group
     if isinstance(fn, PreparedRate):
-        return frozenset({"features"})
+        return frozenset(fn.inputs or ("features",))
     if isinstance(fn, Pointwise):
         return fn.reads()
     return None
@@ -302,7 +302,7 @@ class FieldRuntime:
         values = self.resolve(key, t, d)
         core = fn.fn if isinstance(fn, IdentityCallable) else fn
         if isinstance(core, PreparedRate):
-            return core.evaluate(key, t, d, values["features"])
+            return core.evaluate(key, t, d, core.row(values))
         if isinstance(fn, _GroupedSlice):
             group = key, id(fn.group)
             if group not in self.groups:

@@ -48,6 +48,7 @@ def trace_cell(plan, inputs, calls, weights, labels):
     ]
     rates = [fn for _, fn, _, _ in calls if isinstance(fn, PreparedRate)]
     indices = {}
+    groups = {}
     arrays = []
     layouts = []
     bindings = []
@@ -58,11 +59,17 @@ def trace_cell(plan, inputs, calls, weights, labels):
             if key not in indices:
                 indices[key] = len(arrays)
                 values = factor.arrays
-                if factor.kind == "duration":
+                if factor.kind in ("duration", "regions"):
                     grid = rate.domain.grid
                     values = (grid.expand(factor.values[None])[0], *values[1:])
                 arrays.append(values)
-                layouts.append(factor.kind)
+                if factor.regions is not None:
+                    # Name the shared threshold array, so the kernel counts
+                    # once per point for every cut that uses it.
+                    group = groups.setdefault(id(factor.regions[0]), len(groups))
+                    layouts.append(f"regions {group}")
+                else:
+                    layouts.append(factor.kind)
             slots.append(indices[key])
         bindings.append(slots)
 
@@ -78,7 +85,7 @@ def trace_cell(plan, inputs, calls, weights, labels):
             fn.residual(
                 t,
                 d[0, 0],
-                fields.inputs["features"][0],
+                jax.tree.map(lambda a: a[0], fn.row(fields.inputs)),
                 *(prepared[k] for k in next(operands)),
             )
             if isinstance(fn, PreparedRate)
@@ -160,6 +167,10 @@ def trace_callbacks(plan, inputs, sampling):
         # Trace the shapes visible to ordinary solve before specializing to
         # singleton cells. A target payment sees (batch, 1), never (1, D).
         fields = FieldRuntime(plan.fields, plan.fields.input_only(inputs.covariates))
+        contexts = plan.contexts()
+        grids = {
+            g.context: g for g in (sampling.intensity, sampling.payment, sampling.event)
+        }
         batch = inputs.batch_size
         template = jnp.zeros(batch, inputs.dtype)
         results = []
@@ -171,27 +182,22 @@ def trace_callbacks(plan, inputs, sampling):
                 value = fields.evaluate(fn, context, clock, d)
                 return _broadcast_point_output(value, batch, label)
 
+            found = (
+                contexts.intensities[source] if task is None else contexts.tasks[task]
+            )
+            for context in sorted(found, key=repr):
+                if context.kind != "grid":
+                    check_point(context)
+                    continue
+                samples = grids[context]
+                clock = context.clock(t, plan.step_size)
+                d = samples.durations
+                value = fields.evaluate(fn, context, clock, d)
+                _broadcast_grid_output(value, (batch, d.shape[-1]), label)
+                results.append(value)
             if kind == _KIND_DURATION_EVENT:
-                check_point(sampling.target(source, task))
                 # Duration targets already force retained cells.
                 results.append(t)
-                continue
-            samples = sampling.intensity if task is None else domains[task].grid
-            assert samples is not None
-            clock = samples.context.clock(t, plan.step_size)
-            d = samples.durations
-            value = fields.evaluate(fn, samples.context, clock, d)
-            _broadcast_grid_output(value, (batch, d.shape[-1]), label)
-            results.append(value)
-            if plan.rows[source].point_index is not None:
-                check_point(samples.point(source))
-            if plan.rows[source].incoming:
-                if kind == _KIND_STATE_RATE:
-                    arrival = sampling.arrival(source)
-                    if arrival.kind == "arrival":
-                        check_point(arrival)
-                elif kind == _KIND_TRANSITION_LUMP:
-                    check_point(sampling.chained(source))
 
         mid = sampling.payment.context.clock(t, plan.step_size)
         for w, phase in zip(weights, phases):

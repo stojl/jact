@@ -14,6 +14,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from ._cashflow_ir import (
+    CashflowComponentSpec,
     CashflowComponentSpecs,
     CashflowViewSource,
     ComponentSource,
@@ -34,22 +35,33 @@ from ._cashflow_ir import (
 )
 from ._derived import FieldGraph
 from ._field_values import as_field_value
-from ._local import split_shared
+from ._local import Pointwise, split_shared
 from ._physical import Placement, _resolve_devices
-from ._sampling import GridSamples, SamplingPlan
+from ._query_ir import (
+    KINDS,
+    LEGACY_PARTS,
+    CountMeasure,
+    ExposureMeasure,
+    Interval,
+    LogicalQuery,
+    OccupancyMeasure,
+    Part,
+    PaymentMeasure,
+    Request,
+    Snapshot,
+    Terminal,
+    from_legacy,
+)
+from ._sampling import Context, GridSamples, SamplingPlan
 from .cashflows import (
-    ByKind,
-    ByState,
+    CashflowComponent,
     CashflowDeclaration,
     CashflowView,
     DurationEvent,
-    Group,
-    Raw,
     Scalar,
     Scaled,
     ScheduledEvent,
     StateRate,
-    Total,
     TransitionLump,
     _normalise_weight,
     validate_cashflow_views,
@@ -58,18 +70,14 @@ from .initial_distribution import InitialDistribution, _CanonicalDistribution
 from .model import Model, ReducedModel
 from .probability import (
     CallbackFn,
-    Density,
-    DensityProbability,
     Full,
-    MarginalComponents,
-    PointMass,
     ProbabilityOutput,
     StateCarry,
     StateProbability,
-    Tail,
     _PointMass,
     resolve_callback,
 )
+from .state_space import StateSpace
 from .typing import ArrayLike, Derived, Intensity, Payment, Weight
 
 _DType: TypeAlias = np.dtype[np.generic]
@@ -286,6 +294,19 @@ def payment_samples(
     return tasks
 
 
+class PlanContexts(NamedTuple):
+    """Where a plan samples each function; see ``SolverPlan.contexts``.
+
+    ``intensities`` has one set per reachable state, ``tasks`` one per payment
+    task (including unit measures) and ``outputs`` one per cashflow view: the
+    contexts of the tasks it reads and of its weight.
+    """
+
+    intensities: tuple[frozenset[Context], ...]
+    tasks: dict[int, frozenset[Context]]
+    outputs: dict[str, frozenset[Context]]
+
+
 class SolverPlan(NamedTuple):
     """Static decisions shared by the reference and experimental engines."""
 
@@ -300,6 +321,8 @@ class SolverPlan(NamedTuple):
     config: DurationGrid
     fields: FieldGraph
     rows: tuple[StateRow, ...]
+    # Bound occupancy parts other than whole-state occupancy, by result path.
+    parts: tuple[tuple[tuple[str, ...], Part], ...] = ()
 
     @property
     def snapshots(self) -> bool:
@@ -364,34 +387,32 @@ class SolverPlan(NamedTuple):
             return (snapshot(self.probability),)
         if self.output is StateProbability:
             return (snapshot("occupancy"),)
-        if self.output is DensityProbability:
-            return (snapshot("continuous_mass"),)
-        if self.output is Density:
-            return (snapshot("density"),)
-        if self.output not in (Full, MarginalComponents, PointMass, Tail):
-            return None
+        if not self.parts:
+            return None  # A custom reducer sees the whole state.
         requests: list[OutputRequirement] = []
-        if self.output in (Full, MarginalComponents):
-            requests.append(
-                snapshot(
-                    "density" if self.output is Full else "continuous_mass",
-                    ("density",),
+        for path, part in self.parts:
+            if part == "continuous":
+                requests.append(snapshot("continuous_mass", path))
+            elif part == "density":
+                requests.append(snapshot("density", path))
+            elif part == "point":
+                requests.extend(
+                    snapshot(PointSource(i), (*path, self.reduced.reachable_states[i]))
+                    for i, row in enumerate(self.rows)
+                    if row.point_index is not None
                 )
-            )
-        if self.output is not Tail:
-            prefix = () if self.output is PointMass else ("point_mass",)
-            requests.extend(
-                snapshot(PointSource(i), (*prefix, self.reduced.reachable_states[i]))
-                for i, row in enumerate(self.rows)
-                if row.point_index is not None
-            )
-        if self.output is Tail or (
-            self.output is Full and self.config.probability_limit is not None
-        ):
-            prefix = () if self.output is Tail else ("tail",)
-            requests.append(snapshot("tail_mass", (*prefix, "mass")))
-            requests.append(snapshot("tail_duration", (*prefix, "duration")))
+            else:
+                requests.append(snapshot("tail_mass", (*path, "mass")))
+                requests.append(snapshot("tail_duration", (*path, "duration")))
         return tuple(requests)
+
+    def probability_paths(self) -> dict[str, tuple[str, ...]]:
+        """Result path of each whole-state probability source requested."""
+        return {
+            r.source: r.leaf.path
+            for r in self.probability_requirements() or ()
+            if isinstance(r.source, str)
+        }
 
     def cashflow_requirements(self) -> tuple[OutputRequirement, ...] | None:
         """Distinguish absent cashflows (None) from an empty view mapping (())."""
@@ -411,28 +432,85 @@ class SolverPlan(NamedTuple):
             for key, source in zip(view.leaf_names, view.sources, strict=True)
         )
 
-    def bind_payments(self, points: tuple[str, ...]) -> SolverPlan:
-        """Retain component positions for Raw and Group after declaration validation."""
-        selected: set[int] = set()
-        for request in self.cashflow_requirements() or ():
-            source = request.source
+    def contexts(self) -> PlanContexts:
+        """Sampling contexts of every function this plan evaluates.
+
+        Intensities of a state are sampled on the intensity grid and at its
+        exact point. A payment task follows its clock: state rates and
+        transition lumps on the midpoint payment grid, at exact points and at
+        same-step arrivals or chained transfers; scheduled events on the left
+        payment grid and exact points; duration events at their target. A
+        view weight is evaluated at the clocks of the contributions it
+        weights. Values may be shared only between equal contexts.
+        """
+        config = self.config
+        intensities = tuple(
+            frozenset(
+                {Context("grid", "mid", config.intensity_limit)}
+                | (
+                    {Context("point", "mid", config.intensity_limit, i)}
+                    if row.point_index is not None
+                    else set()
+                )
+            )
+            if row.targets
+            else frozenset()
+            for i, row in enumerate(self.rows)
+        )
+        limit = config.payment_limit
+        tasks: dict[int, frozenset[Context]] = {}
+        owners: dict[int, tuple[int, int]] = {}  # task -> (state, kind)
+        for spec in self.components:
+            kind = _KIND_INDEX[type(spec)]
+            for attachment in _attachments(spec):
+                task = cast(int, attachment.task_id)
+                if isinstance(attachment, DurationTargetPayment):
+                    state = attachment.state_index
+                    found = {Context("target", "left", limit, state, task)}
+                else:
+                    state = (
+                        attachment.source_index
+                        if isinstance(attachment, TransitionPayment)
+                        else attachment.state_index
+                    )
+                    phase: Literal["mid", "left"] = "left" if kind == 2 else "mid"
+                    found = {Context("grid", phase, limit)}
+                    if self.rows[state].point_index is not None:
+                        found.add(Context("point", phase, limit, state))
+                    if self.rows[state].incoming and kind == 0 and limit is None:
+                        found.add(Context("arrival", "mid", state=state))
+                    if self.rows[state].incoming and kind == 1:
+                        found.add(Context("chained", "mid", limit, state))
+                tasks[task] = tasks.get(task, frozenset()) | found
+                owners[task] = (state, kind)
+
+        def members(source: CashflowViewSource) -> set[int]:
             if isinstance(source, ComponentSource):
-                selected.add(source.component_index)
+                indices: tuple[int, ...] = (source.component_index,)
             elif isinstance(source, ComponentSumSource):
-                selected.update(source.component_indices)
+                indices = source.component_indices
             else:
-                # Total, ByState and ByKind include all components.
-                return self
-        if len(selected) == len(self.components):
-            return self
-        # An empty rate contributes zero and carries no event clock or task.
-        components = tuple(
-            component if i in selected else StateRateSpec(())
-            for i, component in enumerate(self.components)
-        )
-        return self._replace(
-            components=components, rows=_state_rows(self.reduced, points, components)
-        )
+                indices = tuple(range(len(self.components)))
+            found = {
+                cast(int, a.task_id)
+                for i in indices
+                for a in _attachments(self.components[i])
+            }
+            if isinstance(source, StateSource):
+                return {t for t in found if owners[t][0] == source.state_index}
+            if isinstance(source, KindSource):
+                return {t for t in found if owners[t][1] == source.kind_index}
+            return found
+
+        outputs: dict[str, frozenset[Context]] = {}
+        for view in self.views:
+            read = {t for source in view.sources for t in members(source)}
+            found = {c for t in read for c in tasks[t]}
+            if view.weight is not None:
+                phases = {"left" if owners[t][1] >= 2 else "mid" for t in read}
+                found |= {Context("time", phase) for phase in phases}  # type: ignore[arg-type]
+            outputs[view.name] = frozenset(found)
+        return PlanContexts(intensities, tasks, outputs)
 
     def streamed(self) -> tuple[bool, ...]:
         """Every leaf in a view shares its recording boundary."""
@@ -716,79 +794,358 @@ def _prepare_cashflow_components(
     return tuple(prepared)
 
 
-def prepare_cashflow_views(
-    declaration: CashflowDeclaration,
-    views: Mapping[str, CashflowView] | None,
-    reachable_states: tuple[str, ...],
-) -> PreparedCashflowViews:
-    frozen_views = validate_cashflow_views(declaration, views)
-    return _bind_views(declaration, frozen_views, reachable_states)
+# --- Output binding: the canonical query IR to a solver plan ----------------
 
 
-def _bind_views(
-    declaration: CashflowDeclaration,
-    frozen_views: tuple[tuple[str, CashflowView], ...],
-    reachable_states: tuple[str, ...],
-) -> PreparedCashflowViews:
-    component_index = {
-        name: i for i, (name, _component) in enumerate(declaration.components)
+def _one(t: Any, d: Any) -> float:
+    return 1.0
+
+
+_unit = Pointwise(_one)
+_KIND_INDEX: dict[type[Any], int] = {
+    StateRateSpec: 0,
+    TransitionLumpSpec: 1,
+    ScheduledEventSpec: 2,
+    DurationEventSpec: 3,
+}
+
+
+def _attachments(spec: CashflowComponentSpec) -> tuple[Any, ...]:
+    return spec.targets if isinstance(spec, DurationEventSpec) else spec.payments
+
+
+def _partition(spec: CashflowComponentSpec, state: int) -> CashflowComponentSpec:
+    """The attachments of ``spec`` at one source state, keeping task IDs."""
+    if isinstance(spec, DurationEventSpec):
+        return DurationEventSpec(
+            tuple(p for p in spec.targets if p.state_index == state)
+        )
+    if isinstance(spec, TransitionLumpSpec):
+        return TransitionLumpSpec(
+            tuple(p for p in spec.payments if p.source_index == state)
+        )
+    if isinstance(spec, ScheduledEventSpec):
+        return spec._replace(
+            payments=tuple(p for p in spec.payments if p.state_index == state)
+        )
+    return StateRateSpec(tuple(p for p in spec.payments if p.state_index == state))
+
+
+class _Part(NamedTuple):
+    """A bound component: a declared one, or its attachments at one state."""
+
+    component: int
+    kind: int
+    state: int | None
+
+
+def _sum(parts: Sequence[int]) -> CashflowViewSource:
+    return (
+        ComponentSource(parts[0])
+        if len(parts) == 1
+        else ComponentSumSource(tuple(parts))
+    )
+
+
+def _bind_payments(
+    components: CashflowComponentSpecs,
+    names: tuple[str, ...],
+    states: tuple[str, ...],
+    requests: Sequence[Request],
+    explicit: bool,
+) -> tuple[CashflowComponentSpecs, list[PreparedCashflowView]]:
+    """Retain only selected components and bind one source per output leaf.
+
+    Totals, state and kind groupings of every component use the solver's
+    aggregate sources unless ``explicit``: those sum every bound component,
+    which would include unit measures. Grouping a selection by state splits
+    its components by source state.
+    """
+    index = {name: i for i, name in enumerate(names)}
+
+    def selected(measure: PaymentMeasure) -> tuple[int, ...]:
+        chosen = names if measure.components is None else measure.components
+        return tuple(index[name] for name in chosen)
+
+    measures = [cast(PaymentMeasure, r.measure) for r in requests]
+    used = sorted({i for m in measures for i in selected(m)})
+    split = {
+        i
+        for m in measures
+        if m.group_by == "state" and (explicit or m.components is not None)
+        for i in selected(m)
     }
-    prepared: list[PreparedCashflowView] = []
-    for view_name, view in frozen_views:
-        # validate_cashflow_views normalizes scalar arrays and rejects all
-        # remaining non-callable ArrayLike weights.
-        weight = cast(Weight | Scalar | None, view.weight)
-        if isinstance(view, Raw):
-            if view.name is None:
-                leaf_names = declaration.names
-                sources = tuple(
-                    ComponentSource(component_index[name]) for name in leaf_names
-                )
-                output = "mapping"
+    parts: list[CashflowComponentSpec] = []
+    labels: list[_Part] = []
+    for i in used:
+        spec = components[i]
+        kind = _KIND_INDEX[type(spec)]
+        for state in range(len(states)) if i in split else (None,):
+            part = spec if state is None else _partition(spec, state)
+            if state is None or _attachments(part):
+                parts.append(part)
+                labels.append(_Part(i, kind, state))
+
+    def of(i: int) -> list[int]:
+        return [p for p, label in enumerate(labels) if label.component == i]
+
+    views: list[PreparedCashflowView] = []
+    for request, measure in zip(requests, measures, strict=True):
+        chosen = selected(measure)
+        group = measure.group_by
+        keys: tuple[str, ...]
+        if group == "component":
+            order = sorted(set(chosen))
+            keys = tuple(names[i] for i in order)
+            sources = tuple(_sum(of(i)) for i in order)
+        elif measure.components is None and not explicit:
+            if group is None:
+                keys, sources = (request.name,), (TotalSource(),)
+            elif group == "state":
+                keys = states
+                sources = tuple(StateSource(s) for s in range(len(states)))
             else:
-                leaf_names = (view.name,)
-                sources = (ComponentSource(component_index[view.name]),)
-                output = "single"
-        elif isinstance(view, Group):
-            leaf_names = (view_name,)
-            sources = (
-                ComponentSumSource(
-                    tuple(component_index[member] for member in view.members)
-                ),
-            )
-            output = "single"
-        elif isinstance(view, Total):
-            leaf_names = (view_name,)
-            sources = (TotalSource(),)
-            output = "single"
-        elif isinstance(view, ByState):
-            leaf_names = reachable_states
-            sources = tuple(
-                StateSource(index) for index, _state in enumerate(reachable_states)
-            )
-            output = "mapping"
-        elif isinstance(view, ByKind):  # pyright: ignore[reportUnnecessaryIsInstance]
-            leaf_names = (
-                "state_rate",
-                "transition_lump",
-                "scheduled_event",
-                "duration_event",
-            )
-            sources = tuple(KindSource(index) for index in range(4))
-            output = "mapping"
-        else:  # pragma: no cover - validated by validate_cashflow_views
-            raise TypeError(f"Unsupported cashflow view: {type(view)}.")
-        prepared.append(
+                keys = KINDS
+                sources = tuple(KindSource(k) for k in range(len(KINDS)))
+        elif group is None:
+            keys = (request.name,)
+            sources = (_sum([p for i in chosen for p in of(i)]),)
+        else:
+            members = [(p, labels[p]) for i in sorted(set(chosen)) for p in of(i)]
+            if group == "kind":
+                keys = KINDS
+                groups = [[p for p, x in members if x.kind == k] for k in range(4)]
+            else:
+                keys = states
+                groups = [
+                    [p for p, x in members if x.state == s] for s in range(len(states))
+                ]
+            sources = tuple(ComponentSumSource(tuple(g)) for g in groups)
+        views.append(
             PreparedCashflowView(
-                name=view_name,
-                terminal=view.terminal,
-                weight=weight,
+                name=request.name,
+                terminal=isinstance(request.evaluation, Terminal),
+                weight=measure.weight,
                 sources=sources,
-                leaf_names=tuple(leaf_names),
-                output=output,
+                leaf_names=keys,
+                output="single" if group is None else "mapping",
             )
         )
-    return tuple(prepared)
+    return tuple(parts), views
+
+
+def _bind_measures(
+    plan: SolverPlan,
+    state_space: StateSpace,
+    components: CashflowComponentSpecs,
+    requests: Sequence[Request],
+) -> tuple[CashflowComponentSpecs, list[PreparedCashflowView]]:
+    """Append one unit payment per distinct state or edge, in its own namespace.
+
+    Payment sources never refer to these components, so payment totals can
+    never include a count or exposure.
+    """
+    # One unit component per distinct state or edge, shared by its requests.
+    slots: list[int] = []
+    keys: dict[object, int] = {}
+    units: dict[str, CashflowComponent] = {}
+    for request in requests:
+        measure = request.measure
+        if isinstance(measure, CountMeasure):
+            key, unit = measure.edge, TransitionLump({measure.edge: _unit})
+        else:
+            assert isinstance(measure, ExposureMeasure)
+            key, unit = measure.state, StateRate({measure.state: _unit})
+        if key not in keys:
+            keys[key] = len(units)
+            units[request.name] = unit
+        slots.append(len(components) + keys[key])
+    declaration = state_space.cashflows(units)
+    # Pruning can leave holes in the task numbering; start after the last.
+    last = max(
+        (a.task_id for spec in components for a in _attachments(spec)), default=-1
+    )
+    bound = _prepare_cashflow_components(
+        declaration,
+        plan.reduced.reachable_states,
+        plan.reduced.solver_matrix,
+        task_start=last + 1,
+    )
+    views = [
+        PreparedCashflowView(
+            name=request.name,
+            terminal=isinstance(request.evaluation, Terminal),
+            weight=None,
+            sources=(ComponentSource(slot),),
+            leaf_names=(request.name,),
+            output="single",
+        )
+        for request, slot in zip(requests, slots, strict=True)
+    ]
+    return components + bound, views
+
+
+def _bind_occupancy(
+    plan: SolverPlan, query: LogicalQuery, steps_per_unit: int
+) -> SolverPlan:
+    """Bind one or more snapshot schedules on a common base interval."""
+    steps = plan.config.n_steps
+    intervals: dict[tuple[str, ...], int] = {}
+    minimums: dict[tuple[str, ...], int] = {}
+    for request in query.occupancy:
+        path = () if query.single else (request.name,)
+        minimum = cast(OccupancyMeasure, request.measure).minimum_steps
+        if type(minimum) is not int or minimum < 0:
+            raise ValueError("minimum_steps must be a nonnegative integer.")
+        if plan.config.width < steps and minimum >= plan.config.width:
+            raise ValueError(
+                "Duration threshold lies beyond the compressed tail cutoff."
+            )
+        every = cast(Snapshot, request.evaluation).every
+        if every is None:
+            every = plan.record_every
+        else:
+            every = _validate_positive_integer("every", every)
+            if steps % every:
+                raise ValueError("every must divide the step count.")
+        intervals[path] = every
+        minimums[path] = minimum
+    if query.single and intervals[()] == plan.record_every:
+        # One schedule on the recording grid keeps the plain reductions.
+        if minimums[()] == 0:
+            return plan
+        reducer = DurationOccupancy(minimums[()], steps_per_unit)
+        return plan._replace(probability=reducer, output=DurationOccupancy)
+    base = math.gcd(*intervals.values())
+    occupancy = OccupancySet(
+        tuple(
+            OccupancySnapshot(path, minimums[path], every // base)
+            for path, every in intervals.items()
+        ),
+        steps_per_unit,
+    )
+    return plan._replace(record_every=base, probability=occupancy, output=OccupancySet)
+
+
+def _bind_parts(
+    plan: SolverPlan, query: LogicalQuery, parts: Mapping[str, Part]
+) -> SolverPlan:
+    """Bind a layout of numerical state components with its reference reducer.
+
+    Each layout is one of the built-in probability outputs; its reducer is
+    the JAX implementation and the bound parts give every other engine the
+    same leaves.
+    """
+    layout = tuple(parts.items())
+    for output, legacy in LEGACY_PARTS.items():
+        if legacy == layout:
+            break
+    else:
+        raise ValueError(
+            "Occupancy parts are available only in the built-in layouts: "
+            f"{[dict(p) for p in LEGACY_PARTS.values()]}."
+        )
+    for request in query.occupancy:
+        measure = cast(OccupancyMeasure, request.measure)
+        if measure.minimum_steps or cast(Snapshot, request.evaluation).every:
+            raise ValueError(
+                "Occupancy parts take neither a minimum duration nor a schedule."
+            )
+    bound = tuple(((name,) if name else (), part) for name, part in layout)
+    if output is Full and plan.config.probability_limit is None:
+        # Without compression there is no tail to report.
+        bound = tuple(item for item in bound if item[1] != "tail")
+    return plan._replace(
+        probability=resolve_callback(
+            cast(ProbabilityOutput, output()), plan.reduced.reachable_states
+        ),
+        output=output,
+        parts=bound,
+    )
+
+
+def bind_outputs(
+    plan: SolverPlan,
+    query: LogicalQuery,
+    declaration: CashflowDeclaration | None,
+    state_space: StateSpace,
+    points: tuple[str, ...],
+    steps_per_unit: int,
+) -> SolverPlan:
+    """The only binder from the canonical query IR to a solver plan.
+
+    ``plan`` holds the dynamics and every declared component; this selects
+    the probability reduction, snapshot schedules, components and views.
+    """
+    states = plan.reduced.reachable_states
+    # Streams without their own interval follow the requested record_every
+    # even when several occupancy schedules lower the base snapshot interval.
+    requested = plan.record_every
+    parts: dict[str, Part] = {
+        r.name: cast(OccupancyMeasure, r.measure).part for r in query.occupancy
+    }
+    if any(part != "state" for part in parts.values()):
+        plan = _bind_parts(plan, query, parts)
+    elif query.occupancy:
+        plan = plan._replace(
+            probability=resolve_callback(StateProbability(), states),
+            output=StateProbability,
+        )
+        plan = _bind_occupancy(plan, query, steps_per_unit)
+    else:
+        plan = plan._replace(
+            probability=resolve_callback(query.probability, states),
+            output=None if query.probability is None else type(query.probability),
+        )
+    if query.checkpoint_every is not None:
+        every = _validate_positive_integer("checkpoint_every", query.checkpoint_every)
+        reducer = plan.probability
+        if not isinstance(reducer, OccupancySet):
+            raise ValueError("checkpoint_every requires several occupancy schedules.")
+        if every % plan.record_every or plan.config.n_steps % every:
+            raise ValueError(
+                "checkpoint_every must be a multiple of the snapshot base "
+                "and divide the step count."
+            )
+        plan = plan._replace(
+            probability=reducer._replace(group=every // plan.record_every)
+        )
+
+    payments = [r for r in query.flows if isinstance(r.measure, PaymentMeasure)]
+    measures = query.measures
+    if payments and declaration is None:
+        raise ValueError("Payment queries require cashflows.")
+    components, views = _bind_payments(
+        plan.components,
+        declaration.names if declaration is not None else (),
+        states,
+        payments,
+        explicit=bool(measures),
+    )
+    if measures:
+        components, more = _bind_measures(plan, state_space, components, measures)
+        views.extend(more)
+    requests = {r.name: r for r in query.flows}
+    for i, view in enumerate(views):
+        evaluation = requests[view.name].evaluation
+        if isinstance(evaluation, Terminal):
+            continue
+        every = cast(Interval, evaluation).every
+        if every is None:
+            every = requested
+        else:
+            every = _validate_positive_integer("every", every)
+            if plan.config.n_steps % every:
+                raise ValueError(
+                    "every requires an interval and must divide the step count."
+                )
+        views[i] = view._replace(every=None if every == plan.record_every else every)
+    return plan._replace(
+        has_cashflows=query.cashflows or bool(query.flows),
+        components=components,
+        views=tuple(views),
+        rows=_state_rows(plan.reduced, points, components),
+    ).prune_fields()
 
 
 def prepare_solve(
@@ -807,8 +1164,10 @@ def prepare_solve(
     payment_duration_limit: float | None = None,
     probability_duration_limit: float | None = None,
     derived: Derived | None = None,
+    query: LogicalQuery | None = None,
     **kwargs: Any,
 ) -> tuple[SolverPlan, _SolveInputs, Placement]:
+    """Bind a solve. ``query`` replaces ``probability`` and ``cashflow_views``."""
     if "freeze_initial" in kwargs:
         raise TypeError("solve() got an unexpected keyword argument 'freeze_initial'")
     if "callback" in kwargs:
@@ -849,12 +1208,14 @@ def prepare_solve(
         raise TypeError("cashflows must be a CashflowDeclaration or None.")
     if cashflows is not None and cashflows.state_space is not model.state_space:
         raise ValueError("cashflows must be declared from model.state_space.")
-    if cashflows is not None:
+    if query is None:
         # Report invalid views before evaluating fields or reducing the model.
-        # ByState sources are bound to reachable-state indices after reduction.
-        frozen_views = validate_cashflow_views(cashflows, cashflow_views)
-    else:
-        frozen_views = ()
+        query = from_legacy(
+            probability,
+            validate_cashflow_views(cashflows, cashflow_views)
+            if cashflows is not None
+            else None,
+        )
 
     kwargs, shared = split_shared(kwargs)
     field_graph = FieldGraph.build(
@@ -878,7 +1239,6 @@ def prepare_solve(
         _build_duration_grids(horizon, solver_steps, width, probability_duration_limit),
     )
     step_size = 1 / steps_per_unit
-    prob_callback = resolve_callback(probability, reduced.reachable_states)
     prepared_cashflow_components = _prepare_cashflow_components(
         cashflows,
         reduced.reachable_states,
@@ -891,11 +1251,6 @@ def prepare_solve(
         intensity_duration_limit,
         payment_duration_limit,
         probability_duration_limit,
-    )
-    prepared_cashflow_views = (
-        _bind_views(cashflows, frozen_views, reduced.reachable_states)
-        if cashflows is not None
-        else ()
     )
 
     distribution_batch = canonical.batch_size
@@ -925,17 +1280,24 @@ def prepare_solve(
         reduced,
         step_size,
         record_every,
-        prob_callback,
-        type(probability) if probability is not None else None,
-        cashflows is not None,
+        resolve_callback(None, ()),
+        None,
+        False,
         prepared_cashflow_components,
-        prepared_cashflow_views,
+        (),
         duration_config,
         field_graph,
         rows,
     )
     return (
-        plan.bind_payments(canonical.states).prune_fields(),
+        bind_outputs(
+            plan,
+            query,
+            cashflows,
+            model.state_space,
+            canonical.states,
+            steps_per_unit,
+        ),
         _SolveInputs(
             canonical,
             batch_size,

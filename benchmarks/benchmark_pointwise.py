@@ -40,10 +40,13 @@ def disability(batch, gpu, *, shared, limits):
         "pointwise-jax": run("public"),
         "array-automatic-jax": run("automatic"),
         "pointwise-automatic-jax": run("public-automatic"),
+        # Prepared inside the solve from the public model, without hand wiring.
+        "pointwise-prepared-jax": run("public-prepared"),
     }
     if gpu:
         functions["array-automatic-pallas"] = run("automatic", "pallas")
         functions["pointwise-automatic-pallas"] = run("public-automatic", "pallas")
+        functions["pointwise-prepared-pallas"] = run("public-prepared", "pallas")
     return functions, inputs(batch), None
 
 
@@ -96,16 +99,26 @@ def trees(batch, gpu):
 def income_protection(batch, gpu):
     members = product.portfolio(batch, jnp.result_type(float))
 
-    def run(form):
-        return lambda members: product.solve(form, members, horizon=30)
+    def run(form, engine=None, prepare=False):
+        return lambda members: product.solve(
+            form, members, horizon=30, engine=engine, prepare=prepare
+        )
 
-    # The pointwise form interpolates shared tables, which forced Pallas
-    # does not lower. Both forms run on ordinary JAX.
-    return (
-        {"array-jax": run("array"), "pointwise-jax": run("pointwise")},
-        (members,),
-        None,
-    )
+    # Interpolated shared tables do not lower to Pallas inside the loop;
+    # preparation moves them out, so only the prepared form runs on Pallas.
+    functions = {
+        "array-jax": run("array"),
+        "pointwise-jax": run("pointwise"),
+        "pointwise-prepared-jax": run("pointwise", "jax", True),
+    }
+    if gpu:
+        functions["pointwise-prepared-pallas"] = run("pointwise", "pallas", True)
+    return functions, (members,), None
+
+
+# Cashflow leaves reach thousands and cancel to near zero in some states;
+# Pallas float32 arithmetic then differs by up to ~1e-5 absolute there.
+TOLERANCE = {"income_protection": 2e-5}
 
 
 WORKLOADS = {
@@ -129,7 +142,14 @@ def main():
     for batch in args.batches:
         for name in args.workloads:
             functions, data, mass = WORKLOADS[name](batch, gpu)
-            result = compare(functions, data, batch, args.repeats, mass=mass)
+            result = compare(
+                functions,
+                data,
+                batch,
+                args.repeats,
+                mass=mass,
+                atol=TOLERANCE.get(name, 1e-6),
+            )
             variants: dict = result["variants"]  # type: ignore[assignment]
             for label, stats in variants.items():
                 if label.endswith("pallas") and not stats["triton_calls"]:

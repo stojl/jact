@@ -9,6 +9,9 @@ pip install -e ".[dev]"           # install with dev deps (pyright, ruff, pytest
 pyright                           # type check (uses pyproject include = src/jact, tests)
 ruff check src/jact               # lint (imports, style, unused code)
 pytest -n 4                       # run all tests in 4 processes (~2 min on CPU)
+pytest -n auto -m "not slow" --compile-cache=/dev/shm/jact-xla-cache
+                                  # fast edit loop: ~27 s cold, ~12 s rerun
+                                  # (the `slow` table lives in tests/conftest.py)
 pytest tests/test_state_space.py  # run one file
 pytest -k test_reachable_from     # run tests matching a name
 pytest -x                         # stop on first failure
@@ -41,6 +44,10 @@ specification in the repo.
 - `solve()` returns a `ModelResult` dataclass with attribute access
   (`result.states`, `result.probability`, `result.cashflows`). It is registered
   as a JAX PyTree, with `states` as static aux data.
+- Every output request (queries, `probability` reducers, `cashflow_views`)
+  lowers to the canonical query IR in `src/jact/_query_ir.py`;
+  `_planning.bind_outputs` is the only binder from it to a `SolverPlan`, and
+  `SolverPlan.contexts()` records where each function is sampled.
 - Cashflows are declared from a `StateSpace` and aggregated per solve through
   `cashflow_views`. Streamed cashflows use interval accumulation; probability
   output uses snapshot semantics.

@@ -591,10 +591,16 @@ inputs against the schema, so callers can pass plain arrays.
 
 `jact.experimental.compile_plan(model, schema, *, horizon, steps_per_unit,
 batch_size, dtype=None, engine="jax", probability=..., cashflows=None,
-cashflow_views=None, record_every=1, **options)` compiles one executable
+cashflow_views=None, record_every=1, occupancy=None, payments=None,
+measures=None, checkpoint_every=None, policy_results=True, prepare=False,
+reassociate=True, **options)`
+compiles one executable
 for `batch_size` policies before any data arrive. The schema must declare
 `initial_states`. `options` are the keyword-only solve options such as
-duration limits and `derived`.
+duration limits and `derived`. The outputs are either a
+[query](#queries) (`occupancy`, `payments`, `measures` and
+`checkpoint_every`, as for `PointwiseSolver.query`) or the legacy
+`probability` and `cashflow_views`; passing both raises `TypeError`.
 
 ```python
 plan = jact.experimental.compile_plan(
@@ -606,14 +612,48 @@ portfolio = plan.run(initial, age=ages, risk=features, selection=selection)
 portfolio.result      # ModelResult for every policy, in input order
 portfolio.totals      # {"pv": total over all policies}
 portfolio.batches     # executions of the compiled program
+
+plan = jact.experimental.compile_plan(
+    model, schema, horizon=30, steps_per_unit=12, batch_size=4096,
+    cashflows=cashflows, record_every=12,
+    occupancy=Occupancy(),
+    payments={"pv": Payments(weight=discount, terminal=True)},
+    measures={"claims": TransitionCount(("active", "disabled"), terminal=True)},
+)
+portfolio = plan.run(initial, age=ages, risk=features, selection=selection)
+portfolio.result      # QueryResult for every policy, in input order
+portfolio.totals      # {"pv": ..., "claims": ...} over all policies
 ```
 
 `run(initial, **inputs)` takes any number of policies. It splits them into
 batches of `batch_size`, pads the final batch with copies of its last
 policy at zero initial mass and drops the padded rows. Every terminal
-cashflow leaf is also summed over the portfolio in `totals`. `initial` is
-any form accepted by `solve` whose declared initial states equal the
-schema's.
+payment, measure or cashflow view leaf is also summed over the portfolio
+in `totals`; the executable sums each batch under a valid-row mask, so
+padded rows never contribute. `initial` is any form accepted by `solve`
+whose declared initial states equal the schema's.
+
+`portfolio.sums` has the structure of the result with every leaf summed
+over valid policies: occupancy per snapshot and state, interval flows per
+interval and terminal flows as scalars. A plan compiled with
+`policy_results=False` returns only these sums (`portfolio.result` is
+`None`), so the executable never materializes per-policy outputs.
+
+`stream(chunks, **shared)` values a portfolio that arrives in pieces.
+`chunks` yields `(initial, policy_inputs)` pairs of any size, held on the
+host; shared inputs are passed once as keywords and stay on the device.
+Batches are sliced from each chunk on the host and transferred one at a
+time, so device memory depends on the batch and chunk size, not on the
+portfolio. The last batch of each chunk is padded, so chunks that are
+multiples of `batch_size` avoid that work. Per-policy results, if
+compiled, are gathered on the host in input order.
+
+```python
+plan = jact.experimental.compile_plan(..., policy_results=False)
+portfolio = plan.stream(read_chunks(), rates=tables)
+portfolio.totals["pv"]        # portfolio present value
+portfolio.sums.occupancy      # (snapshots, states) expected policy counts
+```
 
 Inputs bind through the schema, so shared inputs can be passed as plain
 arrays. New values of the same shape and dtype, including new tables,
@@ -621,8 +661,8 @@ reuse the executable. `plan.compilations` stays at one and
 `plan.executions` counts batches. A different initial-state set, input
 structure, shape or dtype raises `ValueError`. The grid, horizon, outputs
 and model are fixed when the plan is compiled; passing them to `run` raises
-`TypeError`. Compiled plans need a built-in probability output or `None`.
-`engine` selects `"jax"`, `"pallas"` or `"auto"` as for
+`TypeError`. Legacy compiled plans need a built-in probability output or
+`None`. `engine` selects `"jax"`, `"pallas"` or `"auto"` as for
 [`pointwise_solver`](#experimental-pointwise-gpu-solver).
 
 ### Mixing with array-aware callables
@@ -1135,12 +1175,30 @@ Validation and defaults:
 
 ### Experimental pointwise GPU solver
 
-`jact.experimental.pointwise_solver(model, *, engine="auto", schema=None)`
-returns a reusable `PointwiseSolver`. Its `solve` method takes the same
-arguments and returns the same `ModelResult` as `model.solve`. Engine
-selection is separate so `engine` and `backend` remain valid covariate
-names. An optional [`InputSchema`](#input-schema) binds and checks the
-inputs of every call.
+`jact.experimental.pointwise_solver(model, *, engine="auto", schema=None,
+prepare=False, reassociate=True)` returns a reusable `PointwiseSolver`. Its `solve` method
+takes the same arguments and returns the same `ModelResult` as
+`model.solve`. Engine selection is separate so `engine` and `backend`
+remain valid covariate names. An optional [`InputSchema`](#input-schema)
+binds and checks the inputs of every call.
+
+With `prepare=True` the solver traces the model's pointwise intensities
+and state-rate and transition-lump payments into one program, finds
+values that depend only on the policy, on the policy and time, or on
+duration, and computes them once before the time loop. Policy inputs form
+one row and `Shared` inputs are parameters, so new tables at the same
+shapes reuse a compiled solve. Pointwise derived fields that a function
+reads are computed in the same program, so values shared through them are
+prepared once. Functions that read array-aware fields or `**kwargs`,
+grouped and `exits` intensities, events and array-aware callables are
+evaluated as usual. Sums and products may be regrouped so
+that operands with the same dependencies combine first, so results can
+differ from `prepare=False` by rounding; `reassociate=False` keeps the
+written order. Constants are folded exactly in either case. Prepared values are
+runtime operands of the solve, so use it under `jax.jit` or in a
+[compiled plan](#compiled-plans) (`compile_plan(..., prepare=True)`);
+`explain` reports each prepared value and its bytes. Preparation stays
+opt-in until its placement decisions come from measured costs.
 
 **Calling the factory promises locality.** Each intensity, payment, weight
 and derived field must give the same answer for a policy and duration cell

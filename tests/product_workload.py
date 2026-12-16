@@ -229,9 +229,15 @@ def solve(
     *,
     horizon: int = 10,
     steps_per_unit: int = 12,
+    engine: str | None = None,
+    prepare: bool = False,
     **options: Any,
 ):
-    """Value the portfolio. ``rates`` are the shared tables of the pointwise form."""
+    """Value the portfolio. ``rates`` are the shared tables of the pointwise form.
+
+    ``engine`` solves through ``pointwise_solver`` with that engine and
+    ``prepare``; by default the pointwise form uses ``model.solve``.
+    """
     pw = form == "pointwise"
     model, flows = pointwise_model() if pw else array_model()
     dtype = inputs["age"].dtype
@@ -255,7 +261,16 @@ def solve(
     }
     if pw:
         data["rates"] = Shared(rates if rates is not None else tables(dtype))
-    return model.solve(
+    solve = (
+        model.solve
+        if engine is None
+        else jact.experimental.pointwise_solver(
+            model,
+            engine=engine,  # type: ignore[arg-type]
+            prepare=prepare,
+        ).solve
+    )
+    return solve(
         initial=initial,
         horizon=horizon,
         steps_per_unit=steps_per_unit,

@@ -128,7 +128,14 @@ def _preparation(model: Model, cashflows: Any) -> tuple[Mapping[str, Any], ...]:
 class PointwiseSolver:
     """Reusable solver. See pointwise_solver for the callback contract."""
 
-    def __init__(self, model: Model, engine: Engine, schema: InputSchema | None = None):
+    def __init__(
+        self,
+        model: Model,
+        engine: Engine,
+        schema: InputSchema | None = None,
+        prepare: bool = False,
+        reassociate: bool = True,
+    ):
         if engine not in ("auto", "jax", "pallas"):
             raise ValueError("engine must be 'jax', 'pallas' or 'auto'.")
         if schema is not None and not isinstance(schema, InputSchema):
@@ -136,6 +143,19 @@ class PointwiseSolver:
         self.model = model
         self.engine = engine
         self.schema = schema
+        self.prepare = bool(prepare)
+        self.reassociate = bool(reassociate)
+
+    def _automatic(self, plan: SolverPlan, inputs: _SolveInputs, records=None):
+        """Prepare pointwise functions in one graph when requested."""
+        if not self.prepare:
+            return plan
+        from ._pointwise import prepare_plan
+        from ._rewrite import FloatPolicy
+
+        rule = getattr(self, "_rule", "jax" if self.engine == "jax" else None)
+        numerics = FloatPolicy(reassociate=self.reassociate)
+        return prepare_plan(plan, inputs, rule, records, numerics)
 
     def _prepare(self, args: tuple[Any, ...], kwargs: dict[str, Any]):
         if self.schema is not None:
@@ -144,6 +164,7 @@ class PointwiseSolver:
             bound, _ = self.schema.bind(inputs)
             kwargs.update(bound)
         plan, inputs, placement = prepare_solve(self.model, *args, **kwargs)
+        plan = self._automatic(plan, inputs)
         states = self.schema.initial_states if self.schema is not None else None
         if states is not None and inputs.initial.states != states:
             raise ValueError(
@@ -194,6 +215,10 @@ class PointwiseSolver:
         """Validate solve arguments and report dispatch without running a kernel."""
         preparation = _preparation(self.model, kwargs.get("cashflows"))
         plan, inputs, placement = self._prepare(args, kwargs)
+        if self.prepare:
+            from ._pointwise import placement_records
+
+            preparation += placement_records(plan.consumers())
         decision = self._select(plan, inputs, placement)
         storage = decision.storage
         if decision.engine == "jax":
@@ -253,7 +278,12 @@ class PointwiseSolver:
 
 
 def pointwise_solver(
-    model: Model, *, engine: Engine = "auto", schema: InputSchema | None = None
+    model: Model,
+    *,
+    engine: Engine = "auto",
+    schema: InputSchema | None = None,
+    prepare: bool = False,
+    reassociate: bool = True,
 ) -> PointwiseSolver:
     """Opt in to policy- and duration-local evaluation.
 
@@ -263,8 +293,13 @@ def pointwise_solver(
     jit and vmap. Explicit devices select policy shards.
     Use model.solve for general callbacks and differentiation. A schema
     checks every call's inputs and supplies their shared bindings.
+    ``prepare=True`` traces the pointwise intensities and payments into one
+    graph and prepares their reusable values inside the solve; run it under
+    ``jax.jit`` or a compiled plan, since prepared values are runtime operands.
+    ``reassociate=False`` keeps the written order of sums and products in
+    prepared programs instead of grouping operands by dependency class.
     """
-    return PointwiseSolver(model, engine, schema)
+    return PointwiseSolver(model, engine, schema, prepare, reassociate)
 
 
 # --- Public occupancy and contribution queries ------------------------------
@@ -426,6 +461,7 @@ def _query(
         checkpoint_every=checkpoint_every,
         **kwargs,
     )
+    plan = solver._automatic(plan, inputs)
     result = solver._execute(plan, inputs, placement)
     flows = dict(result.cashflows or {})
     return QueryResult(

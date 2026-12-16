@@ -157,3 +157,51 @@ function is traced once more per call site to find its dependencies. With
 automatic preparation it was within 7% either way. On Pallas it was within
 11% except for the care fields, which took 19–38% longer to compile
 (1,037 against 872 ms at 8,192 policies).
+
+## Automatic preparation in the solve (B2)
+
+`pointwise_solver(model, prepare=True)` traces the public model's pointwise
+intensities and payments into one graph and prepares them inside the solve,
+with no hand wiring. The [runner](../../../benchmarks/benchmark_pointwise.py)
+adds `pointwise-prepared-*` next to the hand-wired `pointwise-automatic-*`
+variants: [gpu-f32-prepared.jsonl](gpu-f32-prepared.jsonl), 20 interleaved
+samples, 8,192 policies, float32, one RTX A4000.
+
+| Workload | Hand-wired JAX | Prepared JAX | Hand-wired Pallas | Prepared Pallas |
+| --- | ---: | ---: | ---: | ---: |
+| Disability | 77.44 (77.19–77.72) | 77.84 (77.32–78.40) | 14.97 (14.12–15.55) | 15.24 (14.69–15.63) |
+| Shared | 105.57 (105.26–105.90) | 105.81 (105.41–106.14) | 16.61 (15.75–17.36) | 17.00 (16.35–17.29) |
+| Limited | 39.72 (38.91–42.47) | 44.56 (39.15–47.95) | 10.33 (9.53–11.18) | 10.26 (9.60–11.13) |
+
+Placement decisions and prepared bytes equal the hand-wired binding
+([test](../../../tests/test_pointwise_compiler.py)), and so does compiled
+scratch. The limited JAX median was bimodal in the eight-variant harness
+only: a [paired run](prepared_paired.py) of the three limited JAX programs
+([results](prepared-paired.jsonl)) gave 38.50 ms hand-wired, 38.49 ms
+hand-wired with the tables also passed as a solve input, and 38.43 ms
+prepared in the solve, all with 32.45 MB of scratch.
+
+A first run exposed a defect fixed before these results: policy blocking
+counted the keys of a dict of policy inputs instead of its rows, so
+preparation ran unblocked and doubled scratch (70.8 MB).
+
+### Derived fields in the prepared graph
+
+Pointwise derived fields are now computed inline in the prepared program, so
+the [income protection model](../../../tests/product_workload.py), whose
+rates read attained age, cover and benefit through derived fields, is
+prepared without hand wiring. Preparation also moves its interpolated
+tables out of the loop, so the model now runs on forced Pallas, which
+cannot lower interpolation inside the kernel. 30 years, monthly steps,
+float32, one RTX A4000, 10 interleaved samples;
+[raw results](gpu-f32-income-prepared.jsonl).
+
+| Policies | Array JAX | Pointwise JAX | Prepared JAX | Prepared Pallas |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,025 | 43.82 (43.29–43.95) | 44.73 (44.43–45.49) | 13.04 (13.02–13.11) | 2.21 (2.18–2.28) |
+| 8,192 | 105.82 (105.74–105.95) | 108.19 (107.50–108.84) | 84.06 (83.42–84.69) | 15.70 (15.48–16.52) |
+
+Every variant passed the correctness check against the array form with an
+absolute tolerance of 2e-5 for this workload (`TOLERANCE` in the runner):
+its cashflow leaves reach thousands and cancel to about 0.1 in some
+states, where Pallas float32 arithmetic differed by up to 7.6e-6.

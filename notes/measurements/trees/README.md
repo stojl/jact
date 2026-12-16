@@ -77,3 +77,50 @@ same hardware and protocol as above.
   separately because the joint trees cannot be prepared as a class.
   Deciding whether those sub-branches are worth their storage needs the
   measured cost model.
+
+## Duration splits evaluated by region (B5, B6)
+
+The analysis now finds values that read duration only through comparisons
+with constants or parameters ([`_analysis.regions`](../../../src/jact/_analysis.py)).
+Such a value is constant between its thresholds, so instead of a
+policy-by-step array of exact-point values the compiler stores the sorted
+thresholds, the value inside each interval and the value at each threshold,
+and an exact point counts the thresholds below its duration (on JAX and in
+the Pallas kernel). In the 32-tree fixture all nine exact-duration cuts
+qualify, with 3 distinct split thresholds among them. Same protocol and
+hardware as above; [raw results](ensemble-regions.jsonl).
+
+| Policies | Trees | Ordinary JAX | Tree, JAX | Class, JAX | Placed, JAX | Tree, Pallas | Class, Pallas | Prepared MB (tree / class / placed) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,025 | 8 | 10.43 | 10.94 | 10.50 | 10.23 | 1.60 | 1.41 | 4.44 / 1.48 / 0.01 |
+| 1,025 | 32 | 12.56 | 15.54 | 14.21 | 11.36 | 3.38 | 1.93 | 17.76 / 1.49 / 0.04 |
+| 8,192 | 8 | 86.80 | 89.52 | 87.54 | 87.07 | 11.48 | 10.09 | 35.43 / 11.83 / 0.10 |
+| 8,192 | 32 | 88.41 | 104.00 | 88.98 | 88.13 | 27.33 | 15.52 | 141.81 / 11.84 / 0.29 |
+
+* **Storage.** With grouping by class, prepared storage at 32 trees and
+  8,192 policies fell from 118.01 to 11.84 MB (90%); without grouping
+  from 330.55 to 141.81 MB. What remains is the policy-time class and the
+  duration grids.
+* **Pallas.** The grouped solve was unchanged within noise (15.52 ms,
+  14.81–15.91, against 15.91 ms, 14.88–16.42). One prepared value per tree
+  regressed from 23.74 to 27.33 ms (25.13–28.94 against 21.44–25.83): its
+  51 cuts each count thresholds at every exact point. It is not the
+  default, but it shows the lookup is not free when many cuts share few
+  thresholds; merging the region tables of cuts with common thresholds is
+  the obvious next step.
+* **JAX.** Grouped preparation with the Pallas rule now matches ordinary JAX
+  (88.98 against 88.41 ms; it was 94.39), and the JAX rule is unchanged.
+* **Exactness.** Grid values are byte-identical to the previous preparation,
+  exact points agree with the unprepared function at, just below and just
+  above each threshold ([test](../../../tests/test_pointwise_compiler.py)),
+  and leaf updates still reuse every executable (maximum error under 1e-4
+  against a fresh ordinary solve).
+
+**Shared thresholds.** Cuts with the same thresholds now share one sorted
+array, and the kernel counts thresholds once per point for all of them
+([raw results](ensemble-regions-shared.jsonl)). At 32 trees and 8,192
+policies one cut per tree on Pallas took 25.00 ms (23.50–26.47), down from
+27.33 ms and overlapping the original point arrays (23.74, 21.44–25.83); at
+1,025 policies 3.07 ms against 3.38 (originally 2.87). The grouped solve
+was unchanged (15.57 ms, 15.06–15.90) and storage stayed at 11.84 MB.
+

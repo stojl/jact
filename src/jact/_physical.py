@@ -8,9 +8,9 @@ from typing import TYPE_CHECKING, Any, NamedTuple, cast
 import jax
 
 from ._cashflow_ir import DurationEventSpec, ScheduledEventSpec
-from .probability import Density, Full
 
 if TYPE_CHECKING:
+    from ._analysis import Analysis
     from ._planning import SolverPlan
 
 
@@ -42,7 +42,7 @@ def gpu_stages(plan: SolverPlan, moving: bool) -> tuple[Stage, ...]:
     steps, record = plan.config.n_steps, plan.record_every
     # A ring holds retained cells and one tail / final overflow slot.
     # Grid outputs write all cells (including future zeros) in each snapshot.
-    if moving and (plan.config.width < steps or plan.output in (Density, Full)):
+    if moving and (plan.config.width < steps or "density" in plan.probability_paths()):
         width = max(64, 1 << plan.config.width.bit_length())
         return (Stage(0, steps, width, plan.records, min(8, max(1, width // 512))),)
     stages = []
@@ -147,3 +147,47 @@ def scan_config(plan: SolverPlan, placement: Placement) -> _DurationConfig:
         progressive=placement.grow,
         interval_views=plan.streamed(),
     )
+
+
+def place(analysis: Analysis, engine: str | None = None) -> dict[str, dict[Any, str]]:
+    """Choose the candidates to prepare outside the loop for each output.
+
+    The baseline heuristic: keep links and cheap arithmetic in the loop. Cut
+    at expensive scalar operations, at the sum of expensive terms with one
+    dependency class, or at the boundary of a reused policy predictor. With
+    ``engine="jax"`` time- and duration-dependent values are prepared only
+    when they contain a lookup such as interpolation: measured tree
+    ensembles ran faster in the loop on JAX, where prepared storage grew
+    with every tree. Only policy, policy-time and duration classes can be
+    prepared.
+    """
+    if engine not in (None, "jax", "pallas"):
+        raise ValueError("engine must be 'jax', 'pallas' or None.")
+    kinds: dict[Any, str] = {}
+    upstream_uses: dict[Any, int] = {}
+    for a in analysis.annotations:
+        v = a.var
+        upstream_uses[v] = max((upstream_uses.get(o, 0) for o in a.operands), default=0)
+        if not a.candidate:
+            continue
+        axes = a.dependencies
+        expensive = a.heavy
+        if engine == "jax" and axes != {"policy"}:
+            expensive = expensive and a.lookup
+        if axes == {"policy"} and (a.depth >= 5 or expensive):
+            # Prefer the common predictor to cheap consumer-specific
+            # transformations of that predictor.
+            if upstream_uses[v] <= len(a.consumers):
+                kinds[v] = "policy"
+                upstream_uses[v] = len(a.consumers)
+        elif expensive and axes == {"time", "policy"}:
+            kinds[v] = "policy_time"
+        elif expensive and axes == {"duration"}:
+            kinds[v] = "duration"
+    # Stop walking at each cut.
+    return {
+        name: {
+            v: kind for v, kind in kinds.items() if v in analysis.needed(output, kinds)
+        }
+        for name, output in analysis.outputs.items()
+    }

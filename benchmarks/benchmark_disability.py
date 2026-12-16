@@ -132,7 +132,9 @@ def public(fn):
     return pointwise(lambda t, d, *, features, tables: fn(t, d, features, tables))
 
 
-PUBLIC = ("public", "public-automatic")
+# "public-prepared" is the public model with automatic preparation in the
+# solve: no hand wiring, unlike "public-automatic".
+PUBLIC = ("public", "public-automatic", "public-prepared")
 
 
 def rates(mode, x, prior, tables, shared, limits, block, diagnostics=None):
@@ -141,7 +143,7 @@ def rates(mode, x, prior, tables, shared, limits, block, diagnostics=None):
         callbacks.update(onset=onset, mortality=mortality, income=income)
     if mode in PUBLIC:
         callbacks = {k: public(fn) for k, fn in callbacks.items()}
-    if mode == "public":
+    if mode in ("public", "public-prepared"):
         return callbacks
     if mode in ("ordinary", "pointwise"):
         bind = ordinary if mode == "ordinary" else vectorize
@@ -231,7 +233,9 @@ def value(
         return jnp.exp(-0.03 * t)
 
     discount = mark(discount)
-    solver = jact.experimental.pointwise_solver(model, engine=engine)
+    solver = jact.experimental.pointwise_solver(
+        model, engine=engine, prepare=mode == "public-prepared"
+    )
     options = dict(
         initial=initial,
         horizon=30,
@@ -243,7 +247,7 @@ def value(
         probability_duration_limit=limits[2],
         cashflows=cash,
     )
-    if mode == "public":
+    if mode in ("public", "public-prepared"):
         options["tables"] = Shared(Tables(*tables))
     if queries:
         plan = prepare_queries(

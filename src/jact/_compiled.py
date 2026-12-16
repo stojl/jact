@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import time
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import jax
@@ -26,6 +28,10 @@ _COMPILE_TIME = frozenset(
         "probability",
         "cashflows",
         "cashflow_views",
+        "occupancy",
+        "payments",
+        "measures",
+        "checkpoint_every",
         "record_every",
         "devices",
         "derived",
@@ -37,25 +43,79 @@ _COMPILE_TIME = frozenset(
 )
 
 
+_LEGACY = object()
+# Placement candidates: name -> (prepare, placement rule).
+CANDIDATES: dict[str, tuple[bool, str | None]] = {
+    "ordinary": (False, None),
+    "prepared": (True, None),
+    "prepared-jax-rule": (True, "jax"),
+    "prepared-pallas-rule": (True, "pallas"),
+}
+# Tuning compares no preparation (the fused baseline) with both rules.
+TUNED_CANDIDATES = ("ordinary", "prepared-jax-rule", "prepared-pallas-rule")
+# Winners of tuning by structural key, reused by later plans.
+_TUNED: dict[Any, str] = {}
+
+
 @dataclass(frozen=True)
 class PortfolioResult:
-    """Per-policy results in input order and terminal totals over the portfolio.
+    """Results over a portfolio, combined batch by batch.
 
-    ``totals`` sums every terminal cashflow leaf over all policies. Batches
-    combine these sufficient statistics before any nonlinear result.
+    ``result`` holds every policy in input order: a ``ModelResult`` for
+    legacy outputs, a ``QueryResult`` for queries, or ``None`` for a plan
+    compiled with ``policy_results=False``. ``sums`` has the same structure
+    with every leaf summed over valid policies: occupancy per time and state,
+    interval flows per interval and terminal flows as scalars. ``totals``
+    holds the terminal payments, measures and cashflow views of ``sums`` by
+    name. Batches combine these sufficient statistics before any nonlinear
+    result.
     """
 
-    result: ModelResult[Any]
+    result: Any
     totals: Any
     batches: int
+    sums: Any = None
+
+
+def _policy_axes(result: Any, terminal: Mapping[str, bool]) -> Any:
+    """The policy axis of every leaf: time leads all but terminal flows."""
+
+    def flows(values: Any) -> Any:
+        return {
+            name: jax.tree.map(lambda _: int(not terminal[name]), value)
+            for name, value in values.items()
+        }
+
+    def ones(tree: Any) -> Any:
+        return jax.tree.map(lambda _: 1, tree)
+
+    if isinstance(result, ModelResult):
+        cashflows = None if result.cashflows is None else flows(result.cashflows)
+        return ModelResult(result.states, ones(result.probability), cashflows)
+    return type(result)(
+        result.states,
+        ones(result.occupancy),
+        flows(result.payments),
+        flows(result.measures),
+    )
+
+
+def _named_flows(result: Any) -> Mapping[str, Any]:
+    if isinstance(result, ModelResult):
+        return result.cashflows or {}
+    return {**result.payments, **result.measures}
 
 
 class CompiledPlan:
     """A model, output request, schema and grid bound to one executable.
 
-    The executable takes ``batch_size`` policies. ``run`` streams any number
-    of policies through it in order, padding the final batch with copies of
-    its last policy at zero initial mass and dropping the padded rows.
+    The request is either a query (``occupancy``, ``payments``, ``measures``)
+    or legacy ``probability`` and ``cashflow_views``. The executable takes
+    ``batch_size`` policies and a valid-row mask, and sums every output over
+    valid rows on the device; with ``policy_results=False`` it returns only
+    these sums. ``run`` values a portfolio held in memory and ``stream`` one
+    supplied in chunks, in order, padding the final batch of each with copies
+    of its last policy at zero initial mass and dropping the padded rows.
     Runtime inputs, policy and shared, can change without recompiling.
     Structure cannot: a different initial-state set, input shape, dtype or
     PyTree structure is rejected.
@@ -71,13 +131,31 @@ class CompiledPlan:
         batch_size: int,
         dtype: Any = None,
         engine: str = "jax",
-        probability: Any = StateProbability(),
+        probability: Any = _LEGACY,
         cashflows: CashflowDeclaration | None = None,
         cashflow_views: Mapping[str, CashflowView] | None = None,
         record_every: int = 1,
+        occupancy: Any = None,
+        payments: Mapping[str, Any] | None = None,
+        measures: Mapping[str, Any] | None = None,
+        checkpoint_every: int | None = None,
+        policy_results: bool = True,
+        prepare: bool = False,
+        reassociate: bool = True,
+        tune: bool = False,
         **options: Any,
     ):
         from .experimental import pointwise_solver
+
+        query = occupancy is not None or bool(payments) or bool(measures)
+        if query and (probability is not _LEGACY or cashflow_views is not None):
+            raise TypeError(
+                "Queries replace 'probability' and 'cashflow_views'; pass one form."
+            )
+        if checkpoint_every is not None and not query:
+            raise TypeError("checkpoint_every requires a query.")
+        if probability is _LEGACY:
+            probability = StateProbability()
 
         if not isinstance(schema, InputSchema):
             raise TypeError("schema must be an InputSchema.")
@@ -87,7 +165,11 @@ class CompiledPlan:
             raise ValueError("batch_size must be a positive integer.")
         if batch_size <= 0:
             raise ValueError("batch_size must be a positive integer.")
-        if probability is not None and not isinstance(probability, ProbabilityOutput):
+        if (
+            not query
+            and probability is not None
+            and not isinstance(probability, ProbabilityOutput)
+        ):
             raise TypeError("Compiled plans need a built-in probability output.")
         for name in ("initial", "initial_duration", "devices"):
             if name in options:
@@ -104,18 +186,33 @@ class CompiledPlan:
         self.horizon = horizon
         self.steps_per_unit = steps_per_unit
         views = cashflow_views
-        if cashflows is not None and views is None:
-            from .cashflows import Raw
+        if query:
+            outputs = {**(payments or {}), **(measures or {})}
+            self._terminal = {n: bool(q.terminal) for n, q in outputs.items()}
+        else:
+            if cashflows is not None and views is None:
+                from .cashflows import Raw
 
-            views = {"raw": Raw()}
-        self._terminal = {
-            name: bool(getattr(view, "terminal", False))
-            for name, view in (views or {}).items()
-        }
-        solver = pointwise_solver(model, engine=engine)  # type: ignore[arg-type]
+                views = {"raw": Raw()}
+            self._terminal = {
+                name: bool(getattr(view, "terminal", False))
+                for name, view in (views or {}).items()
+            }
         states = self.states
+        terminal = self._terminal
 
-        def execute(masses, durations, inputs):
+        def executable(prepared: bool, rule: str | None = None):
+            solver = pointwise_solver(
+                model,
+                engine=engine,  # type: ignore[arg-type]
+                prepare=prepared,
+                reassociate=reassociate,
+            )
+            if rule is not None:
+                solver._rule = None if rule == "pallas" else rule  # type: ignore[attr-defined]
+            return partial(execute, solver)
+
+        def execute(solver, masses, durations, inputs, valid):
             initial = InitialDistribution(
                 {
                     s: {"mass": m, "duration": d}
@@ -123,37 +220,118 @@ class CompiledPlan:
                 },
                 normalise=False,
             )
-            return solver.solve(
+            request: dict[str, Any] = dict(
                 initial=initial,
                 horizon=horizon,
                 steps_per_unit=steps_per_unit,
-                probability=probability,
                 cashflows=cashflows,
-                cashflow_views=views,
                 record_every=record_every,
                 **inputs,
                 **options,
             )
+            if query:
+                result: Any = solver.query(
+                    occupancy=occupancy,
+                    payments=payments,
+                    measures=measures,
+                    checkpoint_every=checkpoint_every,
+                    **request,
+                )
+            else:
+                result = solver.solve(
+                    probability=probability, cashflow_views=views, **request
+                )
+
+            def masked_sum(axis: int, x: jax.Array) -> jax.Array:
+                # Padded rows carry zero mass; the mask also keeps them out.
+                shape = [1] * x.ndim
+                shape[axis] = -1
+                return jnp.sum(jnp.where(valid.reshape(shape), x, 0), axis=axis)
+
+            sums = jax.tree.map(masked_sum, _policy_axes(result, terminal), result)
+            return (result if policy_results else None), sums
 
         vector = jax.ShapeDtypeStruct((batch_size,), self.dtype)
         abstract = (
             (vector,) * len(states),
             (vector,) * len(states),
             schema.abstract(batch_size),
+            jax.ShapeDtypeStruct((batch_size,), jnp.bool_),
         )
+        self.policy_results = policy_results
         self.compilations = 0
         self.executions = 0
-        lowered = jax.jit(execute).lower(*abstract)
-        self._executable = lowered.compile()
-        self.compilations += 1
         self._structure = jax.tree.structure(abstract)
         self._shapes = [(x.shape, x.dtype) for x in jax.tree.leaves(abstract)]
+        self.tuning: list[dict[str, Any]] = []
+        self.selected: str | None = None
+        self._candidates: dict[str, Any] = {}
+        key = (
+            id(model),
+            id(cashflows),
+            repr(schema),
+            batch_size,
+            str(self.dtype),
+            engine,
+            horizon,
+            steps_per_unit,
+            record_every,
+            repr((probability, views, occupancy, payments, measures)),
+            repr(sorted(options)),
+            reassociate,
+            jax.devices()[0].device_kind,
+            jax.__version__,
+        )
+        if tune and key in _TUNED:
+            self.selected = _TUNED[key]
+            self.tuning.append(dict(candidate=self.selected, status="cached"))
+        if not tune or self.selected is not None:
+            name = self.selected or ("prepared" if prepare else "ordinary")
+            plans = {name: CANDIDATES[name]}
+        else:
+            plans = {name: CANDIDATES[name] for name in TUNED_CANDIDATES}
+        for name, (prepared, rule) in plans.items():
+            start = time.perf_counter()
+            try:
+                compiled = (
+                    jax.jit(executable(prepared, rule)).lower(*abstract).compile()
+                )
+            except Exception as exc:  # A candidate that cannot lower is excluded.
+                if not tune:
+                    raise
+                self.tuning.append(
+                    dict(candidate=name, status="rejected", reason=str(exc)[:200])
+                )
+                continue
+            self.compilations += 1
+            self._candidates[name] = compiled
+            if len(plans) > 1:
+                self.tuning.append(
+                    dict(
+                        candidate=name,
+                        status="compiled",
+                        compile_s=time.perf_counter() - start,
+                    )
+                )
+        if not self._candidates:
+            raise ValueError("No candidate plan compiled; see plan.tuning.")
+        self._key = key if tune else None
+        self._executable = next(iter(self._candidates.values()))
+        if len(self._candidates) == 1:
+            self.selected = next(iter(self._candidates))
 
-    def _batches(self, initial: Any, inputs: Mapping[str, Any]):
+    def _batches(self, initial: Any, inputs: Mapping[str, Any], host: bool = False):
+        """Fixed-size argument tuples and their valid row counts.
+
+        Without ``host`` every input moves to the device once and batches
+        slice there. With ``host`` policy rows are sliced on the host and only
+        one batch at a time is transferred; values already on the device,
+        such as resident shared inputs, stay there.
+        """
         bound, batch = self.schema.bind(inputs)
-        # Transfer every input once per run. Batches slice on the device and
-        # shared values stay resident for all batches.
-        bound = jax.device_put(bound)
+        if not host:
+            bound = jax.device_put(bound)
+        xp = np if host else jnp
         canonical = _canonicalize_initial(initial, 0.0).canonicalize(
             self.model.state_space.states
         )
@@ -168,21 +346,20 @@ class CompiledPlan:
         n = sizes.pop() if sizes else 1
 
         def policy_vector(x):
-            x = jnp.asarray(x, self.dtype)
-            return jnp.broadcast_to(x, (n,)) if x.ndim == 0 else x
+            x = xp.asarray(x, self.dtype)
+            return xp.broadcast_to(x, (n,)) if x.ndim == 0 else x
 
         masses = [policy_vector(m) for m in canonical.masses]
         durations = [policy_vector(d) for d in canonical.durations]
         spec = dict(self.schema.inputs)
         b = self.batch_size
-        count = -(-n // b)
-        for k in range(count):
-            start, stop = k * b, min((k + 1) * b, n)
+        for start in range(0, n, b):
+            stop = min(start + b, n)
             take = np.minimum(np.arange(start, start + b), stop - 1)
-            valid = jnp.asarray(np.arange(start, start + b) < stop)
+            valid = np.arange(start, start + b) < stop
 
             def rows(x, take=take):
-                return jnp.take(jnp.asarray(x), take, axis=0)
+                return xp.take(xp.asarray(x), take, axis=0)
 
             batch_inputs = {}
             for name, value in bound.items():
@@ -199,67 +376,147 @@ class CompiledPlan:
                 )
             yield (
                 (
-                    tuple(jnp.where(valid, rows(m), 0) for m in masses),
+                    tuple(xp.where(valid, rows(m), 0) for m in masses),
                     tuple(rows(d) for d in durations),
                     batch_inputs,
+                    jnp.asarray(valid),
                 ),
                 stop - start,
             )
 
-    def run(self, initial: Any, **inputs: Any) -> PortfolioResult:
-        """Value every policy on the compiled executable, in input order."""
+    def _check(self, inputs: Mapping[str, Any]) -> None:
         fixed = _COMPILE_TIME.intersection(inputs)
         if fixed:
             raise TypeError(
                 f"{', '.join(sorted(fixed))} are fixed when the plan is compiled."
             )
+
+    def _execute(self, batches: Iterable[tuple[Any, int]], host: bool):
         outputs = []
-        for arguments, valid in self._batches(initial, inputs):
+        sums = None
+        count = 0
+        for arguments, valid in batches:
             if jax.tree.structure(arguments) != self._structure:
                 raise ValueError("Inputs differ in structure from the compiled plan.")
             shapes = [
-                (jnp.shape(x), jnp.result_type(x)) for x in jax.tree.leaves(arguments)
+                (np.shape(x), jnp.result_type(x)) for x in jax.tree.leaves(arguments)
             ]
             if shapes != self._shapes:
                 raise ValueError(
                     "Inputs differ in shape or dtype from the compiled plan."
                 )
-            result = self._executable(*arguments)
+            if len(self._candidates) > 1:
+                self._select(arguments)
+            result, batch_sums = self._executable(*arguments)
             self.executions += 1
-            outputs.append((result, valid))
-        return self._combine(outputs)
+            count += 1
+            if self.policy_results:
+                outputs.append((jax.device_get(result) if host else result, valid))
+            sums = (
+                batch_sums if sums is None else jax.tree.map(jnp.add, sums, batch_sums)
+            )
+        if sums is None:
+            raise ValueError("No policies to value.")
+        flows = _named_flows(sums)
+        totals = (
+            None
+            if isinstance(sums, ModelResult) and sums.cashflows is None
+            else {name: flows[name] for name, flag in self._terminal.items() if flag}
+        )
+        combined = self._combine(outputs, np if host else jnp) if outputs else None
+        return PortfolioResult(combined, totals, count, sums)
 
-    def _combine(self, outputs):
+    def _select(self, arguments: Any, repeats: int = 5) -> None:
+        """Time every candidate on the first batch and keep the fastest.
+
+        Each candidate must reproduce the reference (no preparation, or the
+        first that compiled) before it is timed. Candidates run in alternating
+        order and each run is synchronized.
+        """
+        outputs = {
+            name: jax.block_until_ready(exe(*arguments))
+            for name, exe in self._candidates.items()
+        }
+        reference = jax.tree.leaves(next(iter(outputs.values())))
+        valid = {}
+        for name, output in outputs.items():
+            error = max(
+                (
+                    float(jnp.max(jnp.abs(a - b)) / (1.0 + jnp.max(jnp.abs(a))))
+                    for a, b in zip(reference, jax.tree.leaves(output), strict=True)
+                ),
+                default=0.0,
+            )
+            record = next(r for r in self.tuning if r["candidate"] == name)
+            record["max_scaled_error"] = error
+            if error > 1e-4:
+                record.update(status="rejected", reason="differs from the reference")
+            else:
+                valid[name] = []
+        names = list(valid)
+        for i in range(repeats):
+            for name in names[i % len(names) :] + names[: i % len(names)]:
+                start = time.perf_counter()
+                jax.block_until_ready(self._candidates[name](*arguments))
+                valid[name].append((time.perf_counter() - start) * 1e3)
+        for name, samples in valid.items():
+            record = next(r for r in self.tuning if r["candidate"] == name)
+            record.update(median_ms=float(np.median(samples)), samples_ms=samples)
+        selected = min(valid, key=lambda n: float(np.median(valid[n])))
+        for record in self.tuning:
+            if record["candidate"] == selected:
+                record.update(status="selected", reason="fastest measured median")
+        self.selected = selected
+        self._executable = self._candidates[selected]
+        self._candidates = {selected: self._executable}
+        if self._key is not None:
+            _TUNED[self._key] = selected
+
+    def run(self, initial: Any, **inputs: Any) -> PortfolioResult:
+        """Value every policy on the compiled executable, in input order."""
+        self._check(inputs)
+        return self._execute(self._batches(initial, inputs), host=False)
+
+    def stream(
+        self, chunks: Iterable[tuple[Any, Mapping[str, Any]]], **shared: Any
+    ) -> PortfolioResult:
+        """Value a portfolio supplied as ``(initial, policy_inputs)`` chunks.
+
+        Shared inputs are passed once as keywords and stay resident on the
+        device. Each chunk holds any number of policies on the host; batches
+        are sliced from it and transferred one at a time, so device memory
+        depends on the batch size, not the portfolio. Per-policy results, if
+        compiled, are gathered on the host in input order.
+        """
+        self._check(shared)
+        roles = dict(self.schema.inputs)
+        if any(roles[n].role != "shared" for n in shared if n in roles):
+            raise ValueError("stream takes policy inputs only in chunks.")
+        # Each chunk's binding still checks these against the schema.
+        resident = {
+            n: Shared(jax.device_put(Shared(v).value)) for n, v in shared.items()
+        }
+
+        def batches():
+            for initial, inputs in chunks:
+                self._check(inputs)
+                yield from self._batches(initial, {**inputs, **resident}, host=True)
+
+        return self._execute(batches(), host=True)
+
+    def _combine(self, outputs, xp):
         first = outputs[0][0]
 
-        def policy_axis(path) -> int:
-            # ModelResult flattens to (probability, cashflows). Time leads
-            # every leaf except terminal cashflow views.
-            if path and getattr(path[0], "key", None) == 1:
-                view = str(getattr(path[1], "key", ""))
-                return 0 if self._terminal.get(view, False) else 1
-            return 1
-
-        def join(path, *leaves):
-            axis = policy_axis(path)
+        def join(axis, *leaves):
             parts = [
-                jax.lax.slice_in_dim(leaf, 0, valid, axis=axis)
+                leaf[(slice(None),) * axis + (slice(0, valid),)]
                 for leaf, (_, valid) in zip(leaves, outputs, strict=True)
             ]
-            return jnp.concatenate(parts, axis=axis)
+            return xp.concatenate(parts, axis=axis)
 
-        combined = jax.tree_util.tree_map_with_path(
-            join, first, *(result for result, _ in outputs[1:])
+        return jax.tree.map(
+            join, _policy_axes(first, self._terminal), *(r for r, _ in outputs)
         )
-        flows = combined.cashflows
-        totals = None
-        if flows is not None:
-            totals = {
-                name: jax.tree.map(lambda x: x.sum(0), flows[name])
-                for name, terminal in self._terminal.items()
-                if terminal
-            }
-        return PortfolioResult(combined, totals, len(outputs))
 
 
 def compile_plan(model: Model, schema: InputSchema, **request: Any) -> CompiledPlan:

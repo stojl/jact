@@ -134,9 +134,9 @@ Time schedules should use model time units at the new surface and lower to valid
 **Objective:** unify the meaning of the requested outputs before changing public syntax.
 
 - [ ] Introduce typed source, restriction, weight, grouping, evaluation and result-expression nodes, with stable identity for provably identical pure expressions.
-- [ ] Lower the current experimental queries to the canonical IR. Keep their public behavior unchanged.
+- [x] Lower the current experimental queries to the canonical IR. Keep their public behavior unchanged.
 - [ ] Represent numerical requirements explicitly: reachable states, necessary dynamics, retained duration information, exact points, tail requirements, contribution types, clocks, accumulators, output axes and schedules.
-- [ ] Separate logical source identity from the numerical sampling contexts in which it is evaluated. Share only expressions with equivalent bindings and contexts.
+- [x] Separate logical source identity from the numerical sampling contexts in which it is evaluated. Share only expressions with equivalent bindings and contexts.
 - [ ] Implement `explain` for normalized requests, shared contributions, information requirements and unsupported operations.
 
 **Exit gate:** all current experimental query tests pass through the new IR on JAX and supported Pallas paths; no duplicate recurrence or second competing output planner is introduced.
@@ -161,10 +161,10 @@ Time schedules should use model time units at the new surface and lower to valid
 | `terminal=True` | Direct horizon accumulator |
 | View weights | Weight contributions at their original clocks, before temporal aggregation |
 
-- [ ] Route legacy requests through adapters to the canonical IR, with an output adapter reconstructing the exact legacy `ModelResult` tree, keys, shapes, order and dtypes.
-- [ ] Preserve the legacy default raw cashflow view and the semantics of an explicitly empty view mapping.
-- [ ] Keep arbitrary `CallbackFn` probability reducers on an explicit JAX extension path. Do not claim that a general query can express an arbitrary callback. Decide later whether a documented custom query extension is suitable.
-- [ ] Avoid replacing structured diagnostic outputs with lossy duration bins or reconstructed tail histories.
+- [x] Route legacy requests through adapters to the canonical IR, with an output adapter reconstructing the exact legacy `ModelResult` tree, keys, shapes, order and dtypes.
+- [x] Preserve the legacy default raw cashflow view and the semantics of an explicitly empty view mapping.
+- [x] Keep arbitrary `CallbackFn` probability reducers on an explicit JAX extension path. Do not claim that a general query can express an arbitrary callback. Decide later whether a documented custom query extension is suitable.
+- [x] Avoid replacing structured diagnostic outputs with lossy duration bins or reconstructed tail histories.
 
 **Exit gate:** all built-in legacy outputs have canonical lowering, both backends match the original numerical reference at existing tolerances, all schema fixtures match, and custom reducers remain usable. No legacy deprecation yet.
 
@@ -200,11 +200,11 @@ Time schedules should use model time units at the new surface and lower to valid
 
 **Objective:** make queries first-class inputs to reusable execution plans.
 
-- [ ] Extend `compile_plan` to accept the canonical query and payment definitions, with a compatibility adapter for legacy output requests.
-- [ ] Compile from `InputSchema` and abstract shapes before data arrives. Distinguish structural model/query/grid/backend decisions from runtime parameter values.
-- [ ] Use one executable for fixed-size batches, with valid padded inputs, zero initial mass and explicit valid-row masks.
-- [ ] Support both per-policy outputs and aggregate-only queries. Aggregate-only execution combines sufficient statistics incrementally, before evaluating nonlinear result expressions such as portfolio incidence.
-- [ ] Add bounded input/output streaming so aggregate-only device memory scales with batch size, not total portfolio size. Do not concatenate all policy results for aggregate-only queries.
+- [x] Extend `compile_plan` to accept the canonical query and payment definitions, with a compatibility adapter for legacy output requests.
+- [x] Compile from `InputSchema` and abstract shapes before data arrives. Distinguish structural model/query/grid/backend decisions from runtime parameter values.
+- [x] Use one executable for fixed-size batches, with valid padded inputs, zero initial mass and explicit valid-row masks.
+- [x] Support both per-policy outputs and aggregate-only queries. Aggregate-only execution combines sufficient statistics incrementally, before evaluating nonlinear result expressions such as portfolio incidence.
+- [x] Add bounded input/output streaming so aggregate-only device memory scales with batch size, not total portfolio size. Do not concatenate all policy results for aggregate-only queries.
 - [ ] Track compiled-plan reuse, preparation bytes, output bytes, memory peaks and host/device transfers through diagnostics. Integrate with the physical optimizer without requiring autotuning.
 - [ ] Preserve JAX differentiation for supported query results. Treat the compiled portfolio runtime and its transformations as a separate contract; do not imply that native Pallas differentiation exists.
 

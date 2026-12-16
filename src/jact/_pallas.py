@@ -31,11 +31,7 @@ from ._sampling import Context, SamplingPlan
 from ._tracing import transformed
 from .initial_distribution import _CanonicalDistribution
 from .probability import (
-    Density,
-    DensityProbability,
     Full,
-    MarginalComponents,
-    Tail,
 )
 from .solver import (
     _KIND_DURATION_EVENT,
@@ -105,7 +101,7 @@ def _assemble_probability(plan, buffers):
         if values.keys() == {()}:
             return values[()]
         return {path[0]: value for path, value in values.items()}
-    if plan.output in (Density, DensityProbability) or plan.snapshots:
+    if plan.snapshots or set(buffers) == {()}:
         return buffers[()]
     if plan.probability_disabled:
         return None
@@ -159,12 +155,14 @@ def solve(
         else tuple((r.path, r.minimum, r.stride * record) for r in occupancy.requests)
     )
     per_unit = 1 if occupancy is None else occupancy.steps_per_unit
-    write_grid = plan.output in (Density, Full)
-    write_tail = plan.output is Tail or (
-        plan.output is Full and plan.config.probability_limit is not None
-    )
-    density_key = ("density",) if plan.output in (Full, MarginalComponents) else ()
-    tail_key = ("tail", "mass") if plan.output is Full else ("mass",)
+    # Leaves and their result paths come from the bound output requirements.
+    paths = plan.probability_paths()
+    write_grid = "density" in paths
+    write_tail = "tail_mass" in paths
+    continuous = "continuous_mass" in paths
+    density_key = paths.get("density", paths.get("continuous_mass", ()))
+    tail_key = paths.get("tail_mass", ("mass",))
+    duration_key = paths.get("tail_duration", ("duration",))
     initial = inputs.initial
     points = {}
     for i, row in enumerate(plan.rows):
@@ -260,13 +258,34 @@ def solve(
             grid_index = jnp.minimum(age, cells) if compressed else jnp.maximum(age, 0)
 
             def sample(t, d, index=0, point=False, fixed=None):
+                counts = {}  # Threshold counts per shared threshold array.
+
                 def load(kind, refs):
                     if kind == "policy":
                         return refs[0][p]
                     if kind == "policy_time":
                         return refs[0][p, i]
+                    if point and kind.startswith("regions"):
+                        # Count thresholds below the duration once per shared
+                        # array; at a threshold use its own value.
+                        breaks, below, at = refs[1], refs[2], refs[3]
+                        count = breaks.shape[0]
+                        if kind not in counts:
+                            less = jnp.zeros_like(d, dtype=jnp.int32)
+                            equal = jnp.zeros_like(d, dtype=jnp.bool_)
+                            for j in range(count):
+                                less += (breaks[j] < d).astype(jnp.int32)
+                                equal |= breaks[j] == d
+                            counts[kind] = less, equal
+                        less, equal = counts[kind]
+                        return jnp.where(
+                            equal, at[jnp.minimum(less, count - 1)], below[less]
+                        )
                     if point:
                         return refs[1][p, i]
+                    regional = kind.startswith("regions")
+                    if regional and fixed is not None and len(refs) == 5:
+                        return refs[4][fixed]
                     if fixed is not None and len(refs) == 3:
                         return refs[2][fixed]
                     return refs[0][index]
@@ -573,19 +592,14 @@ def solve(
                                 overflow = jnp.sum(
                                     _where(duration == cells, values, zero)
                                 )
-                                values += _where(
-                                    duration == cells - 1, overflow, zero
-                                )
+                                values += _where(duration == cells - 1, overflow, zero)
                             compat.masked_store(
                                 out[density_key],
                                 (k, p, s, duration),
                                 values,
                                 mask=duration < cells,
                             )
-                        elif plan.snapshots or plan.output in (
-                            DensityProbability,
-                            MarginalComponents,
-                        ):
+                        elif plan.snapshots or continuous:
                             mass = zero
                             if s in marginal:
                                 mass = remaining[s][0] + remaining[s][1]
@@ -673,7 +687,6 @@ def solve(
             history[path] = [jnp.stack(initial_mass, axis=-1)[None]]
     for s, path in point_keys.items():
         history[path] = [points[s][0][None]]
-    duration_key = ("tail", "duration") if plan.output is Full else ("duration",)
     if write_tail:
         history[duration_key] = [
             jnp.full(

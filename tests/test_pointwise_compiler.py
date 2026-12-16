@@ -11,13 +11,14 @@ import jact
 from benchmarks.benchmark_disability import (
     COMPRESSED,
     FULL,
+    Tables,
     errors,
     inputs,
     rates,
     schedule,
     value,
 )
-from jact._pointwise import Domain, Expressions, PreparedRate, compile_rates
+from jact._pointwise import Domain, Expressions, PreparedRate, compile_rates, policies
 
 
 @pytest.mark.parametrize(
@@ -395,14 +396,15 @@ def test_sums_are_grouped_by_dependency_class():
         steps_per_unit=12,
         features=x,
     ).probability
+    # Duration terms split on duration, so exact points read a region table.
     every = [
+        "evaluate once per duration region",
         "reuse across duration cells",
         "reuse across policies and steps",
         "reuse across steps and cells",
-        "share exact durations within a source",
     ]
     # The JAX rule keeps branch-only time and duration terms in the loop.
-    for placement, prepared in ((None, every), ("jax", every[2:3])):
+    for placement, prepared in ((None, every), ("jax", every[3:4])):
         observed, decisions = solve(placement)
         np.testing.assert_allclose(observed, expected, rtol=2e-5, atol=1e-6)
         # One prepared value per dependency class and sampling domain.
@@ -471,3 +473,106 @@ def test_explain_reports_prepared_values():
         initial="a", horizon=1, steps_per_unit=4, features=x
     )
     assert empty.preparation == () and empty.preparation_bytes == 0
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("limits", [FULL, COMPRESSED])
+def test_public_model_prepares_without_hand_wiring(engine, limits):
+    """The solver traces the public model into one graph and prepares it."""
+    x, p, tables = inputs(5)
+    hand: list = []
+    rates("automatic", x, p, tables, True, limits, None, hand)
+    solve = jax.jit(partial(value, shared=True, limits=limits), static_argnums=(0, 1))
+    reference = solve("automatic", engine, x, p, tables)
+    observed = solve("public-prepared", engine, x, p, tables)
+    errors(reference, observed)
+    errors(solve("ordinary", "jax", x, p, tables), observed)
+    # New tables at the same shapes run on the same executable.
+    exe = (
+        jax.jit(partial(value, "public-prepared", engine, shared=True, limits=limits))
+        .lower(x, p, tables)
+        .compile()
+    )
+    changed = (*tables[:2], tables[2].at[3].set(1.0), tables[3] + 0.3)
+    updated = exe(x, p, changed)
+    errors(solve("ordinary", "jax", x, p, changed), updated)
+    assert not np.array_equal(updated.probability, observed.probability)
+
+    # The same decisions and prepared bytes as the hand-wired binding.
+    callbacks: dict = rates("public-prepared", x, p, tables, True, limits, None)
+    model = jact.Model(
+        states=("active", "disabled", "dead"),
+        transitions={
+            ("active", "disabled"): callbacks["onset"],
+            ("disabled", "active"): callbacks["recovery"],
+            ("disabled", "dead"): callbacks["mortality"],
+        },
+    )
+    space = model.state_space
+    cash = space.cashflows(
+        {"income": jact.cashflows.StateRate({"disabled": callbacks["income"]})}
+    )
+    decision = jact.experimental.pointwise_solver(
+        model, engine="jax", prepare=True
+    ).explain(
+        initial=space.initial_distribution(
+            {
+                "active": {"mass": 0.8, "duration": 0.0},
+                "disabled": {"mass": 0.2, "duration": p},
+            }
+        ),
+        horizon=30,
+        steps_per_unit=12,
+        features=x,
+        tables=jact.experimental.Shared(Tables(*tables)),
+        intensity_duration_limit=limits[0],
+        payment_duration_limit=limits[1],
+        probability_duration_limit=limits[2],
+        cashflows=cash,
+    )
+    assert decision.preparation_bytes == sum(r["bytes"] for r in hand)
+    assert sorted(r["reason"] for r in decision.preparation if r["bytes"]) == sorted(
+        r["reason"] for r in hand if r["bytes"]
+    )
+
+
+def test_policy_blocks_count_rows_of_input_trees():
+    # A dict of policy inputs has one key but many policies.
+    x = {"features": jnp.ones((8, 2))}
+    program = jax.make_jaxpr(
+        lambda x: policies(lambda row: row["features"].sum(), x, 4)
+    )(x)
+    assert any(eq.primitive.name == "scan" for eq in program.jaxpr.eqns)
+
+
+def test_regional_cuts_are_exact_at_and_between_thresholds():
+    """Duration splits read a region table instead of a policy-by-step array."""
+    x, p, _ = inputs(4)
+    params = (jnp.array([0.1, -0.2, 0.3, -0.1, 0.05]),)
+    times, plan = schedule(x.dtype, FULL)
+    decisions: list = []
+    rate = compile_rates(
+        {"rate": _branches},
+        {"rate": Domain(plan.intensity, 1, p)},
+        x,
+        params,
+        times,
+        12,
+        diagnostics=decisions,
+    )["rate"]
+    (regions,) = [f for f in rate.factors if f.kind == "regions"]
+    assert regions.points is None and regions.regions is not None
+    np.testing.assert_array_equal(regions.regions[0], [0.5, 2.0])
+    stored = [
+        r for r in decisions if r["reason"] == "evaluate once per duration region"
+    ]
+    # One value per interval and per threshold; thresholds are shared.
+    assert stored and all(r["samples"] == 2 * 2 + 1 for r in stored)
+    t = jnp.asarray(0.5 / 12, x.dtype)
+    context = plan.intensity.point(1)
+    below, above = jnp.nextafter(0.5, -1.0), jnp.nextafter(0.5, 3.0)
+    for durations in ([0.0, 0.5, below, above], [1.0, 2.0, 2.5, 30.0]):
+        d = jnp.asarray(durations, x.dtype)
+        observed = rate.evaluate(context, t, d[:, None], x)[:, 0]
+        expected = jax.vmap(lambda u, row: _branches(t, u, row, params))(d, x)
+        np.testing.assert_allclose(observed, expected, rtol=2e-6)
