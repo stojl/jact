@@ -157,7 +157,9 @@ class PointwiseSolver:
 
         rule = getattr(self, "_rule", "jax" if self.engine == "jax" else None)
         numerics = FloatPolicy(reassociate=self.reassociate)
-        return prepare_plan(plan, inputs, rule, records, numerics)
+        return prepare_plan(
+            plan, inputs, rule, records, numerics, vectors=self.engine == "jax"
+        )
 
     def _prepare(self, args: tuple[Any, ...], kwargs: dict[str, Any]):
         if self.schema is not None:

@@ -153,7 +153,7 @@ callbacks keep their existing evaluator.
 
 ### 6.4 Nested programs and non-scalar values
 
-- [ ] Extend analysis into nested `jit` programs, pure conditionals, fixed-size loops and scans, grouped outputs and vector- or PyTree-valued intermediates. *Started: dependencies through nested calls and pure conditionals; loops, scans and non-scalar values remain.* Keep useful program boundaries rather than inlining everything. Treat anything that cannot be analyzed safely as opaque.
+- [x] Extend analysis into nested `jit` programs, pure conditionals, fixed-size loops and scans, grouped outputs and vector- or PyTree-valued intermediates. Keep useful program boundaries rather than inlining everything. Treat anything that cannot be analyzed safely as opaque.
 
 ### 6.5 Exact evaluation-domain compression
 

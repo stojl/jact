@@ -183,8 +183,10 @@ class PreparedRate:
                 axes.append(None)
         cells = jax.vmap(self.residual, (None, 0, None, *axes))
         policy_axes = tuple(
-            0 if value.ndim and (axis is None or value.ndim == 2) else None
-            for value, axis in zip(values, axes, strict=True)
+            0
+            if f.kind in ("policy", "policy_time") or (axis == 0 and value.ndim == 2)
+            else None
+            for f, value, axis in zip(self.factors, values, axes, strict=True)
         )
         shared = context.kind == "grid"
         return jax.vmap(
@@ -290,8 +292,63 @@ class Expressions:
             open_jit(self.program, index),
             self.outputs,
             self.constants,
+            grouped=self.grouped,
             policy=self.policy,
         )
+
+    def expose_cuts(self, engine, vectors=True):
+        """Open mixed-axis calls only along paths to selected inner cuts.
+
+        Work backwards so replacing a call leaves earlier indices intact.
+        Keep branch and loop execution conditional on the original control
+        flow. Their outputs can be prepared independently at the boundary.
+        """
+
+        def mixed(ir, eq):
+            if eq.primitive.name not in ("jit", "pjit"):
+                return False
+            axes = {
+                _axis(i, ir.policy)
+                for v in eq.outvars
+                for i in ir.dependencies[v]
+                if i < 2 + ir.policy
+            }
+            return len(axes) > 1
+
+        def visit(ir, start, stop):
+            indices = [i for i in range(start, stop) if mixed(ir, ir.program.eqns[i])]
+            if not indices:
+                return ir
+            # A call prepared as a whole (e.g. a lookup) needs no inner cuts.
+            choices = place(ir.analysis(), engine, vectors=vectors)
+            residual = {
+                v
+                for name, cuts in choices.items()
+                for eq in ir.slice(ir.outputs[name], cuts).eqns
+                for v in eq.outvars
+            }
+            for index in reversed(indices):
+                if not residual.intersection(ir.program.eqns[index].outvars):
+                    continue
+                try:
+                    opened = ir.open_call(index)
+                except ValueError:
+                    continue
+                tail = len(ir.program.eqns) - index - 1
+                opened = visit(opened, index, len(opened.program.eqns) - tail)
+                inner = {
+                    v
+                    for e in opened.program.eqns[
+                        index : len(opened.program.eqns) - tail
+                    ]
+                    for v in e.outvars
+                }
+                choices = place(opened.analysis(), engine, vectors=vectors)
+                if any(inner.intersection(cuts) for cuts in choices.values()):
+                    ir = opened
+            return ir
+
+        return visit(self, 0, len(self.program.eqns))
 
     def split_policy(self, label, cut):
         """Return a batch preparation and scalar residual with augmented rows.
@@ -380,8 +437,17 @@ class Expressions:
         program = self.program
         needed = {output} if isinstance(output, core.Var) else set()
         body = []
+        prepared = set(cuts)
         for eq in reversed(program.eqns):
-            if (needed - set(cuts)).intersection(eq.outvars):
+            if (needed - prepared).intersection(eq.outvars):
+                # A sibling may still need the instruction. Give its unused
+                # results fresh names so it cannot overwrite a prepared input.
+                if prepared.intersection(eq.outvars):
+                    eq = eq.replace(
+                        outvars=[
+                            core.Var(v.aval) if v in cuts else v for v in eq.outvars
+                        ]
+                    )
                 body.append(eq)
                 needed.difference_update(eq.outvars)
                 needed.update(_vars(eq))
@@ -396,7 +462,21 @@ class Expressions:
     def project(self, output, cuts=()):
         part = self.slice(output, cuts)
         run = core.jaxpr_as_fun(core.ClosedJaxpr(part, self.constants))
-        return lambda *args: run(*args)[0]
+        # An independent leaf can share a scan or conditional with a leaf
+        # reading an unavailable axis. The primitive still needs typed inputs.
+        used = {v for eq in part.eqns for v in _vars(eq)}
+
+        def evaluate(*args):
+            return run(
+                *(
+                    jnp.zeros(v.aval.shape, v.aval.dtype)
+                    if x is None and v in used
+                    else x
+                    for v, x in zip(part.invars, args, strict=True)
+                )
+            )[0]
+
+        return evaluate
 
     def analysis(self, contexts=None) -> Analysis:
         """Annotate every value and emit candidate cuts; see ``_analysis``."""
@@ -450,6 +530,7 @@ def compile_rates(
     group=True,
     numerics=None,
     left_times=None,
+    vectors=True,
 ):
     """Bind scalar or tuple-labelled predictions on midpoint and event clocks.
 
@@ -514,7 +595,11 @@ def compile_rates(
                 consumers=[],
                 samples=value.size,
                 bytes=value.nbytes,
-                block=block if value.ndim == 2 and block < size else 0,
+                block=block
+                if context not in ("policy", "global")
+                and value.ndim == 2
+                and block < size
+                else 0,
                 reason=reason(context),
             )
             cache[key] = value, entry
@@ -537,6 +622,7 @@ def compile_rates(
                 Context("chained", "mid", limit, state),
             }
         contexts[label] = frozenset(found)
+    ir = ir.expose_cuts(engine, vectors)
     analysis = ir.analysis(contexts)
     breaks = {}  # Sorted thresholds by threshold set, shared by regional cuts.
 
@@ -553,7 +639,7 @@ def compile_rates(
                 return None
         return tuple(found)
 
-    placements = place(analysis, engine)
+    placements = place(analysis, engine, vectors=vectors)
     # Bind input-only clocks before preparing samples at their resolved targets.
     for label in sorted(placements, key=lambda k: domains[k].arity != 0):
         cuts = placements[label]
@@ -767,7 +853,9 @@ def _group_outputs(fn, fields, slots):
     return evaluate
 
 
-def prepare_plan(plan, inputs, engine=None, diagnostics=None, numerics=REASSOCIATE):
+def prepare_plan(
+    plan, inputs, engine=None, diagnostics=None, numerics=REASSOCIATE, *, vectors=True
+):
     """Prepare a model's pointwise intensities and payments in one graph.
 
     Eligible intensities, payments, event dates and weights are traced
@@ -971,6 +1059,7 @@ def prepare_plan(plan, inputs, engine=None, diagnostics=None, numerics=REASSOCIA
         frequency,
         diagnostics=diagnostics,
         left_times=left,
+        vectors=vectors,
         engine=engine,
         numerics=numerics,
     )

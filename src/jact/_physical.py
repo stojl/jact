@@ -150,7 +150,9 @@ def scan_config(plan: SolverPlan, placement: Placement) -> _DurationConfig:
     )
 
 
-def place(analysis: Analysis, engine: str | None = None) -> dict[str, dict[Any, str]]:
+def place(
+    analysis: Analysis, engine: str | None = None, *, vectors: bool = True
+) -> dict[str, dict[Any, str]]:
     """Choose the candidates to prepare outside the loop for each output.
 
     The baseline heuristic: keep links and cheap arithmetic in the loop. Cut
@@ -160,7 +162,9 @@ def place(analysis: Analysis, engine: str | None = None) -> dict[str, dict[Any, 
     when they contain a lookup such as interpolation: measured tree
     ensembles ran faster in the loop on JAX, where prepared storage grew
     with every tree. Global scalar calculations are shared across
-    policies and clocks. Simple parameter views stay in place.
+    policies and clocks. Simple parameter views stay in place. The JAX
+    rule can also prepare global and policy arrays when the target accepts
+    them. A scalar kernel can use the same rule with vectors disabled.
     """
     if engine not in (None, "jax", "pallas"):
         raise ValueError("engine must be 'jax', 'pallas' or None.")
@@ -169,7 +173,25 @@ def place(analysis: Analysis, engine: str | None = None) -> dict[str, dict[Any, 
     for a in analysis.annotations:
         v = a.var
         upstream_uses[v] = max((upstream_uses.get(o, 0) for o in a.operands), default=0)
-        if not a.candidate or a.shape:
+        if not a.candidate:
+            continue
+        # Only the JAX residual accepts intrinsic axes. Keep sampled tables
+        # scalar so their storage cannot grow by a feature dimension.
+        if a.shape and (
+            not vectors
+            or engine != "jax"
+            or a.dependencies - {"policy"}
+            or a.primitive
+            in (
+                "broadcast_in_dim",
+                "concatenate",
+                "reshape",
+                "slice",
+                "squeeze",
+                "transpose",
+                "convert_element_type",
+            )
+        ):
             continue
         axes = a.dependencies
         expensive = a.heavy
@@ -182,7 +204,11 @@ def place(analysis: Analysis, engine: str | None = None) -> dict[str, dict[Any, 
             not in ("slice", "squeeze", "reshape", "convert_element_type")
         ):
             kinds[v] = "global"
-        elif axes == {"policy"} and (a.depth >= 5 or expensive):
+        elif axes == {"policy"} and (
+            a.depth >= 5
+            or expensive
+            or (a.shape and a.primitive in ("sin", "cos", "exp", "tanh", "log"))
+        ):
             # Prefer the common predictor to cheap consumer-specific
             # transformations of that predictor.
             if upstream_uses[v] <= len(a.consumers):

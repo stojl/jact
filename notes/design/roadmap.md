@@ -4,8 +4,8 @@
 
 **Phase 3 is active.** The runtime track (A1–A5) is complete. The
 [correctness checks](#compiler-correctness) passed. The first [combined placement comparison](#general-placement-and-optimization)
-passed on CUDA. Q4, B2 and B3 are implemented in the experimental interface. Keep automatic
-selection unchanged and continue B4 and Q6.
+passed on CUDA. Q4 and B2–B4 are implemented in the experimental interface. Keep automatic
+selection unchanged and continue Q6.
 
 Two detailed plans continue this roadmap: the [compiler implementation
 plan](jact_compiler_implementation_plan.md) (milestones M0–M7) and the
@@ -20,11 +20,11 @@ from model families. [Next steps](#next-steps) fixes the combined order.
 | --- | --- |
 | 1. Complete the Triton implementation | Closed with limitations |
 | 2. Pointwise mathematical formulations | Implemented and validated in `jact.experimental`. Opt-in, with a residual ordinary-JAX interpolation slowdown (step 7). |
-| 3. Jact compiler | Runtime complete for A1–A5. Compiler analysis is in place and B2–B3 are implemented. B4–B6 are partially implemented. |
+| 3. Jact compiler | Runtime complete for A1–A5. Compiler analysis is in place and B2–B4 are implemented. B5–B6 are partially implemented. |
 
 | Phase 3 milestone | Current scope | Remaining work |
 | --- | --- | --- |
-| C1–C6, M1 | Graph analysis separated from placement (B1). Opt-in preparation inside solves, floating-point policy, nested dependency analysis and duration regions (B2–B5). | Extend nested programs and evaluation domains. |
+| C1–C6, M1 | Graph analysis separated from placement (B1). Opt-in preparation inside solves, floating-point policy, nested dependency analysis and duration regions (B2–B5). | Extend evaluation domains. |
 | C7, Q1–Q2, Q4 | Queries and built-in legacy outputs share one IR. Aligned arithmetic and policy reductions are available. | A supported route for custom reducers before retirement (Q7). |
 | C8 | Derived-field pruning, output byte checks and scratch bounds. | Further state pruning and query-driven optimization (Q6). |
 | C9, M3 | Duration region tables and optional tuning across three whole-plan candidates (B6). | Validate per-expression costs inside full solves before widening dispatch. |
@@ -451,8 +451,7 @@ Additional precision boundary checks passed on CPU and CUDA. The
 removed two multiplications and one exponential per scalar evaluation.
 The prepared timing ranges overlapped on both engines.
 
-**Resume here.** Continue B4 with nested programs and non-scalar
-intermediates and Q6 with query-driven storage and accumulation.
+**Resume here.** Continue Q6 with query-driven storage and accumulation.
 Keep whole-plan tuning and automatic dispatch unchanged.
 
 **Decision.** Queries replace the old-style output requests: built-in
@@ -733,16 +732,22 @@ B3. **Numerical policy and general rewrites (§6.3).** An explicit
 
 B4. **Nested programs and non-scalar values (§6.4).**
 
-    **Progress.** First step done. `_analysis.dependencies` propagates
-    dependencies through nested `jit` calls and pure conditionals without
-    inlining them: each call output reads only the inputs its body reads,
-    and a conditional reads its predicate and every branch. Loops and scans
-    stay opaque. Interning, grouping and annotation all use it; the 48
-    workload fingerprints are unchanged, and structure tests cover a nested
-    call, a multi-output call, a conditional and an opaque loop. Remaining:
-    fixed-size loops and scans, PyTree-valued intermediates and automatic
-    placement inside nested programs. The private step evaluator now
-    supports vector cuts inside individual ordinary jit calls.
+    **Implemented in opt-in preparation.** Dependency analysis follows
+    individual PyTree leaves through calls, pure conditionals and static
+    scans (including fixed-bound `fori_loop`). It composes scan dependencies
+    by squaring, tracking the final carry separately from the history of
+    stacked outputs. Dynamic loops and custom derivatives stay opaque.
+
+    Placement opens ordinary mixed-axis `jit` calls only when it selects
+    an internal cut. Calls already prepared as a whole keep their boundary.
+    Branches and scans retain their control flow and can supply independent
+    outputs. JAX can prepare global and per-policy arrays. Sampled tables
+    and Pallas kernel inputs for prepared values remain scalar per sample.
+    Structure and solve tests cover carry replacement, zero-length and
+    reverse scans, grouped leaves, nested cuts, table updates and gradients.
+    The targeted CPU suite passed (100 passed, 17 skipped), as did 18
+    focused CUDA checks with 64-bit mode enabled. Automatic dispatch and
+    whole-plan tuning are unchanged.
 
 B5. **Exact evaluation-domain compression (§6.5).**
 

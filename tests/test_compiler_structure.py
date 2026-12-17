@@ -155,12 +155,53 @@ def test_multi_output_calls_and_conditionals_split_dependencies():
     assert output(a, "b").parameters == (1,)
 
 
-def test_loops_stay_opaque():
+def test_static_loop_reads_captured_inputs():
     def looped(t, d, row, params):
         return jax.lax.fori_loop(0, 3, lambda i, x: x * row[0], d)
 
     a = analysis({"rate": looped})
     assert output(a, "rate").dependencies == {"duration", "policy"}
+
+
+@pytest.mark.parametrize("length", [0, 1, 2, 101, 1000000])
+def test_scan_tracks_replaced_carry_and_all_stacked_reads(length):
+    def model(t, d, row, params):
+        def step(state, item):
+            a, b = state["pair"]
+            return {"pair": (b, a), "last": item}, (a, item * params[1][0])
+
+        state, (history, scaled) = jax.lax.scan(
+            step,
+            {"pair": (t, d), "last": t},
+            jnp.broadcast_to(row[0], (length,)),
+            reverse=True,
+        )
+        return *state["pair"], state["last"], history.sum(), scaled.sum()
+
+    a = analysis({("a", "b", "last", "history", "scaled"): model}, group=False)
+    assert output(a, "a").dependencies == ({"duration"} if length % 2 else {"time"})
+    assert output(a, "b").dependencies == ({"time"} if length % 2 else {"duration"})
+    assert output(a, "last").dependencies == ({"policy"} if length else {"time"})
+    assert output(a, "history").dependencies == set(("time", "duration")[:length])
+    assert output(a, "scaled").dependencies == ({"policy"} if length else set())
+    assert output(a, "scaled").parameters == ((1,) if length else ())
+
+
+def test_static_loop_splits_carry_but_dynamic_loop_is_opaque():
+    def model(t, d, row, params):
+        def step(i, pair):
+            return pair[0] + row[0], pair[1] + t
+
+        initial = (row[1], d)
+        fixed = jax.lax.fori_loop(0, 3, step, initial)
+        dynamic = jax.lax.fori_loop(0, t.astype(jnp.int32), step, initial)
+        return (*fixed, *dynamic)
+
+    a = analysis({("p", "td", "x", "y"): model})
+    assert output(a, "p").dependencies == {"policy"}
+    assert output(a, "td").dependencies == {"time", "duration"}
+    for key in ("x", "y"):
+        assert output(a, key).dependencies == set(AXIS_NAMES)
 
 
 @pytest.mark.parametrize("payment", [False, True])

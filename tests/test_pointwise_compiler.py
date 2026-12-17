@@ -942,3 +942,86 @@ def test_global_scalar_with_higher_precision_scan_clock():
         np.testing.assert_allclose(
             solver.solve(**args).probability, model.solve(**args).probability
         )
+
+
+def test_nested_tree_preparation_and_gradients():
+    @jax.jit
+    def features(row, w):
+        return {"policy": (jnp.sin(row * w), jnp.cos(row + w)), "shared": jnp.exp(w)}
+
+    @jax.jit
+    def inner(t, d, row, w):
+        tree = features(row, w)
+        a, b = tree["policy"]
+        return ((a + d) * (b + t) * (tree["shared"] + d)).sum()
+
+    @jax.jit
+    def rate(t, d, row, w):
+        return inner(t, d, row, w) + t * d
+
+    x = jnp.arange(6, dtype=jnp.result_type(float)).reshape(3, 2) / 10
+    times, plan = schedule(x.dtype, FULL)
+    domain = Domain(plan.intensity, 0, x[:, 0])
+    t = times[0]
+    ds = x[:, 0] + t
+
+    def loss(x, w, prepare):
+        if prepare:
+            bound = compile_rates(
+                {"r": rate}, {"r": domain}, x, w, times, 12, engine="jax"
+            )["r"]
+            assert sorted((f.kind, f.values.shape) for f in bound.factors) == [
+                ("global", (2,)),
+                ("policy", (3, 2)),
+                ("policy", (3, 2)),
+            ]
+            return bound.evaluate(domain.grid.point(0), t, ds[:, None], x).sum()
+        return jax.vmap(lambda d, row: rate(t, d, row, w))(ds, x).sum()
+
+    run = jax.jit(jax.value_and_grad(loss, (0, 1)), static_argnums=2)
+    for w in (x[1], x[2]):
+        for a, b in zip(
+            jax.tree.leaves(run(x, w, True)),
+            jax.tree.leaves(run(x, w, False)),
+            strict=True,
+        ):
+            np.testing.assert_allclose(a, b, rtol=2e-6, atol=1e-6)
+
+
+def test_scan_prepared_leaf_does_not_rebind_live_sibling():
+    def rate(t, d, row, w):
+        a, b = jax.lax.fori_loop(0, 3, lambda i, z: (z[0] * w, z[1] + t), (row[0], d))
+        return a * b
+
+    x = jnp.ones((3, 1), jnp.result_type(float))
+    times, plan = schedule(x.dtype, FULL)
+    domain = Domain(plan.intensity, 0, x[:, 0])
+    bound = compile_rates(
+        {"r": rate}, {"r": domain}, x, x[0, 0] * 2, times, 12, engine="jax"
+    )["r"]
+    (factor,) = bound.factors
+    assert factor.kind == "policy"
+    np.testing.assert_array_equal(factor.values, jnp.full((3,), 8.0))
+    assert bound.residual(1.0, 2.0, x[0], 7.0) == 35.0
+
+
+def test_nested_conditional_vector_in_prepared_solve():
+    from jact.experimental import pointwise, pointwise_solver
+
+    @jax.jit
+    def prediction(t, d, x):
+        z = jax.lax.cond(x[0] > 0, jnp.sin, jnp.cos, x)
+        return 0.1 * jnp.exp(((z + t) * d).sum())
+
+    model = jact.Model(
+        states=("a", "b"),
+        transitions={("a", "b"): pointwise(lambda t, d, *, x: prediction(t, d, x))},
+    )
+    x = jnp.arange(6, dtype=jnp.result_type(float)).reshape(3, 2) / 10 - 0.1
+    args: dict[str, Any] = dict(initial="a", horizon=1, steps_per_unit=4, x=x)
+    solver = pointwise_solver(model, engine="jax", prepare=True)
+    decision = solver.explain(**args)
+    assert decision.preparation_bytes == x.nbytes
+    np.testing.assert_allclose(
+        solver.solve(**args).probability, model.solve(**args).probability, rtol=2e-6
+    )

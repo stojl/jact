@@ -29,7 +29,7 @@ AXIS_NAMES: tuple[Axis, Axis, Axis] = ("time", "duration", "policy")
 LOOKUPS = frozenset(
     ("gather", "dynamic_slice", "while", "scan", "dot_general", "sort", "cumsum")
 )
-CALLS = frozenset(("jit", "pjit", "dot_general"))
+CALLS = frozenset(("jit", "pjit", "dot_general", "scan", "cond"))
 
 
 def operands(eq: Any) -> list[Any]:
@@ -56,7 +56,6 @@ _BODIES = {
     "core_call": "call_jaxpr",
     "remat": "jaxpr",
     "checkpoint": "jaxpr",
-    "custom_jvp_call": "call_jaxpr",
 }
 
 
@@ -74,6 +73,38 @@ def _reads(program: Any, inputs: list[frozenset[int]]) -> list[frozenset[int]]:
     ]
 
 
+def _scan_reads(eq: Any, args: list[frozenset[int]]) -> list[frozenset[int]]:
+    """Compose the body relation by squaring, without unrolling the scan.
+
+    Constants and whole scanned inputs keep their identities. Carry leaves
+    are replaced each iteration, while stacked outputs accumulate reads of
+    *all* iterations. Direction changes element order, not leaf identities.
+    """
+    p = eq.params
+    start, count = p["num_consts"], p["num_carry"]
+    end = start + count
+    n = len(args)
+    state = args + [frozenset()] * (len(eq.outvars) - count)
+    identity = [frozenset((i,)) for i in range(len(state))]
+    body = _reads(p["jaxpr"].jaxpr, identity[:n])
+    step = identity.copy()
+    step[start:end] = body[:count]
+    for i, reads in enumerate(body[count:], n):
+        step[i] |= reads
+
+    def apply(inputs):
+        return [frozenset().union(*(inputs[i] for i in row)) for row in step]
+
+    length = p["length"]
+    while length:
+        if length & 1:
+            state = apply(state)
+        length >>= 1
+        if length:
+            step = apply(step)
+    return state[start:end] + state[n:]
+
+
 def dependencies(
     program: Any, inputs: list[frozenset[int]] | None = None
 ) -> dict[Any, frozenset[int]]:
@@ -81,8 +112,9 @@ def dependencies(
 
     By default input ``i`` is ``{i}``. Each output of a call reads only what
     its body reads; a pure conditional reads its predicate and what any
-    branch reads. Other nested programs, such as loops, are opaque: every
-    output reads every operand.
+    branch reads. Static fori_loop lowers to scan. Dynamic loops and calls
+    with custom derivatives are opaque because primal reads alone need not
+    describe the operands required for differentiation.
     """
     if inputs is None:
         inputs = [frozenset((i,)) for i in range(len(program.invars))]
@@ -98,6 +130,8 @@ def dependencies(
         branches = eq.params.get("branches") if eq.primitive.name == "cond" else None
         if body is not None and len(body.invars) == len(args):
             outs = _reads(body, args)
+        elif eq.primitive.name == "scan" and not eq.effects:
+            outs = _scan_reads(eq, args)
         elif branches:
             outs = [args[0]] * len(eq.outvars)
             for branch in branches:
@@ -225,7 +259,7 @@ class Annotation:
     ``lookup`` a time- or duration-dependent value that reads a table or
     reduces. ``contexts`` are the sampling contexts of its consumers. A
     ``candidate`` can be cut out of the loop: a floating-point value
-    with one producer output that some output needs but is not one itself.
+    needed by at least one consumer.
     """
 
     var: Any
@@ -368,9 +402,6 @@ def analyze(
                         (v not in finals or not axes or (lookup[v] and heavy[v]))
                         and bool(readers)
                         and v.aval.dtype in (jnp.float32, jnp.float64)
-                        # Splitting one result of a multi-result instruction
-                        # could rebind a prepared input when another is live.
-                        and len(eq.outvars) == 1
                     ),
                 )
             )
