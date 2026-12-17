@@ -58,11 +58,14 @@ specification in the repo.
   (`StateProbability`, `DensityProbability`, `Density`, `PointMass`,
   `MarginalComponents`, `Tail`, `Full`), a custom callable
   `(state) -> PyTree`, or `None`. Strings are rejected.
-- Public types live under four submodules: `jact.cashflows` (declarations
-  and views), `jact.probability` (output reducers), `jact.typing` (callable
-  protocols), and `jact.wrappers` (fitted-model intensity helpers). The top
-  level only exposes `StateSpace`, `Model`, `InitialDistribution`,
-  `ModelResult`, `solve`, and the submodules. There are no flat aliases.
+- Public types live under five submodules: `jact.cashflows` (declarations
+  and views), `jact.probability` (output reducers), `jact.queries`
+  (occupancy, payment and measure queries and `QueryResult`), `jact.typing`
+  (callable protocols), and `jact.wrappers` (fitted-model intensity
+  helpers). The top level only exposes `StateSpace`, `Model`,
+  `InitialDistribution`, `ModelResult`, `solve`, `query`, and the
+  submodules. There are no flat aliases. `jact.experimental` re-exports the
+  query types as the same objects.
 - If `cashflows` is supplied and `cashflow_views` is omitted or `None`, the
   solver defaults to `{"raw": jact.cashflows.Raw()}`. `cashflow_views={}`
   is allowed and returns an empty mapping.

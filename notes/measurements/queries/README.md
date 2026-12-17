@@ -21,8 +21,12 @@ shows the complete binding and independent numerical reference.
   cell positions, including its final overflow convention. A compressed
   tail is included in full. A threshold beyond its representative duration
   is rejected when cells were actually discarded. A duration restriction
-  disables marginal storage even for absorbing states. Neither engine
-  returns density histories to compute this output.
+  disables marginal storage. States without inflow stay empty. On JAX an
+  absorbing state, or one whose rates are independent of duration, keeps
+  the cells below the largest minimum and one overflow cell, which is
+  exact because its cells only shift or share one hazard; Pallas keeps
+  its grid ([measurements](#window-storage-under-minimum-durations)). Neither
+  engine returns density histories to compute this output.
 * Several named occupancy requests can share one solve. Each has its own
   minimum duration and an interval `every` that divides the step count,
   defaulting to `record_every`. The result is a mapping of names to
@@ -364,6 +368,95 @@ at 8,192 policies. The largest slowdown was 2.0% for the coprime gradient
 at 1,025 policies, with disjoint timing ranges. Forward medians changed
 by less than 0.6%. Sharing saves some reverse-mode storage. The dominant
 cost for coprime gradients remains the saved carries at every step.
+
+### Window storage under minimum durations
+
+Storage now follows each state's requirements instead of the whole query.
+Under minimum-duration occupancy every state previously kept the full
+duration grid. On JAX a state now keeps the cells below the largest minimum
+and one overflow cell when that overflow is exact. This holds when the state
+is absorbing, because its mass only shifts, or when its intensities and
+payments are proven independent of duration while tracing, because every
+cell decays at one rate. The [window benchmark](storage_windows.py) runs
+one fused JAX query on the schedule model. Its `dead` state is absorbing
+and `healthy` has duration-independent rates. The monthly query requests
+all mass and a three-month minimum. The annual query requests all mass and
+three- and twelve-month minimums. The grid control is the oracle;
+`absorbing` windows only `dead`. The [December 17 run](storage-windows.jsonl)
+used ten interleaved samples on one RTX A4000 with JAX 0.7.2 in float32.
+Maximum absolute differences were 6.0e-7. Gradients ran at 1,025 policies
+only. With monthly snapshots the control's reverse mode needs about 13 GB
+at 8,192 policies.
+
+Warm medians [minimum–maximum] in ms; compiled scratch in decimal MB.
+
+| Policies | Schedule | Pass | Grid | Absorbing | Window | Scratch: grid, absorbing, window |
+| ---: | --- | --- | ---: | ---: | ---: | ---: |
+| 1,025 | monthly | forward | 32.26 [32.15–32.38] | 19.31 [19.18–19.43] | 10.63 [10.56–10.72] | 8.92, 7.47, 5.99 |
+| 1,025 | monthly | gradient | 87.67 [87.46–87.78] | 66.07 [65.90–66.15] | 42.54 [42.47–42.61] | 1620.74, 1090.89, 562.44 |
+| 1,025 | annual | forward | 23.94 [23.81–24.11] | 13.79 [13.53–13.83] | 8.65 [8.56–8.68] | 6.32, 4.85, 3.41 |
+| 1,025 | annual | gradient | 113.74 [113.58–114.02] | 79.65 [79.52–79.83] | 52.16 [52.06–52.29] | 202.60, 138.58, 75.97 |
+| 8,192 | monthly | forward | 230.72 [230.67–230.83] | 164.32 [164.26–164.47] | 86.59 [86.52–86.68] | 71.29, 59.65, 47.85 |
+| 8,192 | annual | forward | 171.10 [171.00–171.28] | 125.22 [125.05–125.39] | 68.08 [68.02–68.20] | 50.51, 38.68, 27.24 |
+
+Against the grid, forward medians fell by 60–67% and gradients by 51–54%,
+with disjoint ranges throughout. Gradient scratch fell by about two thirds.
+The continuous carry fell from 1,080 cells per policy to 368 monthly
+and to 386 annually. For comparison, all mass alone took 73.92 ms at 8,192
+policies, where `healthy` is marginal; the monthly query now costs 17% more.
+[Regressions](../../../tests/test_public_queries.py) check occupancy,
+exposure, counts and gradients through both kinds of window against the
+full state, with exact initial points and compressed tails.
+
+Pallas has no window storage. Its storage changes only for states without
+inflow, whose values were bit-identical to the grid on CUDA in both
+precisions. A probe at 8,192 policies on forced Pallas compared two plain
+schedules with all mass plus a three-month minimum, with and without the
+absorbing `dead` state. With `dead` the medians were 9.87 and 12.22 ms.
+Without it they were 9.00 and 10.23 ms. The minimum's masking of the other
+states costs about 1.2 ms. The absorbing grid adds about 1.1 ms, or 9% of
+the query. A Pallas window could save at most that, minus its own upkeep,
+which is below the 10% threshold for investigation. Pallas windows are
+therefore not built.
+
+### Legacy parity
+
+The [parity benchmark](legacy_parity.py) checks the Q6 exit gate on the
+schedule model with three declared payments. Each pair requests the same
+numbers through `probability` and `cashflow_views` or through a query:
+occupancy, payments by component, a discounted terminal total, and all of
+these plus exposure of `disabled`. Exposure is a declared unit rate on the
+legacy side and a measure on the query side. Each engine's legacy solve is
+the oracle. The tolerance, set before the run, was a 5% median difference. The [December
+17 run](legacy-parity.jsonl) used ten interleaved samples on one RTX A4000
+with JAX 0.7.2 in float32.
+
+| Policies | Engine | Request | Legacy | Query | Ratio | Scratch |
+| ---: | --- | --- | ---: | ---: | ---: | ---: |
+| 1,025 | JAX | occupancy | 11.28 [9.11–11.34] | 11.26 [9.10–11.37] | 0.998 | 5.96 |
+| 1,025 | JAX | raw | 7.97 [7.93–8.02] | 7.96 [7.94–8.02] | 0.998 | 3.00 |
+| 1,025 | JAX | pv | 7.10 [7.08–7.14] | 7.12 [7.09–7.13] | 1.003 | 3.01 |
+| 1,025 | JAX | combined | 10.30 [10.23–10.40] | 10.32 [10.23–10.36] | 1.002 | 5.99 |
+| 1,025 | Pallas | occupancy | 1.48 [1.47–1.49] | 1.48 [1.46–1.50] | 0.999 | 4.46 |
+| 1,025 | Pallas | raw | 1.70 [1.68–1.72] | 1.70 [1.69–1.73] | 1.002 | 4.04 |
+| 1,025 | Pallas | pv | 1.62 [1.60–1.63] | 1.62 [1.61–1.63] | 1.001 | 1.64 |
+| 1,025 | Pallas | combined | 1.83 [1.81–1.86] | 1.83 [1.81–1.84] | 1.000 | 6.13 |
+| 8,192 | JAX | occupancy | 73.62 [73.46–73.68] | 73.54 [73.41–73.66] | 0.999 | 47.65 |
+| 8,192 | JAX | raw | 62.01 [61.98–62.11] | 62.00 [61.92–62.10] | 1.000 | 23.86 |
+| 8,192 | JAX | pv | 61.38 [61.27–61.45] | 61.38 [61.32–62.02] | 1.000 | 23.96 |
+| 8,192 | JAX | combined | 75.43 [75.33–75.51] | 75.31 [75.20–75.49] | 0.998 | 47.72 |
+| 8,192 | Pallas | occupancy | 9.85 [9.82–9.96] | 9.86 [9.78–9.91] | 1.001 | 35.62 |
+| 8,192 | Pallas | raw | 11.59 [11.47–11.70] | 11.58 [11.46–11.77] | 0.999 | 32.25 |
+| 8,192 | Pallas | pv | 11.00 [10.80–11.15] | 11.00 [10.86–11.35] | 1.000 | 13.04 |
+| 8,192 | Pallas | combined | 12.42 [12.34–12.55] | 12.47 [12.40–12.82] | 1.004 | 48.96 |
+
+Every query result was bit-identical to its legacy result, and compiled
+scratch matched to the byte. Median ratios ranged from 0.998 to 1.004
+with overlapping ranges, so equivalent requests cost the same on both
+engines. The combined query replaces separate solves for occupancy,
+payments and the discounted total. At 8,192 policies it took 75.31 ms
+on JAX against 196.92 ms for the three separate solves, and 12.47 ms
+against 32.44 ms on Pallas.
 
 ### Checkpoint groups
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, TypeAlias, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar, cast, overload
 
 import jax
 import jax.numpy as jnp
@@ -32,6 +32,9 @@ from .probability import (
 from .result import ModelResult
 from .state_space import StateSpace
 from .typing import ArrayLike, Derived, GroupedIntensity, Intensity
+
+if TYPE_CHECKING:
+    from .queries import Exposure, Occupancy, Payments, QueryResult, TransitionCount
 
 __all__ = ["Model", "ReducedModel", "TransitionInfo"]
 
@@ -691,6 +694,31 @@ class Model:
                 devices=devices,
                 **kwargs,
             ),
+        )
+
+    def query(
+        self,
+        *,
+        occupancy: Occupancy | Mapping[str, Occupancy] | None = None,
+        payments: Mapping[str, Payments] | None = None,
+        measures: Mapping[str, TransitionCount | Exposure] | None = None,
+        checkpoint_every: int | None = None,
+        **solve_arguments: Any,
+    ) -> QueryResult:
+        """Compute only the requested measures in one fused solve.
+
+        Takes the keyword arguments of ``solve`` except ``probability`` and
+        ``cashflow_views``, which queries replace. See ``jact.queries``.
+        """
+        from .queries import query
+
+        return query(
+            self,
+            occupancy=occupancy,
+            payments=payments,
+            measures=measures,
+            checkpoint_every=checkpoint_every,
+            **solve_arguments,
         )
 
     # ------------------------------------------------------------------ #

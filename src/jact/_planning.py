@@ -71,10 +71,14 @@ from .initial_distribution import InitialDistribution, _CanonicalDistribution
 from .model import Model, ReducedModel
 from .probability import (
     CallbackFn,
+    Density,
+    DensityProbability,
     Full,
+    PointMass,
     ProbabilityOutput,
     StateCarry,
     StateProbability,
+    Tail,
     _PointMass,
     resolve_callback,
 )
@@ -250,6 +254,24 @@ class OccupancySet(NamedTuple):
         return {path[0]: value for path, value in values.items()}
 
 
+# The built-in reducer that computes each occupancy part on its own.
+PART_OUTPUTS: dict[str, type[ProbabilityOutput]] = {
+    "continuous": DensityProbability,
+    "cells": Density,
+    "point": PointMass,
+    "tail": Tail,
+}
+
+
+class PartLayout(NamedTuple):
+    """Named occupancy parts outside the built-in layouts, one reducer each."""
+
+    parts: tuple[tuple[str, CallbackFn], ...]
+
+    def __call__(self, state: tuple[StateCarry, ...]) -> dict[str, Any]:
+        return {name: reducer(state) for name, reducer in self.parts}
+
+
 class PointSource(NamedTuple):
     """One exact point in reduced state order, including declared zero masses."""
 
@@ -413,7 +435,7 @@ class SolverPlan(NamedTuple):
         for path, part in self.parts:
             if part == "continuous":
                 requests.append(snapshot("continuous_mass", path))
-            elif part == "density":
+            elif part == "cells":
                 requests.append(snapshot("density", path))
             elif part == "point":
                 requests.extend(
@@ -1068,15 +1090,17 @@ def _bind_measures(
                 "Duration-weighted measures require an uncompressed grid "
                 "and no payment duration limit."
             )
-        core = _duration if measure.duration_weighted else _unit
+        core = measure.weight
+        if core is None:
+            core = _duration if measure.duration_weighted else _unit
         if isinstance(measure, CountMeasure):
             key, unit = (
-                (measure.edge, measure.duration_weighted),
+                (measure.edge, measure.duration_weighted, measure.weight),
                 TransitionLump({measure.edge: core}),
             )
         else:
             key, unit = (
-                (measure.state, measure.duration_weighted),
+                (measure.state, measure.duration_weighted, measure.weight),
                 StateRate({measure.state: core}),
             )
         if key not in keys:
@@ -1161,18 +1185,28 @@ def _bind_parts(
 ) -> SolverPlan:
     """Bind a layout of numerical state components with its reference reducer.
 
-    Each layout is one of the built-in probability outputs; its reducer is
-    the JAX implementation and the bound parts give every other engine the
-    same leaves.
+    A layout equal to a built-in probability output, names included, uses
+    that output's reducer. Other named layouts combine the single-part
+    reducers. Either way the bound parts give every other engine the same
+    leaves. Engines write one of continuous mass or cells per solve, and
+    whole-state occupancy has its own path, so layouts hold ``state`` alone
+    and at most one of ``continuous`` and ``cells``.
     """
     layout = tuple(parts.items())
-    for output, legacy in LEGACY_PARTS.items():
+    output: type[Any] | None = None
+    for candidate, legacy in LEGACY_PARTS.items():
         if legacy == layout:
+            output = candidate
             break
-    else:
+    kinds = [part for _, part in layout]
+    if output is None and (
+        "state" in kinds
+        or len(set(kinds)) != len(kinds)
+        or {"continuous", "cells"} <= set(kinds)
+    ):
         raise ValueError(
-            "Occupancy parts are available only in the built-in layouts: "
-            f"{[dict(p) for p in LEGACY_PARTS.values()]}."
+            "Occupancy parts must be distinct, keep 'state' alone and include "
+            "at most one of 'continuous' and 'cells'."
         )
     for request in query.occupancy:
         measure = cast(OccupancyMeasure, request.measure)
@@ -1185,13 +1219,23 @@ def _bind_parts(
                 "Occupancy parts cannot take a minimum duration, weight or schedule."
             )
     bound = tuple(((name,) if name else (), part) for name, part in layout)
+    states = plan.reduced.reachable_states
+    if output is None:
+        return plan._replace(
+            probability=PartLayout(
+                tuple(
+                    (name, resolve_callback(PART_OUTPUTS[part](), states))
+                    for name, part in layout
+                )
+            ),
+            output=PartLayout,
+            parts=bound,
+        )
     if output is Full and plan.config.probability_limit is None:
         # Without compression there is no tail to report.
         bound = tuple(item for item in bound if item[1] != "tail")
     return plan._replace(
-        probability=resolve_callback(
-            cast(ProbabilityOutput, output()), plan.reduced.reachable_states
-        ),
+        probability=resolve_callback(cast(ProbabilityOutput, output()), states),
         output=output,
         parts=bound,
     )
@@ -1285,6 +1329,28 @@ def bind_outputs(
     ).prune_fields()
 
 
+def _check_topology(declared: StateSpace, model: StateSpace) -> None:
+    """Accept cashflows declared on the model's topology or an equal one.
+
+    Binding resolves states and transitions by name, and declaration
+    validated every name against ``declared``. An equal topology has the
+    same states in the same order and the same transitions.
+    """
+    if declared is model:
+        return
+    if declared.states != model.states:
+        raise ValueError(
+            "cashflows must be declared on the model's topology: states "
+            f"{declared.states} differ from {model.states}."
+        )
+    if declared.transitions != model.transitions:
+        missing = sorted(declared.transitions ^ model.transitions)
+        raise ValueError(
+            "cashflows must be declared on the model's topology: transitions "
+            f"differ at {missing[0]}."
+        )
+
+
 def prepare_solve(
     model: Model,
     initial: str | ArrayLike | InitialDistribution,
@@ -1343,8 +1409,8 @@ def prepare_solve(
         cashflows, CashflowDeclaration
     ):
         raise TypeError("cashflows must be a CashflowDeclaration or None.")
-    if cashflows is not None and cashflows.state_space is not model.state_space:
-        raise ValueError("cashflows must be declared from model.state_space.")
+    if cashflows is not None:
+        _check_topology(cashflows.state_space, model.state_space)
     if query is None:
         # Report invalid views before evaluating fields or reducing the model.
         query = from_legacy(

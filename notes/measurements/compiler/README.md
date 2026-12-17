@@ -260,3 +260,44 @@ for occupancy and 1.15e−5 for present value (rounded up). Both prepared
 policies had the same maximum differences. Strict mode preserves the
 written arithmetic in the compiler graph. Backend fusion and placement
 can still change rounding.
+
+## Thresholds that depend on the policy
+
+B5 left two capabilities open: regions in time, and regions whose
+thresholds depend on the policy. The [threshold benchmark](policy_thresholds.py)
+asks whether either has an opportunity on the income protection workload.
+It covers 8,192 policies, 30 years and monthly steps, with a terminal
+present value.
+
+* **Deferred period.** The constant `DEFERRED` is compared with a
+  per-policy input set to the same value. The constant makes the benefit's
+  duration comparison regional, while the input makes it depend on policy
+  and duration.
+* **Coverage.** `age + t < expiry` is a time threshold that depends on the
+  policy. With every expiry beyond the horizon, it is compared with
+  coverage fixed at one. Both give identical results, so the difference is
+  everything evaluating the comparison costs, and an upper bound on what
+  time regions could save.
+
+The [December 17 run](policy-thresholds.jsonl) used ten interleaved samples
+on one RTX A4000 with JAX 0.7.2 in float32. Values matched within the
+monetary tolerance, at most 1.6e-2 on present values near 1e5. Warm
+medians [minimum–maximum] are in ms.
+
+| Engine | Case | Control | Variant | Ratio |
+| --- | --- | ---: | ---: | ---: |
+| Ordinary JAX | deferred: constant, policy | 95.27 [95.07–95.90] | 95.46 [95.30–95.88] | 1.002 |
+| Ordinary JAX | coverage: comparison, fixed | 95.73 [95.44–95.90] | 95.28 [95.05–95.46] | 0.995 |
+| Prepared JAX | deferred: constant, policy | 74.43 [74.34–74.56] | 74.88 [74.71–75.07] | 1.006 |
+| Prepared JAX | coverage: comparison, fixed | 74.62 [74.52–74.76] | 74.22 [74.15–74.49] | 0.995 |
+| Forced prepared Pallas | deferred: constant, policy | 16.80 [16.59–16.89] | 16.63 [16.35–16.69] | 0.989 |
+| Forced prepared Pallas | coverage: comparison, fixed | 16.67 [16.49–16.96] | 16.46 [16.29–16.61] | 0.987 |
+
+Compiled scratch differed by less than 0.1 MB in every pair. A policy
+deferred period costs at most 0.6%. Evaluating the coverage comparison
+costs at most 1.3%, which bounds any saving from time regions. Both
+comparisons are cheap operations kept in the loop. Region evaluation paid
+off for tree splits because their prepared exact-point arrays were large
+and expensive (B5). Neither capability is built until a workload with an
+expensive time-regional or policy-threshold value shows a cost above the
+10% threshold.

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Literal, cast
+from typing import Any, Literal, cast, get_args
 
 from . import cashflows as cf
 from ._planning import prepare_solve
@@ -23,13 +23,14 @@ from ._query_ir import (
     Interval,
     LogicalQuery,
     OccupancyMeasure,
+    Part,
     PaymentMeasure,
     Request,
     Snapshot,
     Terminal,
 )
 from .model import Model
-from .typing import ArrayLike, Weight
+from .typing import ArrayLike, Payment, Weight
 
 
 @dataclass(frozen=True)
@@ -42,21 +43,27 @@ class Occupancy:
     minimum_steps: int = 0
     every: int | None = None
     duration_weighted: bool = False
+    part: Part = "state"
 
     def request(self, name: str) -> Request:
+        if self.part not in get_args(Part):
+            raise ValueError(f"Occupancy part must be one of {get_args(Part)}.")
         return Request(
             name,
-            OccupancyMeasure(
-                self.minimum_steps, duration_weighted=self.duration_weighted
-            ),
+            OccupancyMeasure(self.minimum_steps, self.part, self.duration_weighted),
             Snapshot(self.every),
         )
 
 
-def _duration_weight(weight: str | None) -> bool:
-    if weight not in (None, "duration"):
-        raise ValueError("Measure weight must be 'duration' or None.")
-    return weight == "duration"
+def _measure_weight(weight: object) -> tuple[bool, Payment | None]:
+    """Split a measure weight into the duration flag and a payment callable."""
+    if weight is None or weight == "duration":
+        return weight == "duration", None
+    if isinstance(weight, str) or not callable(weight):
+        raise ValueError(
+            "Measure weight must be 'duration', a payment callable or None."
+        )
+    return False, cast(Payment, weight)
 
 
 def _flow(terminal: bool, every: int | None, cumulative: bool) -> Interval | Terminal:
@@ -128,12 +135,12 @@ class TransitionCount:
     terminal: bool = False
     every: int | None = None
     cumulative: bool = False
-    weight: Literal["duration"] | None = None
+    weight: Literal["duration"] | Payment | None = None
 
     def request(self, name: str) -> Request:
         return Request(
             name,
-            CountMeasure(self.edge, _duration_weight(self.weight)),
+            CountMeasure(self.edge, *_measure_weight(self.weight)),
             _flow(self.terminal, self.every, self.cumulative),
         )
 
@@ -146,12 +153,12 @@ class Exposure:
     terminal: bool = False
     every: int | None = None
     cumulative: bool = False
-    weight: Literal["duration"] | None = None
+    weight: Literal["duration"] | Payment | None = None
 
     def request(self, name: str) -> Request:
         return Request(
             name,
-            ExposureMeasure(self.state, _duration_weight(self.weight)),
+            ExposureMeasure(self.state, *_measure_weight(self.weight)),
             _flow(self.terminal, self.every, self.cumulative),
         )
 

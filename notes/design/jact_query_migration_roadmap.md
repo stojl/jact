@@ -121,25 +121,52 @@ Time schedules should use model time units at the new surface and lower to valid
 
 **Objective:** establish a reference against which compatibility can be demonstrated.
 
-- [ ] Inventory every built-in probability output, cashflow declaration, cashflow view, weight, recording option, initial distribution and result shape.
-- [ ] Capture the existing 864 schema descriptions as a regression reference; add numerical fixtures where schema coverage alone is insufficient.
-- [ ] Record JAX and forced Pallas timings for disability, shared interpolation, tree and nine-state workloads, with probability-only, streamed, terminal and combined outputs.
-- [ ] Add small independent analytical tests for recurrence, exact point mass, duration-event crossings, same-step transfers, contribution clocks and initial time zero.
-- [ ] Split short IR and semantic tests from full-scale conformance and performance suites, following the development-loop milestone in the compiler plan.
+- [x] Inventory every built-in probability output, cashflow declaration, cashflow view, weight, recording option, initial distribution and result shape.
+- [x] Capture the existing 864 schema descriptions as a regression reference; add numerical fixtures where schema coverage alone is insufficient.
+- [x] Record JAX and forced Pallas timings for disability, shared interpolation, tree and nine-state workloads, with probability-only, streamed, terminal and combined outputs.
+- [x] Add small independent analytical tests for recurrence, exact point mass, duration-event crossings, same-step transfers, contribution clocks and initial time zero.
+- [x] Split short IR and semantic tests from full-scale conformance and performance suites, following the development-loop milestone in the compiler plan.
 
 **Exit gate:** each legacy feature has an explicit numerical contract, test and baseline or a documented reason why it is outside the migration scope. Preserve the existing public API and dispatch.
+
+Evidence (17 December): the [legacy-to-query table](../../docs/api_spec.md#from-probability-and-cashflow_views-to-queries)
+inventories every built-in output and view, and its [test](../../tests/test_public_queries.py)
+proves each row on both engines. The [864 schemas](../measurements/output_planning/c3ca008-20261213T215200Z/)
+are checked on every regression run. Timings for the disability, shared,
+limited, nine-state and tree workloads are in the [query measurements](../measurements/queries/README.md),
+with legacy and query parity in the same file. Closed-form tests cover
+illness-death and constant intensities, off-grid exact points, duration
+events with stochastic inflow, scheduled-event clocks and present values
+([solver](../../tests/test_solver.py), [cashflows](../../tests/test_cashflows.py)).
+Same-step arrivals and chained exits converge at second order to their
+analytic limits. The [recurrent count](../../tests/test_queries.py)
+is distinguished from first exit. The fast test loop is the A1 split.
 
 ### Q1 — Establish a canonical logical query IR
 
 **Objective:** unify the meaning of the requested outputs before changing public syntax.
 
-- [ ] Introduce typed source, restriction, weight, grouping, evaluation and result-expression nodes, with stable identity for provably identical pure expressions.
+- [x] Introduce typed source, restriction, weight, grouping, evaluation and result-expression nodes, with stable identity for provably identical pure expressions. **Decided (17 December):** measures and evaluations are typed IR nodes; result expressions stay `QueryResult` methods, which already give ratios of sums on streamed portfolio sums. IR result nodes are not built unless lazy composition across solves is required.
 - [x] Lower the current experimental queries to the canonical IR. Keep their public behavior unchanged.
-- [ ] Represent numerical requirements explicitly: reachable states, necessary dynamics, retained duration information, exact points, tail requirements, contribution types, clocks, accumulators, output axes and schedules.
+- [x] Represent numerical requirements explicitly: reachable states, necessary dynamics, retained duration information, exact points, tail requirements, contribution types, clocks, accumulators, output axes and schedules.
 - [x] Separate logical source identity from the numerical sampling contexts in which it is evaluated. Share only expressions with equivalent bindings and contexts.
-- [ ] Implement `explain` for normalized requests, shared contributions, information requirements and unsupported operations.
+- [x] Implement `explain` for normalized requests, shared contributions, information requirements and unsupported operations.
 
 **Exit gate:** all current experimental query tests pass through the new IR on JAX and supported Pallas paths; no duplicate recurrence or second competing output planner is introduced.
+
+Evidence (17 December): numerical requirements are explicit in the bound
+`SolverPlan`. Rows give reachable states, targets, payment tasks and
+duration targets. Output requirements give sources, leaves, axes and
+schedules, and `contexts()` gives every clock. Storage per state records
+retained duration information, windows, exact points and tails. `explain`
+and `explain_query` report each output as bound (`Decision.outputs`):
+shared snapshot histories, shared payment contributions, duplicates, and
+storage per state. `Decision.reason` explains why an engine is unavailable.
+The first item stays open by design. Q4 implemented aligned arithmetic,
+ratios and policy reductions as `QueryResult` methods over evaluated
+quantities, not as IR nodes. Requests compare by value, so identical
+requests are detected (`duplicate_of`). Result-expression nodes are worth
+adding only if lazy composition across solves becomes a requirement.
 
 ### Q2 — Establish complete legacy output coverage
 
@@ -172,15 +199,24 @@ Time schedules should use model time units at the new surface and lower to valid
 
 **Objective:** simplify the product-side API without losing the cashflow mathematics already implemented.
 
-- [ ] Define a single named payment-definition container, reusing current `StateRate`, `TransitionLump`, `ScheduledEvent`, `DurationEvent`, `Scaled` and shared-core semantics where appropriate.
-- [ ] Lower legacy `CashflowDeclaration` into the same representation. Preserve reuse of declarations across models with compatible topology.
-- [ ] Represent monetary contributions separately from nonmonetary counts and exposures; neither counts nor exposure may enter a total payment sum.
-- [ ] Use shared numerical contribution producers for state exposure, integrated transfers and event contributions. Reuse them across payment components and queries without materializing dense per-cell contribution records.
-- [ ] Validate all declarations, even those later removed by output-driven pruning. Distinguish product validation from execution selection.
-- [ ] Preserve state attribution (including source attribution for transition payments), waiting periods, exact durations, same-step arrivals and chained transfers, and left-endpoint event versus midpoint rate/lump clocks.
-- [ ] Support named payment definitions and simple ad hoc weighted exposure/transition queries where semantically equivalent. Do not force product definitions into every query.
+- [x] Define a single named payment-definition container, reusing current `StateRate`, `TransitionLump`, `ScheduledEvent`, `DurationEvent`, `Scaled` and shared-core semantics where appropriate.
+- [x] Lower legacy `CashflowDeclaration` into the same representation. Preserve reuse of declarations across models with compatible topology.
+- [x] Represent monetary contributions separately from nonmonetary counts and exposures; neither counts nor exposure may enter a total payment sum.
+- [x] Use shared numerical contribution producers for state exposure, integrated transfers and event contributions. Reuse them across payment components and queries without materializing dense per-cell contribution records.
+- [x] Validate all declarations, even those later removed by output-driven pruning. Distinguish product validation from execution selection.
+- [x] Preserve state attribution (including source attribution for transition payments), waiting periods, exact durations, same-step arrivals and chained transfers, and left-endpoint event versus midpoint rate/lump clocks.
+- [x] Support named payment definitions and simple ad hoc weighted exposure/transition queries where semantically equivalent. Do not force product definitions into every query.
 
 **Exit gate:** existing income protection, disability and event-payment models can use the new payment-definition surface without changing valuation or gradients. One contribution planner services both new and legacy declarations.
+
+The [payment definitions note](payment_definitions.md) (17 December)
+checks each item against the code. `CashflowDeclaration` remains the
+definition layer under its current names, so the container meets the exit
+gate unchanged. Three gaps were closed. Declarations are reusable across
+models with an equal topology. `Exposure` and `TransitionCount` take a
+payment callable as an inline weight, proven equal to declared components
+on both engines. `compile_plan` traces every declared payment once,
+including pruned ones. Ordinary solves stay lazy by decision.
 
 ### Q4 — Expand the composable query interface
 
@@ -217,8 +253,16 @@ The API remains experimental through Q7.
 - [x] Use one executable for fixed-size batches, with valid padded inputs, zero initial mass and explicit valid-row masks.
 - [x] Support both per-policy outputs and aggregate-only queries. Aggregate-only execution combines sufficient statistics incrementally, before evaluating nonlinear result expressions such as portfolio incidence.
 - [x] Add bounded input/output streaming so aggregate-only device memory scales with batch size, not total portfolio size. Do not concatenate all policy results for aggregate-only queries.
-- [ ] Track compiled-plan reuse, preparation bytes, output bytes, memory peaks and host/device transfers through diagnostics. Integrate with the physical optimizer without requiring autotuning.
-- [ ] Preserve JAX differentiation for supported query results. Treat the compiled portfolio runtime and its transformations as a separate contract; do not imply that native Pallas differentiation exists.
+- [x] Track compiled-plan reuse, preparation bytes, output bytes, memory peaks and host/device transfers through diagnostics. Integrate with the physical optimizer without requiring autotuning.
+- [x] Preserve JAX differentiation for supported query results. Treat the compiled portfolio runtime and its transformations as a separate contract; do not imply that native Pallas differentiation exists.
+
+Diagnostics and differentiation (17 December): `CompiledPlan.diagnostics`
+reports compilations, executions, the selected candidate, compiled
+argument, output and scratch bytes per batch, cumulative transfers in each
+direction and the allocator peak. Preparation bytes stay in
+`explain_query`. Queries differentiate on JAX with gradients equal to
+legacy requests. `run` and `stream` refuse tracers with a clear error, and
+forced Pallas remains forward-only.
 
 **Exit gate:** a one-million-policy or larger aggregate query runs through one compiled executable with bounded device memory, matches a batch-by-batch reference, preserves results under runtime table changes, and handles an uneven last batch. Record compilation, preparation, transfer, compute and aggregation separately.
 
@@ -226,12 +270,37 @@ The API remains experimental through Q7.
 
 **Objective:** make the query architecture pay for itself computationally.
 
-- [ ] Prune unused payment tasks and fields, deduplicate equivalent measures and share sampling/accumulation where valid.
-- [ ] Infer state-specific numerical requirements from both queries and dynamics; never remove a dynamically necessary state merely because it is not observed.
-- [ ] Choose marginal versus cohort storage, retain exact points, and use direct accumulators for terminal results. Investigate moment closure only when mathematically justified and separately validated.
-- [ ] Avoid emitting unrequested histories. Push linear portfolio aggregation and compatible interval reductions into execution where this reduces memory traffic.
-- [ ] Ensure separate clocks are respected when sharing contributions; do not apply discounting after aggregation unless the result is provably equivalent.
-- [ ] Benchmark JAX and Pallas against legacy equivalents and against separate solves. Keep aggressive fusion as the default candidate, not an unconditional requirement.
+- [x] Prune unused payment tasks and fields, deduplicate equivalent measures and share sampling/accumulation where valid.
+- [x] Infer state-specific numerical requirements from both queries and dynamics; never remove a dynamically necessary state merely because it is not observed.
+- [x] Choose marginal versus cohort storage, retain exact points, and use direct accumulators for terminal results. Investigate moment closure only when mathematically justified and separately validated.
+- [x] Avoid emitting unrequested histories. Push linear portfolio aggregation and compatible interval reductions into execution where this reduces memory traffic.
+- [x] Ensure separate clocks are respected when sharing contributions; do not apply discounting after aggregation unless the result is provably equivalent.
+- [x] Benchmark JAX and Pallas against legacy equivalents and against separate solves. Keep aggressive fusion as the default candidate, not an unconditional requirement.
+
+Storage is now chosen per state from the requests and the dynamics. Under
+minimum-duration occupancy, states without inflow stay empty. JAX keeps
+absorbing states and states with duration-independent rates as a window
+below the largest minimum with an exact overflow cell. See the [window measurements](../measurements/queries/README.md#window-storage-under-minimum-durations).
+Equivalent count and exposure measures share one unit task, terminal flows
+use direct accumulators and JAX shares one snapshot history per minimum.
+The [parity benchmark](../measurements/queries/README.md#legacy-parity) found
+equivalent query and legacy requests bit-identical, with median ratios of
+0.998–1.004 and identical scratch on JAX and forced Pallas. A combined query
+took 75.31 ms against 196.92 ms for separate solves on JAX at 8,192 policies.
+The windows reduce storage and time for minimum-duration queries. On this
+evidence both parts of the exit gate are met for the measured workloads.
+
+Evidence for the checked items: storage is chosen per state from the
+requests and the dynamics, and no reachable state is removed. Exact points
+are retained and terminal flows use direct accumulators. The
+[output byte tests](../../tests/test_public_queries.py) show that no
+unrequested history is emitted. Compiled plans sum outputs under a
+valid-row mask on the device (Q5). View and query weights multiply each
+contribution at its own clock before any aggregation. In the first item,
+pruning of payment tasks and fields, unit-task sharing for equal measures
+and one snapshot history per minimum are done. Equal payment or
+measure requests under different names are now bound once and share one
+accumulator; the result repeats the arrays under each name.
 
 **Exit gate:** equivalent query and legacy requests have comparable execution cost; combined queries demonstrate actual reductions in work or storage on selected workloads. Use predeclared performance tolerances and investigate regressions rather than claiming universal speedups.
 
@@ -239,13 +308,35 @@ The API remains experimental through Q7.
 
 **Objective:** transition the public API without forcing users into an incomplete replacement.
 
-- [ ] Promote the query interface out of `jact.experimental` only once Q0–Q6 satisfy their gates and the public syntax is reviewed.
-- [ ] Make query-based examples the primary documentation and notebook path; document legacy-to-query mappings, result structure and changes to recording semantics.
-- [ ] Keep compatibility adapters in place during at least one clearly documented release interval. Choose the exact interval and versioning policy separately; do not announce removal dates prematurely.
-- [ ] Emit targeted deprecation warnings for obsolete probability reducers and cashflow view request syntax, with equivalent query examples. Avoid warning for internal lowering.
-- [ ] Provide an explicit supported route for custom reducers and diagnostic probability outputs before removing public names.
-- [ ] Deprecate the legacy cashflow declaration container only if the new definition layer fully preserves product semantics and shared-core reuse. Retaining individual payment primitives can be the right choice.
-- [ ] Remove legacy request APIs in a deliberately breaking release, following migration testing with downstream examples. Keep only the compatibility layers actually required by the release policy.
+- [x] Promote the query interface out of `jact.experimental` only once Q0–Q6 satisfy their gates and the public syntax is reviewed.
+- [x] Make query-based examples the primary documentation and notebook path; document legacy-to-query mappings, result structure and changes to recording semantics.
+- [x] Keep compatibility adapters in place during at least one clearly documented release interval. Choose the exact interval and versioning policy separately; do not announce removal dates prematurely. **Decided (17 December):** the adapters stay through at least the release that promotes queries; no removal date is announced.
+- [ ] Emit targeted deprecation warnings for obsolete probability reducers and cashflow view request syntax, with equivalent query examples. Avoid warning for internal lowering. **Deferred by decision (17 December):** no warnings in the release that promotes queries; revisit after users have had one release on queries.
+- [x] Provide an explicit supported route for custom reducers and diagnostic probability outputs before removing public names.
+- [x] Deprecate the legacy cashflow declaration container only if the new definition layer fully preserves product semantics and shared-core reuse. Retaining individual payment primitives can be the right choice. Resolved: the container is the definition layer and keeps its name ([Q3](payment_definitions.md)), so it is not deprecated.
+- [ ] Remove legacy request APIs in a deliberately breaking release, following migration testing with downstream examples. Keep only the compatibility layers actually required by the release policy. **Deferred by decision (17 December):** follows the warnings above.
+
+**Progress.** The [specification](../../docs/api_spec.md#from-probability-and-cashflow_views-to-queries)
+maps every built-in probability reducer and cashflow view to a query. A
+[table test](../../tests/test_public_queries.py) proves all 19 rows on
+JAX and forced Pallas with identical layout. The diagnostic reducers are
+now reached through [occupancy parts](../../docs/api_spec.md#occupancy-parts):
+`Occupancy(part=...)` with `continuous`, `density`, `point` or `tail`,
+alone or under chosen names, including combinations no single reducer
+offered. Compiled plans keep the same layout through padded batches and
+portfolio sums. Custom probability callables stay on `solve`, which runs
+them on the JAX reference only. **Decision (17 December):** queries stayed
+in `jact.experimental` until the open Q0 and Q1 items were closed.
+After the [syntax review](query_promotion.md) they were promoted the same
+day as `jact.queries` with `Model.query` and `jact.query` on the JAX
+reference. The experimental module re-exports the same objects. Custom
+reducers keep their supported route through `solve`. The specification,
+README, release notes, shipped agent skill and the five notebooks in
+`docs/` now lead with queries. The notebooks were re-executed. Their
+printed values equal those of the legacy notebooks on the same code; the
+committed outputs had come from an older solver. Two notebook cells stay on
+`solve` on purpose: a tracing benchmark and an input-error example.
+Deprecation, the release interval and removal remain release decisions.
 
 **Exit gate:** documented feature parity, numerical and performance conformance, compiled query integration, migration examples, and a reviewed removal plan. Do not treat old API deletion as a prerequisite for implementing the new query engine.
 

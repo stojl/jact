@@ -44,6 +44,9 @@ specification in the repo.
 - `solve()` returns a `ModelResult` dataclass with attribute access
   (`result.states`, `result.probability`, `result.cashflows`). It is registered
   as a JAX PyTree, with `states` as static aux data.
+- `Model.query()` / `jact.query()` run the same solve and return a
+  `jact.queries.QueryResult` with `occupancy`, `payments` and `measures`.
+  Queries replace `probability` and `cashflow_views` in one call.
 - Every output request (queries, `probability` reducers, `cashflow_views`)
   lowers to the canonical query IR in `src/jact/_query_ir.py`;
   `_planning.bind_outputs` is the only binder from it to a `SolverPlan`, and
@@ -65,11 +68,13 @@ specification in the repo.
   (`StateProbability`, `DensityProbability`, `Density`, `PointMass`,
   `MarginalComponents`, `Full`), a custom callable
   `(state) -> PyTree`, or `None`. Strings are rejected.
-- Public types live under three submodules: `jact.cashflows` (declarations
-  and views), `jact.probability` (output reducers), and `jact.wrappers`
-  (fitted-model intensity helpers). The top level only
+- Public types live under four submodules: `jact.cashflows` (declarations
+  and views), `jact.probability` (output reducers), `jact.queries`
+  (occupancy, payment and measure queries and `QueryResult`), and
+  `jact.wrappers` (fitted-model intensity helpers). The top level only
   exposes `StateSpace`, `Model`, `InitialDistribution`, `ModelResult`,
-  `solve`, and the submodules. There are no flat aliases.
+  `solve`, `query`, and the submodules. There are no flat aliases.
+  `jact.experimental` re-exports the query types as the same objects.
 - If `cashflows` is supplied and `cashflow_views` is omitted or `None`, the
   solver defaults to `{"raw": jact.cashflows.Raw()}`. `cashflow_views={}`
   is allowed and returns an empty mapping.

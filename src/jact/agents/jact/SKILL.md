@@ -258,6 +258,50 @@ result = model.solve(
 )
 ```
 
+## Queries
+
+Prefer `model.query(...)` (or `jact.query(model, ...)`) when the user needs
+specific quantities. It takes the `solve` arguments except `probability` and
+`cashflow_views`, computes only what it names in one fused solve, and returns
+a `jact.queries.QueryResult` with `occupancy`, `payments` and `measures`.
+
+```python
+from jact.queries import Exposure, Occupancy, Payments, TransitionCount
+
+result = model.query(
+    initial="healthy", horizon=30, steps_per_unit=12, record_every=12,
+    cashflows=cashflows,
+    occupancy={
+        "all": Occupancy(),
+        "waiting": Occupancy(minimum_duration=0.25),  # in time units
+    },
+    payments={"pv": Payments(weight=lambda t, **kw: jnp.exp(-0.03 * t), terminal=True)},
+    measures={
+        "claims": TransitionCount(("healthy", "disabled"), terminal=True),
+        "exposure": Exposure("healthy", terminal=True),
+    },
+    age=ages,
+)
+incidence = result.ratio("claims", "exposure", zero=0.0)
+```
+
+- `Occupancy()` equals `StateProbability()`. `minimum_duration` keeps
+  only mass that has stayed in its state at least that long; it must lie
+  on the duration grid. `weight="duration"` gives the duration moment.
+- `Occupancy(part=...)` replaces the diagnostic reducers: `"continuous"`
+  (`DensityProbability`), `"cells"` (`Density`), `"point"` (`PointMass`)
+  and `"tail"` (`Tail`).
+- `Payments(components=..., group_by=..., weight=..., terminal=...)`
+  replaces `Raw`, `Group`, `Total`, `ByState` and `ByKind` views.
+- `Exposure(state)` and `TransitionCount(edge)` are expected time and
+  expected transitions. They never enter payment totals. Pass a payment
+  callable as `weight` for an inline benefit without declaring a component.
+- `every` sets a schedule in solver steps for one output; snapshots
+  include time zero. Use `result.ratio(..., zero=...)` for ratios with an
+  explicit zero-denominator value.
+- Legacy `probability` and `cashflow_views` remain supported. Custom
+  probability callables still need `solve`.
+
 ## Probability Output Guidance
 
 Choose the smallest reducer that answers the user's question:
@@ -603,7 +647,7 @@ is verified. Multi-GPU sharding still needs hardware validation.
 
 - Do not import domain types such as `StateRate`, `Raw`, or `StateProbability`
   from the top-level `jact` namespace. Use `jact.cashflows`,
-  `jact.probability`, `jact.typing`, and `jact.wrappers`.
+  `jact.probability`, `jact.queries`, `jact.typing`, and `jact.wrappers`.
 - Do not compute full duration density just to integrate it manually when a
   cashflow component and terminal view can express the same integral.
 - Do not mutate model topology or transition assignments after construction.

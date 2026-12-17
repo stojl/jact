@@ -204,6 +204,26 @@ def _check_backward_compatibility(array: jax.Array) -> None:
     _ = empty, bare
 
 
+def _check_queries(model: jact.Model) -> None:
+    occupancy = jact.queries.Occupancy(minimum_duration=0.5)
+    cells = jact.queries.Occupancy(part="cells")
+    measures = {
+        "time": jact.queries.Exposure("healthy", weight=lambda t, d, **kw: 1.0),
+        "count": jact.queries.TransitionCount(("healthy", "dead"), terminal=True),
+    }
+    result = model.query(
+        initial="healthy",
+        horizon=1,
+        steps_per_unit=12,
+        occupancy={"held": occupancy, "cells": cells},
+        measures=measures,
+    )
+    assert_type(result, jact.queries.QueryResult)
+    function = jact.query(model, initial="healthy", horizon=1, steps_per_unit=12)
+    assert_type(function, jact.queries.QueryResult)
+    assert_type(result.coordinates("held"), jact.queries.QueryCoordinates)
+
+
 def _check_experimental(model: jact.Model) -> None:
     solver = jact.experimental.pointwise_solver(model, engine="pallas")
     assert_type(solver.explain("healthy", 1, 12), jact.experimental.Decision)

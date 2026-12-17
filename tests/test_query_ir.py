@@ -106,7 +106,7 @@ def test_legacy_outputs_lower_to_canonical_requests():
     full = from_legacy(p.Full(), None)
     assert not full.single and full.probability is None and not full.cashflows
     assert [(r.name, r.measure.part) for r in full.occupancy] == [  # type: ignore[union-attr]
-        ("density", "density"),
+        ("density", "cells"),
         ("point_mass", "point"),
         ("tail", "tail"),
     ]
@@ -327,13 +327,32 @@ def test_diagnostic_layouts_bind_their_parts(output, limit, paths):
     ] == paths
 
 
-def test_occupancy_parts_need_a_built_in_layout():
+def test_occupancy_part_layouts():
+    from jact._planning import PartLayout
+    from jact._query_ir import Part
+
     plan, _, _ = prepare_solve(MODEL, "a", *GRID)
-    query = LogicalQuery((Request("x", OccupancyMeasure(part="density"), Snapshot()),))
-    with pytest.raises(ValueError, match="built-in layouts"):
-        bind_outputs(plan, query, None, MODEL.state_space, ("a",), 4)
+    query = LogicalQuery((Request("x", OccupancyMeasure(part="cells"), Snapshot()),))
+    bound = bind_outputs(plan, query, None, MODEL.state_space, ("a",), 4)
+    # Named parts outside the built-in layouts get one reducer each.
+    assert isinstance(bound.probability, PartLayout)
+    assert bound.parts == ((("x",), "cells"),)
+    invalid: tuple[tuple[Part, ...], ...] = (
+        ("state", "point"),
+        ("cells", "continuous"),
+        ("tail", "tail"),
+    )
+    for parts in invalid:
+        query = LogicalQuery(
+            tuple(
+                Request(f"x{i}", OccupancyMeasure(part=part), Snapshot())
+                for i, part in enumerate(parts)
+            )
+        )
+        with pytest.raises(ValueError, match="must be distinct"):
+            bind_outputs(plan, query, None, MODEL.state_space, ("a",), 4)
     query = LogicalQuery(
-        (Request("", OccupancyMeasure(1, part="density"), Snapshot()),), single=True
+        (Request("", OccupancyMeasure(1, part="cells"), Snapshot()),), single=True
     )
     with pytest.raises(ValueError, match="minimum duration"):
         bind_outputs(plan, query, None, MODEL.state_space, ("a",), 4)

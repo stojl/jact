@@ -117,7 +117,7 @@ def test_validation(case):
     for selection in [("bad",), (), ("rate", "rate")]:
         with pytest.raises(ValueError):
             prepare_queries(model, **options, payments={"bad": Payments(selection)})
-    with pytest.raises(ValueError, match="model.state_space"):
+    with pytest.raises(ValueError, match="model's topology"):
         prepare_queries(
             jact.Model(states=("a", "b"), transitions={("a", "b"): unit}),
             **options,

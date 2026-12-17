@@ -1,11 +1,13 @@
 # Jact development roadmap
 
-**17 December 2026 · Reviewed through `d9746d8` on `perf/gpu-solver-throughput`**
+**17 December 2026 · Reviewed through `79701f7` on `perf/gpu-solver-throughput`**
 
 **Phase 3 is active.** The runtime track (A1–A5) is complete. The
 [correctness checks](#compiler-correctness) passed. The first [combined placement comparison](#general-placement-and-optimization)
-passed on CUDA. Q4 and B2–B4 are implemented in the experimental interface. Keep automatic
-selection unchanged and continue Q6.
+passed on CUDA. Q4 and B2–B4 are implemented in the experimental interface. Q6 now
+chooses storage per state, with exact windows under minimum durations on JAX, and
+meets its exit gate on the measured workloads. Queries are now stable (Q7). Keep
+automatic selection unchanged.
 
 Two detailed plans continue this roadmap: the [compiler implementation
 plan](jact_compiler_implementation_plan.md) (milestones M0–M7) and the
@@ -20,14 +22,14 @@ from model families. [Next steps](#next-steps) fixes the combined order.
 | --- | --- |
 | 1. Complete the Triton implementation | Closed with limitations |
 | 2. Pointwise mathematical formulations | Implemented and validated in `jact.experimental`. Opt-in, with a residual ordinary-JAX interpolation slowdown (step 7). |
-| 3. Jact compiler | Runtime complete for A1–A5. Compiler analysis is in place and B2–B4 are implemented. B5–B6 are partially implemented. |
+| 3. Jact compiler | Runtime complete for A1–A5. B1–B5 closed. B6 evidence supports the current tuner; dispatch changes await a decision. Queries are stable (Q0–Q7). |
 
 | Phase 3 milestone | Current scope | Remaining work |
 | --- | --- | --- |
 | C1–C6, M1 | Graph analysis separated from placement (B1). Opt-in preparation inside solves, floating-point policy, nested dependency analysis and duration regions (B2–B5). | Extend evaluation domains. |
 | C7, Q1–Q2, Q4 | Queries and built-in legacy outputs share one IR. Aligned arithmetic and policy reductions are available. | A supported route for custom reducers before retirement (Q7). |
-| C8 | Derived-field pruning, output byte checks and scratch bounds. | Further state pruning and query-driven optimization (Q6). |
-| C9, M3 | Duration region tables and optional tuning across three whole-plan candidates (B6). | Validate per-expression costs inside full solves before widening dispatch. |
+| C8 | Derived-field pruning, output byte checks, scratch bounds and storage chosen per state (Q6). | Window storage on Pallas, duplicate output streams and further query-driven optimization (Q6). |
+| C9, M3 | Duration region tables and optional tuning across three whole-plan candidates (B6). Heuristic placement within 0.6% of best on held-out batches. | Widening dispatch needs a maintainer decision. |
 | C10, M4, Q5 | Compiled queries, fixed-size batch reuse and bounded aggregate streaming. | Defer caching prepared values until a workload justifies it. |
 
 The Phase 1 results and early compiler evidence below are historical.
@@ -365,7 +367,7 @@ bind `compile_rates` by hand as comparators.
 | Algebraic rewrites | [`_rewrite.py`](../../src/jact/_rewrite.py) under an explicit `FloatPolicy`: interning, exact constant folding, grouping of sums and products by dependency class when reassociation is permitted | Factorization, broadcast and reduction simplification, exponential and product rewrites with their overflow preconditions |
 | Nested programs | Dependencies through nested calls (each output reads only what its body reads) and pure conditionals, with call boundaries kept; ordinary jit bodies can be opened individually for local JAX evaluation | Loops and scans (opaque), arbitrary PyTree values and automatic selection of nested cuts |
 | Model-wide sharing | Eligible pointwise intensities, payments, derived fields, event dates, targets and weights in one graph inside the solve (`prepare=True`) | Array-aware callbacks remain outside the graph |
-| Evaluation domains | Values that read duration only through comparisons are evaluated once per region in prepared JAX and Pallas solves; detection also covers time | Time regions, thresholds that depend on the policy |
+| Evaluation domains | Values that read duration only through comparisons are evaluated once per region in prepared JAX and Pallas solves; detection also covers time | Time regions and policy thresholds: measured at most 1.3%, not built |
 | Sampling awareness | Midpoint grid, exact points, arrivals, chained transfers; `SolverPlan.contexts()` records every context of a plan, including event clocks, duration targets and weights | Further placement decisions by context |
 | Analysis and execution | Analysis emits candidates and decides nothing; `_physical.place` holds the baseline heuristic | Decisions from measured costs (B6) |
 | Validation | Workloads, [structure tests](../../tests/test_compiler_structure.py) and [single-cut comparisons](../measurements/compiler/README.md) | Multi-cut choices in the solve |
@@ -451,8 +453,121 @@ Additional precision boundary checks passed on CPU and CUDA. The
 removed two multiplications and one exponential per scalar evaluation.
 The prepared timing ranges overlapped on both engines.
 
-**Resume here.** Continue Q6 with query-driven storage and accumulation.
-Keep whole-plan tuning and automatic dispatch unchanged.
+**Q6 storage per state.** [`_physical.storage`](../../src/jact/_physical.py)
+now derives each state's duration needs from the requests and the dynamics.
+It no longer gives up compact storage for the whole query when one request
+reads durations. States without inflow stay empty under minimum-duration
+occupancy on both engines. On JAX a state keeps the cells below the largest
+minimum and one overflow cell when the overflow is exact. This applies to
+absorbing states, whose mass only shifts, and to states whose intensities
+and payments are proven independent of duration while tracing, whose cells
+share one hazard. Duration weights and layouts that expose cells or tail
+keep the grid. On the schedule model with a three-month minimum, JAX
+forward medians fell by 60–67% and gradients by 51–54% against the grid.
+Gradient scratch fell by about two thirds ([measurements](../measurements/queries/README.md#window-storage-under-minimum-durations)).
+At 8,192 policies the monthly query took 86.59 ms against 73.92 ms for all
+mass alone. Pallas values for states without inflow were bit-identical to
+the grid in both precisions. The CPU suite passed 718 tests (180 skipped),
+the main CUDA suite 208 (six skipped) and the float64 CUDA suite 66.
+Logical sharding and the 864 legacy schemas passed.
+
+**Q6 exit gate.** The [parity benchmark](../measurements/queries/README.md#legacy-parity)
+compared equivalent query and legacy requests on JAX and forced Pallas.
+It covered occupancy, payments by component, a discounted total and all
+of these with exposure, at 1,025 and 8,192 policies. All 16 pairs were
+bit-identical with identical scratch and median ratios of 0.998–1.004.
+The combined query took 75.31 ms against 196.92 ms for separate solves
+on JAX and 12.47 against 32.44 ms on Pallas. With the window reductions,
+both parts of the gate are met on the measured workloads.
+
+**Q7 started.** The [specification](../../docs/api_spec.md#from-probability-and-cashflow_views-to-queries)
+maps every built-in reducer and cashflow view to a query. A [table test](../../tests/test_public_queries.py)
+proves all 19 rows on JAX and forced Pallas. The diagnostic reducers are
+now reached through [`Occupancy(part=...)`](../../docs/api_spec.md#occupancy-parts),
+which also allows named combinations no single reducer offered, such as
+continuous mass with the tail. Custom callables stay on `solve`.
+**Decision:** queries stay experimental until the open Q0 and Q1 items
+are closed.
+
+**Q0 and Q1 closed.** The Q0 inventory, schemas, timings, analytical
+tests and test split are each backed by existing evidence, listed in
+the [migration roadmap](jact_query_migration_roadmap.md). `explain` and
+`explain_query` now report each output as bound in `Decision.outputs`,
+including shared snapshot histories, shared payment contributions and
+duplicates. Result-expression IR nodes stay open by design: composition
+is a `QueryResult` method over evaluated quantities (Q4). With occupancy
+parts, the mapping table and `Decision.outputs` in place, the CPU suite
+passed 742 tests (201 skipped), the main CUDA suite 253 (six skipped) and
+the float64 CUDA suite 66. Logical sharding and the 864 legacy schemas
+passed.
+
+**Q3 design.** **Decision:** design Q3 before promoting queries. The
+[payment definitions note](payment_definitions.md) finds that
+`CashflowDeclaration` already meets most Q3 items. It proposes no new
+container and four decisions: reuse across equal topologies,
+keeping the `cashflows` names, callable weights on measures, and
+validating pruned components when a plan is compiled.
+
+**Q3 done.** All four recommendations in the [payment definitions
+note](payment_definitions.md) were accepted and implemented. Declarations
+are reusable across equal topologies, and the `cashflows` names stay.
+Measures take inline payment callables as weights. `compile_plan`
+validates every declared payment, including pruned ones. The CPU suite
+passed 745 tests (202 skipped), the main CUDA suite 256 (six skipped) and
+the float64 CUDA suite 66. Logical sharding and the 864 legacy schemas
+passed.
+
+**Q7 promotion.** After the [syntax review](query_promotion.md), queries
+are stable: `jact.queries`, `Model.query` and `jact.query` on the JAX
+reference. The cells part is renamed `"cells"`. Engine selection,
+preparation, compiled plans and `explain` stay experimental, and the
+experimental module re-exports the same query objects. Legacy outputs are
+unchanged and emit no warnings.
+
+The notebooks in `docs/`, the README, the release notes and the shipped
+agent skill now use queries. The re-executed notebooks print the same
+values as their legacy versions on the same code.
+
+**Optional work closed (17 December).** Equal payment and measure
+requests in one query now share one accumulator. `CompiledPlan.diagnostics`
+reports reuse, compiled sizes, transfers and the allocator peak. Compiled
+plans reject tracers with a clear error, while queries differentiate on JAX
+with gradients equal to legacy requests. A Pallas window was measured
+rather than built: the absorbing grid costs about 1.1 ms (9%) of a forced
+Pallas minimum-duration query at 8,192 policies, below the 10% threshold
+([probe](../measurements/queries/README.md#window-storage-under-minimum-durations)).
+
+**Decisions (17 December).** The release that promotes queries emits
+no deprecation warnings, and the legacy adapters stay. Warnings and removal
+are revisited after users have had one release on queries. Result
+expressions stay `QueryResult` methods; IR result nodes are not built.
+
+**B5 closed (17 December).** The two remaining region capabilities were
+measured, not built. A per-policy deferred period cost at most 0.6%, and
+evaluating a time threshold that depends on the policy cost at most 1.3%
+([thresholds](../measurements/compiler/README.md#thresholds-that-depend-on-the-policy)).
+
+**Resume here.** The query migration is done for this release, and B1–B5
+are closed. B6 has its evidence: within each plan, heuristic placement was
+within 0.6% of the best held-out candidate on all eight workload and engine
+combinations ([placement at 8,192 policies](../measurements/compiler/README.md#placement-at-8192-policies)).
+Its remaining actions, widening automatic dispatch or replacing whole-plan
+tuning, need a maintainer decision under the standing rule below. The M2 sweep
+is done for states, steps, predictor width, batch size, cashflow
+components and float64 ([kernel limits](../measurements/kernel_limits/README.md)).
+**Decision (17 December):** dispatch waits for the complete sweep. The
+float32 operating region measured so far is at least 2.2× up to eight
+duration-resolved states, sixteen separate components and width 32, at
+any measured step count and batch size. Warps, trees and
+interacting pairs are now measured as well. With two or four warps, 16
+states reached 2.86× and 32 components 1.46× (default one warp: 0.89×
+and 0.68×), so warps should follow register pressure. Trees reached 8.1×
+at 8 and 4.3× at 80; 160 trees exceed the tracing budget. Eight states
+over 720 steps reached only 1.19×. **Next:** finish the `ptxas` register
+and spill counts (`notes/measurements/kernel_limits/ptxas_resources.py`,
+started but not recorded). Then choose a warp rule or a warp candidate in
+tuning, and take the dispatch decision. The deferred Q7 deprecation is open. Keep whole-plan tuning and automatic dispatch
+unchanged.
 
 **Decision.** Queries replace the old-style output requests: built-in
 `probability` reducers and `cashflow_views`. The legacy surfaces keep
@@ -763,8 +878,11 @@ B5. **Exact evaluation-domain compression (§6.5).**
     stores its sorted thresholds and one value per interval and per
     threshold, and an exact point counts the thresholds below its duration,
     on JAX and in the Pallas kernel. Exact at and around every threshold.
-    Remaining: time regions and regional values with policy-dependent
-    thresholds.
+    Remaining capabilities measured, not built ([thresholds](../measurements/compiler/README.md#thresholds-that-depend-on-the-policy)):
+    on the income protection workload a per-policy deferred period cost at
+    most 0.6%, and evaluating the coverage time threshold at most 1.3%,
+    which bounds any saving from time regions. Both stay in the loop until
+    a workload with an expensive regional value exceeds the 10% threshold.
 
 B6. **Physical decisions from measured costs (M3).** Per backend, decide
     whether to prepare or recompute each candidate, starting with the
@@ -799,13 +917,18 @@ transitions and payments.
 
 ### Later
 
-Persistent-kernel limits (M2), narrowed for one GPU with serial timings:
-sweep recurrent states, steps and model size on suite workloads first;
-warps, predictor width and cashflow components later.
+Persistent-kernel limits (M2), narrowed for one GPU with serial timings.
+The sweep of states, steps, predictor width, batch size, cashflow
+components and float64 is done ([report](../measurements/kernel_limits/README.md)).
+In float32 forced Pallas stayed at least 2.2× faster up to eight
+duration-resolved states, sixteen separate components and width 32, at
+every measured step count (120–1,440) and batch size (256–32,768). It lost
+at sixteen states (0.89×) and thirty-two components (0.68×). In float64 on
+this GPU it was at most 3.1× faster and often slower. The static register
+estimate did not predict the crossover across axes. Still open: profiler
+counters, warps, tree ensembles and interacting combinations.
 
-Deferred: the payment-definition redesign (Q3; its working name collides
-with the experimental `Payments` query and it blocks none of the steps
-above); CPU planning (M5), Mosaic and multi-GPU (M6),
+Deferred: CPU planning (M5), Mosaic and multi-GPU (M6),
 new query algorithms (M7); a prepared-value cache keyed on parameter
 identity; promoting `jact.experimental` names to the stable surface (a
 release decision); and a model calibrated to real product data (no data
@@ -877,6 +1000,7 @@ python notes/measurements/trees/ensemble.py
 python benchmarks/benchmark_query_scale.py
 JAX_PLATFORMS=cpu python benchmarks/benchmark_query_scale.py --cpu
 python benchmarks/benchmark_gpu_fitting.py --batch 1025 --repeats 10
+python benchmarks/benchmark_kernel_limits.py --batch 8192 > notes/measurements/kernel_limits/sweep-new.jsonl
 PYTHONPATH=src:benchmarks:. python "$out/tree_cost.py"
 for precision in 0 1; do
     PYTHONPATH=benchmarks:src JAX_ENABLE_X64=$precision python "$out/paired.py"
@@ -884,6 +1008,8 @@ done
 export PYTHONPATH=src:benchmarks:notes/measurements/queries:.
 python "$out/occupancy_schedules.py" > "$out/schedules-new.jsonl"
 python "$out/checkpoint_groups.py" > "$out/checkpoint-groups-new.jsonl"
+python "$out/storage_windows.py" > "$out/storage-windows-new.jsonl"
+python "$out/legacy_parity.py" > "$out/legacy-parity-new.jsonl"
 python "$out/record_gradients.py" > "$out/record-gradients-new.jsonl"
 ```
 

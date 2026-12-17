@@ -27,6 +27,7 @@ def test_skill_text_reads_application_guidance():
     assert "state_space.initial_distribution" in text
     assert "bind_exit_intensity" in text
     assert "Cashflows can also act as integrators" in text
+    assert "## Queries" in text and "model.query(" in text
     assert "full duration density" in text
     assert "terminal=True" in text
     assert "## JIT and Large Batches" in text

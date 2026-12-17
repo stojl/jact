@@ -11,6 +11,7 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.core import Tracer
 
 from ._local import Shared
 from ._planning import _canonicalize_initial
@@ -98,6 +99,19 @@ def _policy_axes(result: Any, terminal: Mapping[str, bool]) -> Any:
         payments=flows(result.payments),
         measures=flows(result.measures),
     )
+
+
+def _host_bytes(tree: Any) -> int:
+    """Bytes of the leaves that are not already device arrays."""
+    return sum(
+        int(np.asarray(x).nbytes)
+        for x in jax.tree.leaves(tree)
+        if not isinstance(x, jax.Array)
+    )
+
+
+def _device_bytes(tree: Any) -> int:
+    return sum(int(x.nbytes) for x in jax.tree.leaves(tree))
 
 
 def _named_flows(result: Any) -> Mapping[str, Any]:
@@ -212,14 +226,37 @@ class CompiledPlan:
                 solver._rule = None if rule == "pallas" else rule  # type: ignore[attr-defined]
             return partial(execute, solver)
 
-        def execute(solver, masses, durations, inputs, valid):
-            initial = InitialDistribution(
+        def initial_of(masses, durations) -> InitialDistribution:
+            return InitialDistribution(
                 {
                     s: {"mass": m, "duration": d}
                     for s, m, d in zip(states, masses, durations, strict=True)
                 },
                 normalise=False,
             )
+
+        def every_payment(masses, durations, inputs, valid):
+            # Selects every declared component, so nothing is pruned.
+            from .cashflows import Raw
+
+            return (
+                pointwise_solver(model, engine="jax")
+                .solve(
+                    initial=initial_of(masses, durations),
+                    horizon=horizon,
+                    steps_per_unit=steps_per_unit,
+                    probability=None,
+                    cashflows=cashflows,
+                    cashflow_views={"raw": Raw()},
+                    record_every=record_every,
+                    **inputs,
+                    **options,
+                )
+                .cashflows
+            )
+
+        def execute(solver, masses, durations, inputs, valid):
+            initial = initial_of(masses, durations)
             request: dict[str, Any] = dict(
                 initial=initial,
                 horizon=horizon,
@@ -258,9 +295,22 @@ class CompiledPlan:
             schema.abstract(batch_size),
             jax.ShapeDtypeStruct((batch_size,), jnp.bool_),
         )
+        if cashflows is not None:
+            # Product validation does not depend on the requested outputs:
+            # trace every declared payment once, including those the request
+            # prunes. Solves outside compiled plans stay lazy.
+            try:
+                jax.eval_shape(every_payment, *abstract)
+            except Exception as exc:
+                raise ValueError(
+                    f"Cashflow declaration failed validation: {exc}"
+                ) from exc
         self.policy_results = policy_results
         self.compilations = 0
         self.executions = 0
+        # Cumulative bytes moved by run and stream, for diagnostics.
+        self._to_device = 0
+        self._to_host = 0
         self._structure = jax.tree.structure(abstract)
         self._shapes = [(x.shape, x.dtype) for x in jax.tree.leaves(abstract)]
         self.tuning: list[dict[str, Any]] = []
@@ -330,6 +380,7 @@ class CompiledPlan:
         """
         bound, batch = self.schema.bind(inputs)
         if not host:
+            self._to_device += _host_bytes(bound)
             bound = jax.device_put(bound)
         xp = np if host else jnp
         canonical = _canonicalize_initial(initial, 0.0).canonicalize(
@@ -346,6 +397,8 @@ class CompiledPlan:
         n = sizes.pop() if sizes else 1
 
         def policy_vector(x):
+            if not host and not isinstance(x, jax.Array):
+                self._to_device += int(np.asarray(x, self.dtype).nbytes)
             x = xp.asarray(x, self.dtype)
             return xp.broadcast_to(x, (n,)) if x.ndim == 0 else x
 
@@ -357,6 +410,7 @@ class CompiledPlan:
             stop = min(start + b, n)
             take = np.minimum(np.arange(start, start + b), stop - 1)
             valid = np.arange(start, start + b) < stop
+            self._to_device += int(valid.nbytes)
 
             def rows(x, take=take):
                 return xp.take(xp.asarray(x), take, axis=0)
@@ -396,6 +450,12 @@ class CompiledPlan:
         sums = None
         count = 0
         for arguments, valid in batches:
+            if any(isinstance(x, Tracer) for x in jax.tree.leaves(arguments)):
+                raise TypeError(
+                    "Compiled plans run concrete batches and cannot be "
+                    "differentiated or traced; differentiate Model.query or "
+                    "jact.query on a batch instead."
+                )
             if jax.tree.structure(arguments) != self._structure:
                 raise ValueError("Inputs differ in structure from the compiled plan.")
             shapes = [
@@ -407,11 +467,16 @@ class CompiledPlan:
                 )
             if len(self._candidates) > 1:
                 self._select(arguments)
+            # Host leaves move to the device with the call.
+            self._to_device += _host_bytes(arguments)
             result, batch_sums = self._executable(*arguments)
             self.executions += 1
             count += 1
             if self.policy_results:
-                outputs.append((jax.device_get(result) if host else result, valid))
+                if host:
+                    self._to_host += _device_bytes(result)
+                    result = jax.device_get(result)
+                outputs.append((result, valid))
             sums = (
                 batch_sums if sums is None else jax.tree.map(jnp.add, sums, batch_sums)
             )
@@ -472,6 +537,44 @@ class CompiledPlan:
         if self._key is not None:
             _TUNED[self._key] = selected
 
+    @property
+    def diagnostics(self) -> dict[str, Any]:
+        """Reuse, sizes and transfers of this plan.
+
+        ``argument_bytes``, ``output_bytes`` and ``temporary_bytes`` describe
+        one batch of the selected executable as compiled. Transfer counts
+        accumulate over every ``run`` and ``stream``. ``peak_device_bytes`` is
+        the allocator peak of the first device for the whole process, or
+        ``None`` where the backend does not report one.
+        """
+        memory = None
+        try:
+            memory = self._executable.memory_analysis()
+        except Exception:  # Not every backend reports compiled sizes.
+            pass
+        stats = None
+        try:
+            stats = jax.local_devices()[0].memory_stats()
+        except Exception:
+            pass
+
+        def size(name: str) -> int | None:
+            value = getattr(memory, name, None)
+            return None if value is None else int(value)
+
+        return dict(
+            compilations=self.compilations,
+            executions=self.executions,
+            selected=self.selected,
+            batch_size=self.batch_size,
+            argument_bytes=size("argument_size_in_bytes"),
+            output_bytes=size("output_size_in_bytes"),
+            temporary_bytes=size("temp_size_in_bytes"),
+            host_to_device_bytes=self._to_device,
+            device_to_host_bytes=self._to_host,
+            peak_device_bytes=(stats or {}).get("peak_bytes_in_use"),
+        )
+
     def run(self, initial: Any, **inputs: Any) -> PortfolioResult:
         """Value every policy on the compiled executable, in input order."""
         self._check(inputs)
@@ -493,6 +596,7 @@ class CompiledPlan:
         if any(roles[n].role != "shared" for n in shared if n in roles):
             raise ValueError("stream takes policy inputs only in chunks.")
         # Each chunk's binding still checks these against the schema.
+        self._to_device += _host_bytes([Shared(v).value for v in shared.values()])
         resident = {
             n: Shared(jax.device_put(Shared(v).value)) for n, v in shared.items()
         }

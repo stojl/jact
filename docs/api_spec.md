@@ -7,7 +7,7 @@ with duration-dependent intensities. It is designed for the pipeline from
 fitted hazard callables to probabilities and expected cashflow streams for
 large cohorts.
 
-The public API has four layers:
+The public API has five layers:
 
 - `Model`: states and transitions paired with intensity callables.
 - `StateSpace`: the topology of a model, which can be defined and reused separately.
@@ -15,10 +15,12 @@ The public API has four layers:
   `StateSpace`.
 - `solve()`: a midpoint-quadrature solver over the reachable subgraph that can
   emit both probabilities and cashflows in one fused JAX program.
+- `query()`: the same solve, returning only the requested occupancy,
+  payments and measures as a `QueryResult`.
 
 Use `import jact` for the main surface. The top-level names are
 `jact.StateSpace`, `jact.Model`, `jact.InitialDistribution`,
-`jact.ModelResult`, and `jact.solve`. Domain-specific types and fitted-model
+`jact.ModelResult`, `jact.solve` and `jact.query`. Domain-specific types and fitted-model
 helpers live under public submodules:
 
 - `jact.cashflows` — declarations (`StateRate`, `TransitionLump`,
@@ -28,15 +30,16 @@ helpers live under public submodules:
 - `jact.probability` — output reducers (`StateProbability`,
   `DensityProbability`, `Density`, `PointMass`, `MarginalComponents`,
   `Tail`, `Full`) and the `ProbabilityOutput` union.
+- `jact.queries` — [queries](#queries) (`Occupancy`, `Payments`,
+  `TransitionCount`, `Exposure`, `QueryResult`, `QueryCoordinates`, `query`).
 - `jact.typing` — callable protocols (`Intensity`, `GroupedIntensity`,
   `Payment`, `When`, `DurationAt`, `Weight`), the `Derived` mapping alias,
   and JAX's `ArrayLike` type.
 - `jact.experimental` — [pointwise functions](#pointwise-functions)
   (`pointwise`, `Shared`, `InputSchema`, `InputSpec`), compiled plans
-  (`compile_plan`, `CompiledPlan`, `PortfolioResult`),
-  [queries](#queries) (`Occupancy`, `Payments`, `TransitionCount`,
-  `Exposure`, `QueryResult`, `QueryCoordinates`) and
-  [pointwise GPU execution](#experimental-pointwise-gpu-solver).
+  (`compile_plan`, `CompiledPlan`, `PortfolioResult`) and
+  [pointwise GPU execution](#experimental-pointwise-gpu-solver). It
+  re-exports the query types of `jact.queries` as the same objects.
 - `jact.wrappers` — fitted-model intensity helpers (`bind_intensity`,
   `bind_grouped_intensity`, `bind_exit_intensity`).
 
@@ -625,6 +628,23 @@ portfolio.result      # QueryResult for every policy, in input order
 portfolio.totals      # {"pv": ..., "claims": ...} over all policies
 ```
 
+`plan.diagnostics` reports `compilations`, `executions`, the `selected`
+candidate and `batch_size`. `argument_bytes`, `output_bytes` and
+`temporary_bytes` describe one batch of the compiled executable, or are
+`None` where the backend does not report them. `host_to_device_bytes` and
+`device_to_host_bytes` accumulate over every `run` and `stream`.
+`peak_device_bytes` is the allocator peak of the first device for the whole
+process, or `None` without allocator statistics.
+
+`run` and `stream` execute concrete batches on a compiled executable. They
+cannot be differentiated or traced: inside `jax.grad` or `jax.jit` they
+raise `TypeError`. Differentiate `Model.query` on a batch instead.
+
+When `cashflows` is given, `compile_plan` traces every declared payment
+once with abstract inputs from the schema, including components the
+request does not select, and raises `ValueError` if one fails. Solves
+outside compiled plans trace only the selected components.
+
 `run(initial, **inputs)` takes any number of policies. It splits them into
 batches of `batch_size`, pads the final batch with copies of its last
 policy at zero initial mass and drops the padded rows. Every terminal
@@ -1161,7 +1181,9 @@ Validation and defaults:
 - `initial_duration` with an `InitialDistribution` is rejected,
 - reserved covariate names `initial` and `initial_duration` are rejected,
 - legacy kwargs `callback` and `freeze_initial` are rejected,
-- `cashflows` must be declared from `model.state_space`,
+- `cashflows` must be declared on the model's topology: from
+  `model.state_space` or from a state space with the same states in the same
+  order and the same transitions,
 - non-scalar covariate values must have shape `(batch, ...)` with a shared
   leading batch dimension; scalar covariates are replicated constants,
 - `record_every` must divide `horizon * steps_per_unit`,
@@ -1264,7 +1286,12 @@ Invalid requests and kernel failures propagate to the caller.
 
 The decision also reports the selected local `devices`, continuous state
 `storage` in reduced order, and Pallas `stage_widths`. Storage is `empty`,
-`marginal`, `grid` or `grid+tail`. Exact initial points are separate.
+`marginal`, `window`, `grid` or `grid+tail`. Exact initial points are separate.
+Storage follows each state's needs: a state without inflow is `empty` unless
+the output exposes cells or tail. Under minimum-duration occupancy, JAX stores
+an absorbing state as a `window` of cells below the largest minimum plus one
+exact overflow cell. During tracing it also windows a state whose intensities
+and payments do not depend on duration. Pallas keeps its grid.
 JAX reports the initial plan and can further collapse uniform grids during
 tracing. `output_bytes` estimates the requested arrays at the solve dtype
 and is `None` for custom reducers. `checkpoint_bytes` estimates the largest
@@ -1364,188 +1391,6 @@ program. The latter includes inputs and constants, operands of reductions,
 expanded contractions, dynamic windows and nested branches. These checks
 cannot guarantee that a compiled program fits. They never shorten a
 projection or insert a duration limit.
-
-### Queries
-
-`PointwiseSolver.query(*, occupancy=None, payments=None, measures=None,
-checkpoint_every=None, **solve_arguments)` computes only the requested
-measures in one fused solve and returns a `QueryResult`. It takes the
-keyword solve arguments of `solve` except `probability` and
-`cashflow_views`, which queries replace. Covariates, `derived`, duration
-limits, `record_every`, `devices` and the solver's schema apply unchanged.
-Custom probability reducers are not queries; use `solve` for them.
-
-```python
-from jact.experimental import Exposure, Occupancy, Payments, TransitionCount
-
-result = solver.query(
-    initial=initial, horizon=30, steps_per_unit=12, record_every=12,
-    cashflows=cashflows,
-    occupancy={
-        "all": Occupancy(),
-        "duration": Occupancy(weight="duration"),
-        "settled": Occupancy(minimum_duration=0.5),
-    },
-    payments={
-        "pv": Payments(weight=discount, terminal=True),
-        "benefits": Payments(components=("income",), group_by="state"),
-    },
-    measures={
-        "recoveries": TransitionCount(("disabled", "active"), terminal=True),
-        "time_disabled": Exposure("disabled"),
-    },
-    age=ages,
-)
-mean_duration = result.ratio("duration", "all", zero=0.0)
-mean_disabled_duration = mean_duration[..., result.states.index("disabled")]
-result.occupancy["settled"]   # (snapshots, batch, states)
-result.payments["pv"]         # (batch,)
-result.measures["recoveries"] # (batch,)
-```
-
-| Query | Result |
-| --- | --- |
-| `Occupancy(minimum_duration=0.0, every=None, weight=None)` | Snapshots `(time, batch, state)` in reachable order, including initial points and tail mass |
-| `Payments(components=None, group_by=None, weight=None, terminal=False, every=None, cumulative=False, states=None, kinds=None, targets=None)` | One leaf or a mapping of static groups |
-| `TransitionCount(edge, terminal=False, every=None, cumulative=False, weight=None)` | Expected transitions along `edge`, including same-step transfers |
-| `Exposure(state, terminal=False, every=None, cumulative=False, weight=None)` | Expected time spent in `state` |
-
-For each flow the default is an interval total. `cumulative=True` sums
-the interval totals through each right endpoint with no extra row at zero.
-It applies separately to each group. `terminal=True` sums over the horizon
-and drops time. Terminal output excludes both `every` and `cumulative=True`.
-Cumulative summation can differ from a terminal total by rounding.
-
-`Exposure` and `TransitionCount` accept `weight="duration"`. This uses
-the same duration as a state rate or transition lump paying `d` at each
-contribution. Existing cohorts and exact points use midpoint duration,
-surviving arrivals use half a step and chained exits use zero. Unweighted
-and weighted measures may be requested together. The duration moment
-requires an uncompressed probability grid and no `payment_duration_limit`.
-An intensity limit still affects the dynamics.
-
-Payment filters intersect. Each of `components`, `states`, `kinds` and
-`targets` accepts a nonempty tuple of distinct names. State names refer
-to reachable states. For a transition lump, `states` selects sources and
-`targets` selects destinations. A target filter excludes all other payment
-kinds. A valid selection with no matching attachments gives zero.
-
-`group_by` accepts one dimension name or a nonempty tuple of distinct
-dimensions. The groups follow these orders.
-
-| Dimension | Coordinates |
-| --- | --- |
-| `"component"` | Selected components in declaration order |
-| `"state"` | Reachable states in result order, with transitions attributed to their source |
-| `"target"` | Reachable destinations in result order, for selections restricted to transition lumps |
-| `"kind"` | `state_rate`, `transition_lump`, `scheduled_event`, `duration_event` |
-
-A single dimension uses string keys. A tuple uses tuple keys in the given
-axis order. The coordinate product varies the last axis fastest and
-includes zeros for combinations with no contributions. Use the coordinate
-metadata for ordering because JAX may sort mapping keys.
-
-```python
-payments = {
-    "by_source": Payments(group_by=("state", "kind"), cumulative=True),
-    "deaths": Payments(targets=("dead",), group_by=("state", "target")),
-}
-measures = {
-    "duration_exposure": Exposure("disabled", weight="duration", every=12),
-    "claims": TransitionCount(("active", "disabled"), terminal=True),
-    "active": Exposure("active", terminal=True),
-}
-```
-
-`QueryResult` has `states`, `occupancy`, `payments` and `measures` and is a
-JAX PyTree with static state labels and recording coordinates.
-`occupancy` is `None` without an
-occupancy query, one array for a single `Occupancy` and a mapping for a
-mapping of them. `payments` and `measures` are separate mappings, so a
-payment total never includes a count or exposure. Payment and measure
-names must be distinct.
-
-`result.coordinates(name)` returns a static `QueryCoordinates` with
-`emission` (snapshot, interval, cumulative or terminal), total `steps`, `steps_per_unit`
-and `every` (steps per record, or `None` for terminal flows). Its
-`boundaries` range includes zero and the final step. Snapshots have a
-value at each boundary, intervals have a value between each consecutive
-pair, cumulative flows cover the origin through each right endpoint,
-and terminal flows have one value over the entire horizon. Occupancy
-coordinates include `states` in reachable order. Grouped payments include
-`group_by` and the ordered `groups`. Use the empty name for unnamed
-occupancy. If a name refers to both occupancy and a flow, coordinate
-lookup and composition reject it as ambiguous.
-
-`result.array(name, group=None)` returns one leaf. Pass `group=` for a
-grouped payment, for example `group=("disabled", "state_rate")`.
-`result.dimensions(name)` returns its axis names in order, drawn from
-`time`, `policy` and `state`. Portfolio sums omit `policy`.
-Outside JIT, `result.rows(name)` iterates host dictionaries with group
-labels, zero-based policy index, state, time and interval start where
-applicable, and `value`. Times use model units.
-
-`solver.explain_query(...)` takes the same arguments as `solver.query`
-and reports dispatch, output bytes and prepared values for that selection.
-
-`result.combine(left, operation, right)` applies `"+"`, `"-"` or `"*"`
-elementwise to two named outputs. `result.ratio(numerator, denominator,
-*, zero)` divides them. Both methods accept pairs of occupancy snapshots
-or pairs of flows from the same result. For grouped payments, supply
-`group=` to select the same key on both operands. Shapes, recording
-schedules and coordinates must match. Neither method broadcasts inputs.
-For division supply a scalar `zero` to return wherever the denominator is
-zero. Those entries have zero derivative with respect to the operands.
-For example, given transition counts named `claims` and exposure named
-`active` on the same schedule, use the following expressions.
-
-```python
-policy_incidence = result.ratio("claims", "active", zero=0.0)
-portfolio_incidence = portfolio.sums.ratio("claims", "active", zero=0.0)
-```
-
-The second expression divides counts summed over all valid policies by
-exposure summed over the same policies, including across streamed chunks.
-It works with `policy_results=False`. Averaging the first expression gives
-each policy equal weight and generally yields a different value.
-
-On per-policy results, `ratio(..., reduction="sum")` sums the individual
-ratios and `reduction="mean"` averages them, including the supplied zero
-replacement. `reduction="ratio_of_sums"` sums the numerator and denominator
-over policies first and applies the zero rule to the aggregate. These
-reductions preserve any time and state axes. A result containing only
-portfolio sums cannot recover individual ratios.
-
-`Occupancy(weight="duration")` sums mass times duration in model time
-units for each state after applying the inclusive minimum. Regular cells
-use the same left nodes as `Full`, including the final cell that retains
-overflow. Exact points use initial duration plus elapsed time, including
-at time zero. A probability limit that omits regular cells is rejected
-because compressed mass alone cannot recover this moment. Dividing by
-unweighted occupancy with the same minimum gives conditional mean
-duration. On `portfolio.sums` this is the mass-weighted portfolio mean.
-
-Unweighted occupancy with no `minimum_duration` equals `StateProbability()` from
-`solve`. A payment query equals the corresponding cashflow view: no
-selection is `Total`, a selection is `Group`, and grouping by component or
-state equals `Raw` or `ByState` restricted to the selection. A
-`TransitionCount` equals a unit `TransitionLump` and an `Exposure` equals
-a unit `StateRate`.
-
-`minimum_duration` is in time units, like duration limits and duration
-events, and must be a multiple of `1 / steps_per_unit`. Only mass that has
-stayed in its state at least that long counts; with probability
-compression it must lie below the tail cutoff. `every` overrides
-`record_every` for one schedule and must divide the step count. Streamed
-payments and measures default to `record_every`; snapshots always include
-time zero.
-
-`checkpoint_every` sets the reverse-mode checkpoint interval in steps for
-several occupancy schedules. It must be a multiple of their common base
-interval and divide the step count. Larger intervals save fewer carries
-and rematerialize the steps in between: on the measured disability
-gradient an 18-step group used 86% less scratch and took 28% longer than
-checkpointing every step. Results and forward times do not change.
 
 ### Duration-limit approximations
 
@@ -1825,6 +1670,272 @@ stacked by `jax.lax.scan` along a new leading time axis. `StateCarry` and
 remain importable for advanced use. `StateCarry` appends an optional `tail`
 field, defaulting to `None`; when present it exposes per-individual `mass` and
 fixed `duration` arrays. Existing two-argument construction remains valid.
+
+## Queries
+
+`Model.query(*, occupancy=None, payments=None, measures=None,
+checkpoint_every=None, **solve_arguments)`, and equivalently
+`jact.query(model, ...)`, computes only the requested measures in one fused
+solve on the JAX reference and returns a `QueryResult`. It takes the
+keyword solve arguments of `solve` except `probability` and
+`cashflow_views`, which queries replace. Covariates, `derived`, duration
+limits, `record_every` and `devices` apply unchanged. The query types live
+in `jact.queries`. Custom probability reducers are not queries; use
+`solve` for them.
+
+Queries are JAX functions like `solve`: `jax.jit`, `jax.vmap` and
+`jax.grad` apply to `Model.query` and `jact.query`, and gradients equal
+those of the equivalent legacy request. A `QueryResult` is a PyTree.
+
+The [experimental pointwise solver](#experimental-pointwise-gpu-solver)
+offers the same `query` with engine selection, preparation and input
+schemas, and `explain_query`. [Compiled plans](#compiled-plans) take the
+same requests. The experimental module re-exports the query types as the
+same objects.
+
+```python
+from jact.queries import Exposure, Occupancy, Payments, TransitionCount
+
+result = model.query(
+    initial=initial, horizon=30, steps_per_unit=12, record_every=12,
+    cashflows=cashflows,
+    occupancy={
+        "all": Occupancy(),
+        "duration": Occupancy(weight="duration"),
+        "settled": Occupancy(minimum_duration=0.5),
+    },
+    payments={
+        "pv": Payments(weight=discount, terminal=True),
+        "benefits": Payments(components=("income",), group_by="state"),
+    },
+    measures={
+        "recoveries": TransitionCount(("disabled", "active"), terminal=True),
+        "time_disabled": Exposure("disabled"),
+    },
+    age=ages,
+)
+mean_duration = result.ratio("duration", "all", zero=0.0)
+mean_disabled_duration = mean_duration[..., result.states.index("disabled")]
+result.occupancy["settled"]   # (snapshots, batch, states)
+result.payments["pv"]         # (batch,)
+result.measures["recoveries"] # (batch,)
+```
+
+| Query | Result |
+| --- | --- |
+| `Occupancy(minimum_duration=0.0, every=None, weight=None, part="state")` | Snapshots `(time, batch, state)` in reachable order, including initial points and tail mass; see occupancy parts below |
+| `Payments(components=None, group_by=None, weight=None, terminal=False, every=None, cumulative=False, states=None, kinds=None, targets=None)` | One leaf or a mapping of static groups |
+| `TransitionCount(edge, terminal=False, every=None, cumulative=False, weight=None)` | Expected transitions along `edge`, including same-step transfers; optionally weighted |
+| `Exposure(state, terminal=False, every=None, cumulative=False, weight=None)` | Expected time spent in `state`; optionally weighted |
+
+For each flow the default is an interval total. `cumulative=True` sums
+the interval totals through each right endpoint with no extra row at zero.
+It applies separately to each group. `terminal=True` sums over the horizon
+and drops time. Terminal output excludes both `every` and `cumulative=True`.
+Cumulative summation can differ from a terminal total by rounding.
+
+`Exposure` and `TransitionCount` accept `weight="duration"`. This uses
+the same duration as a state rate or transition lump paying `d` at each
+contribution. Existing cohorts and exact points use midpoint duration,
+surviving arrivals use half a step and chained exits use zero. Unweighted
+and weighted measures may be requested together. The duration moment
+requires an uncompressed probability grid and no `payment_duration_limit`.
+An intensity limit still affects the dynamics.
+
+A measure `weight` may also be a payment callable with the signature of a
+declared payment, pointwise or array-aware. `Exposure(state, weight=fn)`
+equals a declared `StateRate({state: fn})` and
+`TransitionCount(edge, weight=fn)` equals a declared
+`TransitionLump({edge: fn})`, at the same clocks and with the same
+duration limits. They stay measures, so they never enter payment totals.
+Requests with the same state or edge and the same callable share one
+computation. Use this for an inline benefit without a cashflow
+declaration.
+
+Payment filters intersect. Each of `components`, `states`, `kinds` and
+`targets` accepts a nonempty tuple of distinct names. State names refer
+to reachable states. For a transition lump, `states` selects sources and
+`targets` selects destinations. A target filter excludes all other payment
+kinds. A valid selection with no matching attachments gives zero.
+
+`group_by` accepts one dimension name or a nonempty tuple of distinct
+dimensions. The groups follow these orders.
+
+| Dimension | Coordinates |
+| --- | --- |
+| `"component"` | Selected components in declaration order |
+| `"state"` | Reachable states in result order, with transitions attributed to their source |
+| `"target"` | Reachable destinations in result order, for selections restricted to transition lumps |
+| `"kind"` | `state_rate`, `transition_lump`, `scheduled_event`, `duration_event` |
+
+A single dimension uses string keys. A tuple uses tuple keys in the given
+axis order. The coordinate product varies the last axis fastest and
+includes zeros for combinations with no contributions. Use the coordinate
+metadata for ordering because JAX may sort mapping keys.
+
+```python
+payments = {
+    "by_source": Payments(group_by=("state", "kind"), cumulative=True),
+    "deaths": Payments(targets=("dead",), group_by=("state", "target")),
+}
+measures = {
+    "duration_exposure": Exposure("disabled", weight="duration", every=12),
+    "claims": TransitionCount(("active", "disabled"), terminal=True),
+    "active": Exposure("active", terminal=True),
+}
+```
+
+`QueryResult` has `states`, `occupancy`, `payments` and `measures` and is a
+JAX PyTree with static state labels and recording coordinates.
+`occupancy` is `None` without an
+occupancy query, one array for a single `Occupancy` and a mapping for a
+mapping of them. `payments` and `measures` are separate mappings, so a
+payment total never includes a count or exposure. Payment and measure
+names must be distinct.
+
+`result.coordinates(name)` returns a static `QueryCoordinates` with
+`emission` (snapshot, interval, cumulative or terminal), total `steps`, `steps_per_unit`
+and `every` (steps per record, or `None` for terminal flows). Its
+`boundaries` range includes zero and the final step. Snapshots have a
+value at each boundary, intervals have a value between each consecutive
+pair, cumulative flows cover the origin through each right endpoint,
+and terminal flows have one value over the entire horizon. Occupancy
+coordinates include `states` in reachable order. Grouped payments include
+`group_by` and the ordered `groups`. Use the empty name for unnamed
+occupancy. If a name refers to both occupancy and a flow, coordinate
+lookup and composition reject it as ambiguous.
+
+`result.array(name, group=None)` returns one leaf. Pass `group=` for a
+grouped payment, for example `group=("disabled", "state_rate")`.
+`result.dimensions(name)` returns its axis names in order, drawn from
+`time`, `policy` and `state`. Portfolio sums omit `policy`.
+Outside JIT, `result.rows(name)` iterates host dictionaries with group
+labels, zero-based policy index, state, time and interval start where
+applicable, and `value`. Times use model units.
+
+The experimental `solver.explain_query(...)` takes the same arguments as
+`query` and reports dispatch, output bytes and prepared values for that selection.
+`Decision.outputs` lists each output as bound, in request order, as a
+mapping with `name` and `kind` (`occupancy`, `payment` or `measure`).
+Occupancy records give `part`, `minimum_duration`, `weight`, `every` in
+steps and `shares_history_with`: the names reduced from the same
+snapshot history (same minimum and weight). Flow records give
+`emission`, `every`, `groups`, `weighted`, `shares_contributions_with`
+(outputs reading a common bound component, whose per-step contributions
+are computed once) and `duplicate_of` (the first output equal in everything
+but name). In a query, equal payment or measure requests are bound once and
+share that output's accumulator. The result repeats the shared arrays under
+each requested name. Legacy views that are equal keep one accumulator each. `explain` reports the
+same records for legacy requests; a custom reducer has part `custom`.
+
+`result.combine(left, operation, right)` applies `"+"`, `"-"` or `"*"`
+elementwise to two named outputs. `result.ratio(numerator, denominator,
+*, zero)` divides them. Both methods accept pairs of occupancy snapshots
+or pairs of flows from the same result. For grouped payments, supply
+`group=` to select the same key on both operands. Shapes, recording
+schedules and coordinates must match. Neither method broadcasts inputs.
+For division supply a scalar `zero` to return wherever the denominator is
+zero. Those entries have zero derivative with respect to the operands.
+For example, given transition counts named `claims` and exposure named
+`active` on the same schedule, use the following expressions.
+
+```python
+policy_incidence = result.ratio("claims", "active", zero=0.0)
+portfolio_incidence = portfolio.sums.ratio("claims", "active", zero=0.0)
+```
+
+The second expression divides counts summed over all valid policies by
+exposure summed over the same policies, including across streamed chunks.
+It works with `policy_results=False`. Averaging the first expression gives
+each policy equal weight and generally yields a different value.
+
+On per-policy results, `ratio(..., reduction="sum")` sums the individual
+ratios and `reduction="mean"` averages them, including the supplied zero
+replacement. `reduction="ratio_of_sums"` sums the numerator and denominator
+over policies first and applies the zero rule to the aggregate. These
+reductions preserve any time and state axes. A result containing only
+portfolio sums cannot recover individual ratios.
+
+`Occupancy(weight="duration")` sums mass times duration in model time
+units for each state after applying the inclusive minimum. Regular cells
+use the same left nodes as `Full`, including the final cell that retains
+overflow. Exact points use initial duration plus elapsed time, including
+at time zero. A probability limit that omits regular cells is rejected
+because compressed mass alone cannot recover this moment. Dividing by
+unweighted occupancy with the same minimum gives conditional mean
+duration. On `portfolio.sums` this is the mass-weighted portfolio mean.
+
+`minimum_duration` is in time units, like duration limits and duration
+events, and must be a multiple of `1 / steps_per_unit`. Only mass that has
+stayed in its state at least that long counts; with probability
+compression it must lie below the tail cutoff. `every` overrides
+`record_every` for one schedule and must divide the step count. Streamed
+payments and measures default to `record_every`; snapshots always include
+time zero.
+
+`checkpoint_every` sets the reverse-mode checkpoint interval in steps for
+several occupancy schedules. It must be a multiple of their common base
+interval and divide the step count. Larger intervals save fewer carries
+and rematerialize the steps in between: on the measured disability
+gradient an 18-step group used 86% less scratch and took 28% longer than
+checkpointing every step. Results and forward times do not change.
+
+### From `probability` and `cashflow_views` to queries
+
+Each row returns the same values in the same layout as the legacy request.
+Pass the same `cashflows` declaration to the query. Weights keep their own
+clocks in both forms: rate and lump weights at the midpoint, event weights
+at the left endpoint.
+
+| Legacy `solve` argument | Query | Result |
+| --- | --- | --- |
+| `probability=StateProbability()` (default) | `occupancy=Occupancy()` | `result.occupancy` |
+| `record_every=k` | `record_every=k`, or `Occupancy(every=k)` for one schedule | Snapshots every `k` steps from time zero |
+| `probability=None` | Omit `occupancy` | `result.occupancy is None` |
+| `Raw()` | `Payments(group_by="component")` | Mapping by component |
+| `Raw("x")` | `Payments(components=("x",))` | One leaf |
+| `Group(members)` | `Payments(components=tuple(members))` | One leaf |
+| `Total()` | `Payments()` | One leaf |
+| `ByState()` | `Payments(group_by="state")` | Mapping by reachable state |
+| `ByKind()` | `Payments(group_by="kind")` | Mapping over all four kinds |
+| `terminal=True`, `weight=w` on a view | `terminal=True`, `weight=w` | No time axis when terminal |
+| `cashflow_views` omitted | `payments={"raw": Payments(group_by="component")}` | Same as the default view |
+| `DensityProbability()` | `Occupancy(part="continuous")` | Continuous mass with tail, without exact points |
+| `Density()` | `Occupancy(part="cells")` | Regular cells `(time, batch, state, duration)` |
+| `PointMass()` | `Occupancy(part="point")` | Mapping by initial state |
+| `Tail()` | `Occupancy(part="tail")` | Mapping of `mass` and `duration` |
+| `MarginalComponents()` | `{"density": Occupancy(part="continuous"), "point_mass": Occupancy(part="point")}` | Same mapping |
+| `Full()` | `{"density": Occupancy(part="cells"), "point_mass": Occupancy(part="point"), "tail": Occupancy(part="tail")}` | Same mapping; no `tail` without compression |
+| `Raw` of a `StateRate` paying `fn` in `s` | `measures={...: Exposure(s, weight=fn)}`; omit `weight` for a unit rate | `result.measures`, never in payment totals |
+| `Raw` of a `TransitionLump` paying `fn` on `edge` | `measures={...: TransitionCount(edge, weight=fn)}`; omit `weight` for a unit lump | `result.measures`, never in payment totals |
+
+Queries add per-output schedules (`every`), cumulative flows, filters by
+state, kind and target, joint groups, minimum durations, duration weights,
+aligned arithmetic and policy reductions.
+
+Custom probability callables have no query form; request them through
+`solve`, which runs them on the JAX reference.
+
+### Occupancy parts
+
+`Occupancy(part=...)` selects one component of the numerical state instead
+of whole occupancy (`"state"`). `"continuous"` is the duration density
+summed over cells plus compressed tail mass, without exact points.
+`"cells"` is the regular cells with a trailing duration axis at the left
+nodes `k / steps_per_unit`. `"point"` maps each declared initial state to
+its exact point mass. `"tail"` maps `mass` and `duration` to the compressed
+tail, which is zero without a probability limit. A part takes no
+`minimum_duration`, `weight` or `every`.
+
+A single part returns the layout of the corresponding reducer in the table
+above. In a mapping each name holds its part's result. A mapping whose
+names and parts equal `MarginalComponents` or `Full` returns that reducer's
+result exactly, so `Full` omits `tail` without compression. Parts in one
+query must be distinct. `"state"` cannot be combined with parts, and at
+most one of `"continuous"` and `"cells"` may be requested, because each
+engine writes one of them per solve. Part outputs report `part` in
+`result.coordinates(name)`. `dimensions` adds `duration` for cells, groups
+points by state and groups the tail by quantity, as `rows` does.
 
 ## Numerical and JIT contract
 

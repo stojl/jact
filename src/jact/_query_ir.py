@@ -34,14 +34,14 @@ from .probability import (
     StateProbability,
     Tail,
 )
-from .typing import Weight
+from .typing import Payment, Weight
 
 Dimension: TypeAlias = Literal["component", "kind", "state", "target"]
 Grouping: TypeAlias = Dimension | tuple[Dimension, ...] | None
 KINDS = ("state_rate", "transition_lump", "scheduled_event", "duration_event")
 
 
-Part: TypeAlias = Literal["state", "continuous", "density", "point", "tail"]
+Part: TypeAlias = Literal["state", "continuous", "cells", "point", "tail"]
 
 
 @dataclass(frozen=True)
@@ -50,7 +50,7 @@ class OccupancyMeasure:
 
     ``part`` selects a component of the numerical state: all of it
     (``state``), the duration density with tail mass (``continuous``), the
-    retained regular cells (``density``), exact initial points by state
+    retained regular cells (``cells``), exact initial points by state
     (``point``) or the compressed tail's mass and duration (``tail``). Only
     ``state`` takes a minimum duration.
     """
@@ -78,18 +78,26 @@ class PaymentMeasure:
 
 @dataclass(frozen=True)
 class ExposureMeasure:
-    """Expected time in one state: a unit state rate."""
+    """Expected time in one state: a unit state rate.
+
+    ``weight`` replaces the unit rate by a payment-shaped callable.
+    """
 
     state: str
     duration_weighted: bool = False
+    weight: Payment | None = None
 
 
 @dataclass(frozen=True)
 class CountMeasure:
-    """Expected transitions along one edge: a unit transition lump."""
+    """Expected transitions along one edge: a unit transition lump.
+
+    ``weight`` replaces the unit lump by a payment-shaped callable.
+    """
 
     edge: tuple[str, str]
     duration_weighted: bool = False
+    weight: Payment | None = None
 
 
 FlowMeasure: TypeAlias = PaymentMeasure | ExposureMeasure | CountMeasure
@@ -168,11 +176,11 @@ class LogicalQuery:
 LEGACY_PARTS: dict[type[object], tuple[tuple[str, Part], ...]] = {
     StateProbability: (("", "state"),),
     DensityProbability: (("", "continuous"),),
-    Density: (("", "density"),),
+    Density: (("", "cells"),),
     PointMass: (("", "point"),),
     Tail: (("", "tail"),),
     MarginalComponents: (("density", "continuous"), ("point_mass", "point")),
-    Full: (("density", "density"), ("point_mass", "point"), ("tail", "tail")),
+    Full: (("density", "cells"), ("point_mass", "point"), ("tail", "tail")),
 }
 
 

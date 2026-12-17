@@ -30,13 +30,31 @@ class Stage(NamedTuple):
 
 
 def state_storage(
-    plan: SolverPlan, empty: frozenset[int], marginal: frozenset[int]
+    plan: SolverPlan,
+    empty: frozenset[int],
+    marginal: frozenset[int],
+    windows: tuple[tuple[int, int], ...] = (),
 ) -> tuple[str, ...]:
     grid = "grid+tail" if plan.config.probability_limit is not None else "grid"
+    windowed = dict(windows)
     return tuple(
-        "empty" if i in empty else "marginal" if i in marginal else grid
+        "empty"
+        if i in empty
+        else "marginal"
+        if i in marginal
+        else "window"
+        if i in windowed
+        else grid
         for i in range(len(plan.rows))
     )
+
+
+# Benchmark-only control for M2 warp sweeps. None keeps the measured default.
+WARPS: int | None = None
+
+
+def _warps(width: int) -> int:
+    return WARPS if WARPS is not None else min(8, max(1, width // 512))
 
 
 def gpu_stages(plan: SolverPlan, moving: bool) -> tuple[Stage, ...]:
@@ -45,13 +63,13 @@ def gpu_stages(plan: SolverPlan, moving: bool) -> tuple[Stage, ...]:
     # Grid outputs write all cells (including future zeros) in each snapshot.
     if moving and (plan.config.width < steps or "density" in plan.probability_paths()):
         width = max(64, 1 << plan.config.width.bit_length())
-        return (Stage(0, steps, width, plan.records, min(8, max(1, width // 512))),)
+        return (Stage(0, steps, width, plan.records, _warps(width)),)
     stages = []
     start, width = 0, 64
     while start < steps:
         end = min(width - 1, steps) if moving else steps
         count = end // record - start // record
-        stages.append(Stage(start, end, width, count, min(8, max(1, width // 512))))
+        stages.append(Stage(start, end, width, count, _warps(width)))
         start = end
         width *= 2
     return tuple(stages)
@@ -100,35 +118,79 @@ class _DurationConfig(NamedTuple):
     pair_steps: bool = False
     progressive: bool = False
     interval_views: tuple[bool, ...] = ()
+    # Absorbing states stored as (state, cells): regular cells below the
+    # largest requested minimum duration and one exact overflow cell.
+    windows: tuple[tuple[int, int], ...] = ()
+    # Cells of a state proven uniform in duration while tracing, under
+    # minimum-duration occupancy. Zero keeps uniform states marginal.
+    uniform_window: int = 0
+
+    @property
+    def fixed_states(self) -> frozenset[int]:
+        """States whose stored width does not follow the duration grid."""
+        return (
+            self.marginal_states
+            | self.empty_density_states
+            | frozenset(i for i, _ in self.windows)
+        )
 
 
-def storage(plan: SolverPlan) -> _DurationConfig:
+def storage(plan: SolverPlan, *, windows: bool = False) -> _DurationConfig:
+    """Choose each state's continuous storage from the requests and dynamics.
+
+    A state without inflow never holds continuous mass unless a request reads
+    its cells or tail. A state that no intensity, payment or duration event
+    reads by duration (absorbing) keeps only what the requests read: its
+    marginal mass, or under minimum-duration occupancy, with ``windows``,
+    the cells below the largest minimum and one overflow cell. Without
+    outflow, mass only shifts between cells, so the overflow is exact.
+    The same window serves a state whose intensities and payments are
+    proven independent of duration while tracing: every cell decays at
+    one rate. Engines without window storage keep the full grid.
+    """
     from ._planning import DurationOccupancy
 
     grid = plan.config
     requests = plan.probability_requirements()
-    compact = requests is not None and all(
-        not isinstance(r.source, DurationOccupancy)
-        and r.source not in ("density", "tail_mass", "tail_duration")
+    # Layouts expose every state's cells or tail.
+    layout = requests is None or any(
+        isinstance(r.source, str)
+        and r.source in ("density", "tail_mass", "tail_duration")
         for r in requests
     )
-    empty, marginal = set[int](), set[int]()
-    if compact:
+    restricted = [
+        r.source for r in requests or () if isinstance(r.source, DurationOccupancy)
+    ]
+    cells = 1 + max((r.minimum for r in restricted), default=0)
+    windowed = (
+        windows
+        and restricted
+        and not any(r.duration_weighted for r in restricted)
+        and cells < grid.width
+    )
+    empty, marginal, window = set[int](), set[int](), dict[int, int]()
+    if not layout:
         for i, row in enumerate(plan.rows):
             if not row.incoming:
                 empty.add(i)
             elif not (row.targets or row.payment_tasks or row.duration_targets):
-                marginal.add(i)
+                if not restricted:
+                    marginal.add(i)
+                elif windowed:
+                    window[i] = cells
+    compact = not layout and not restricted
     return _DurationConfig(
         *grid,
         marginal_states=frozenset(marginal),
         empty_density_states=frozenset(empty),
-        allow_uniform_states=compact,
+        allow_uniform_states=compact or bool(windowed and not layout),
+        windows=tuple(sorted(window.items())),
+        uniform_window=cells if windowed and not layout else 0,
     )
 
 
 def scan_config(plan: SolverPlan, placement: Placement) -> _DurationConfig:
-    config = storage(plan)
+    config = storage(plan, windows=True)
     if placement.grow and (
         not (plan.snapshots or plan.probability_disabled)
         or config.intensity_limit is not None

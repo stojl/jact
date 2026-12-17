@@ -24,9 +24,10 @@ from importlib.metadata import PackageNotFoundError, version
 from types import ModuleType
 from typing import TYPE_CHECKING
 
-from . import cashflows, probability, typing, wrappers
+from . import cashflows, probability, queries, typing, wrappers
 from .initial_distribution import InitialDistribution
 from .model import Model
+from .queries import query
 from .result import ModelResult
 from .solver import solve
 from .state_space import StateSpace
@@ -53,9 +54,11 @@ __all__ = [
     "InitialDistribution",
     "ModelResult",
     "solve",
+    "query",
     "cashflows",
     "experimental",
     "probability",
+    "queries",
     "typing",
     "wrappers",
 ]

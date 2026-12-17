@@ -178,6 +178,151 @@ def _queries():
     )
 
 
+def test_diagnostics_track_reuse_sizes_and_transfers():
+    from jact.queries import Occupancy, Payments
+
+    model = jact.Model(
+        states=("a", "b"),
+        transitions={("a", "b"): pointwise(lambda t, d, *, rate: rate)},
+    )
+    declaration = model.state_space.cashflows(
+        {"x": cf.StateRate({"a": pointwise(lambda t, d: 1.0)})}
+    )
+    rate = np.linspace(0.1, 0.5, 10).astype(np.float32)
+    plan = compile_plan(
+        model,
+        InputSchema.of(initial_states=("a",), rate=jnp.asarray(rate)),
+        batch_size=4,
+        horizon=1,
+        steps_per_unit=4,
+        cashflows=declaration,
+        occupancy=Occupancy(),
+        payments={"pv": Payments(terminal=True)},
+    )
+    before = plan.diagnostics
+    assert before["compilations"] == 1 and before["executions"] == 0
+    assert before["output_bytes"] > 0 and before["host_to_device_bytes"] == 0
+    out = plan.run("a", rate=rate)
+    after = plan.diagnostics
+    assert after["executions"] == 3 and after["compilations"] == 1
+    # The rates once, then a four-row valid mask per batch.
+    assert after["host_to_device_bytes"] == rate.nbytes + 3 * 4
+    assert after["device_to_host_bytes"] == 0
+    streamed = plan.stream([("a", {"rate": rate[:6]}), ("a", {"rate": rate[6:]})])
+    final = plan.diagnostics
+    assert final["executions"] == 6
+    # Three batches of four rows come back, padding included.
+    per_policy = sum(x.nbytes for x in jax.tree.leaves(streamed.result)) / 10
+    assert final["device_to_host_bytes"] == 12 * per_policy
+    _close(streamed.result, out.result)
+
+
+def test_queries_differentiate_and_compiled_plans_refuse():
+    """Gradients belong to queries on JAX, not to the portfolio runtime."""
+    from jact.queries import Payments
+
+    model = jact.Model(
+        states=("a", "b"),
+        transitions={("a", "b"): pointwise(lambda t, d, *, rate: rate * (1 + d))},
+    )
+    declaration = model.state_space.cashflows(
+        {"x": cf.StateRate({"a": pointwise(lambda t, d: 1.0)})}
+    )
+    rate = jnp.linspace(0.1, 0.5, 4)
+    request: dict[str, Any] = dict(horizon=1, steps_per_unit=4, cashflows=declaration)
+
+    def query(r):
+        out = jact.query(
+            model,
+            initial="a",
+            rate=r,
+            payments={"pv": Payments(terminal=True)},
+            **request,
+        )
+        return out.payments["pv"].sum()
+
+    def legacy(r):
+        out = model.solve(
+            initial="a",
+            rate=r,
+            probability=None,
+            cashflow_views={"pv": cf.Total(terminal=True)},
+            **request,
+        )
+        return cast(Any, out.cashflows)["pv"].sum()
+
+    np.testing.assert_array_equal(jax.grad(query)(rate), jax.grad(legacy)(rate))
+    plan = compile_plan(
+        model,
+        InputSchema.of(initial_states=("a",), rate=rate),
+        batch_size=4,
+        payments={"pv": Payments(terminal=True)},
+        **request,
+    )
+    with pytest.raises(TypeError, match="cannot be differentiated"):
+        jax.grad(lambda r: plan.run("a", rate=r).totals["pv"])(rate)
+
+
+def test_compile_plan_validates_unselected_payments():
+    """Pruned payments are traced once at compile time, not per solve."""
+    from jact.experimental import Payments, pointwise_solver
+
+    model = jact.Model(
+        states=("a", "b"), transitions={("a", "b"): pointwise(lambda t, d: 0.5)}
+    )
+
+    def broken(t, d, **kw):
+        return kw["rate"][:, :, None]  # Too many axes for a policy rate.
+
+    declaration = model.state_space.cashflows(
+        {
+            "fine": cf.StateRate({"a": pointwise(lambda t, d, *, rate: rate)}),
+            "broken": cf.StateRate({"b": broken}),
+        }
+    )
+    request: dict[str, Any] = dict(
+        horizon=1,
+        steps_per_unit=4,
+        cashflows=declaration,
+        payments={"fine": Payments(components=("fine",), terminal=True)},
+    )
+    rate = jnp.linspace(0.1, 0.3, 4)
+    # An ordinary solve never traces the pruned component.
+    out = pointwise_solver(model, engine="jax").query(initial="a", rate=rate, **request)
+    assert out.payments["fine"].shape == (4,)
+    schema = InputSchema.of(initial_states=("a",), rate=rate)
+    with pytest.raises(ValueError, match="failed validation"):
+        compile_plan(model, schema, batch_size=4, **request)
+
+
+def test_occupancy_parts_in_compiled_plans():
+    """Named occupancy parts keep their layout through padded batches."""
+    from jact.experimental import Occupancy
+
+    model, initial, inputs, request = _setup()
+    request = {k: v for k, v in request.items() if k != "cashflow_views"}
+    parts = dict(
+        occupancy={
+            "cells": Occupancy(part="cells"),
+            "points": Occupancy(part="point"),
+            "tail": Occupancy(part="tail"),
+        }
+    )
+    request = {**request, "probability_duration_limit": 2.0}
+    plan = compile_plan(model, _schema(inputs), batch_size=4, **request, **parts)
+    out = plan.run(initial, **inputs, rates=product.tables())
+    solver = jact.experimental.pointwise_solver(model, engine="jax")
+    expected = solver.query(
+        initial=initial, **request, **parts, **inputs, rates=Shared(product.tables())
+    )
+    _close(out.result, expected)
+    assert out.result.dimensions("cells") == ("time", "policy", "state", "duration")
+    assert out.result.coordinates("points").groups == ("active", "disabled")
+    sums = cast(Any, out.sums)
+    _close(sums.occupancy, jax.tree.map(lambda x: x.sum(1), expected.occupancy))
+    assert sums.dimensions("cells") == ("time", "state", "duration")
+
+
 def test_queries_compile_once_and_update_parameters():
     model, initial, inputs, request = _setup()
     request = {k: v for k, v in request.items() if k != "cashflow_views"}

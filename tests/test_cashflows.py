@@ -209,6 +209,45 @@ def test_cashflow_declaration_validation():
         )
 
 
+def test_declarations_are_reusable_across_equal_topologies():
+    """A declaration binds by name, so an equal topology may reuse it."""
+
+    def rate(scale: float):
+        return lambda t, d, **kw: scale * (0.1 + 0.05 * t + 0.0 * d)
+
+    edges = {("h", "s"): rate(1.0), ("s", "h"): rate(2.0), ("h", "x"): rate(0.5)}
+    first = jact.Model(states=("h", "s", "x"), transitions=edges)
+    declaration = first.state_space.cashflows(
+        {
+            "benefit": jact.cashflows.StateRate({"s": lambda t, d, **kw: 1.0}),
+            "death": jact.cashflows.TransitionLump(
+                {("h", "x"): lambda t, d, **kw: 3.0}
+            ),
+        }
+    )
+    refitted = {key: rate(1.5) for key in edges}
+    separate = jact.Model(states=("h", "s", "x"), transitions=refitted)
+    shared = jact.Model(state_space=first.state_space, transitions=refitted)
+    options: dict[str, Any] = dict(
+        initial="h", horizon=2, steps_per_unit=4, cashflows=declaration
+    )
+    reused = separate.solve(**options)
+    expected = shared.solve(**options)
+    for a, b in zip(jax.tree.leaves(reused), jax.tree.leaves(expected), strict=True):
+        assert jnp.array_equal(a, b)
+    reordered = jact.Model(
+        states=("s", "h", "x"), transitions={key: rate(1.0) for key in edges}
+    )
+    with pytest.raises(ValueError, match="states"):
+        reordered.solve(**options)
+    fewer = jact.Model(
+        states=("h", "s", "x"),
+        transitions={k: v for k, v in edges.items() if k != ("s", "h")},
+    )
+    with pytest.raises(ValueError, match=r"transitions differ at \('s', 'h'\)"):
+        fewer.solve(**options)
+
+
 def test_cashflow_declaration_copies_payment_mappings():
     ss = jact.StateSpace(["healthy", "dead"], [("healthy", "dead")])
     payments = {"healthy": _constant_payment(1.0)}

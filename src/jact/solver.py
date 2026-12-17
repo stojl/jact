@@ -178,11 +178,7 @@ def _restore_state(
     for i, point_mass in enumerate(points):
         density = densities[i]
         tail = None
-        if (
-            config.probability_limit is not None
-            and i not in config.marginal_states
-            and i not in config.empty_density_states
-        ):
+        if config.probability_limit is not None and i not in config.fixed_states:
             tail = _TailProbability(
                 mass=density[:, -1],
                 duration=jnp.full_like(density[:, -1], config.probability_limit),
@@ -631,6 +627,8 @@ def _advance_solver_step_from_dynamics(
         if state_index in config.empty_density_states:
             next_densities.append(stored_density)
             continue
+        # A window has no tail; its final cell is the exact overflow.
+        trim = empty_tail and state_index not in config.fixed_states
 
         inflow_zero = same_step_transfers.next_inflow_zero[state_index]
         inflow_one = same_step_transfers.next_inflow_one[state_index]
@@ -646,7 +644,7 @@ def _advance_solver_step_from_dynamics(
         # Advance only the regular grid when the tail cannot receive mass.
         density = stored_density
         total_hazard = hazards.density_total
-        if empty_tail:
+        if trim:
             density = density[..., :-1]
             total_hazard = total_hazard[..., :-1]
         next_density = _advance_density(
@@ -655,7 +653,7 @@ def _advance_solver_step_from_dynamics(
             inflow_zero,
             inflow_one,
         )
-        if empty_tail:
+        if trim:
             next_density = jnp.concatenate(
                 (next_density, jnp.zeros_like(stored_density[..., -1:])), axis=-1
             )
@@ -1433,7 +1431,7 @@ def _plan_uniform_densities(
 ]:
     """Prove duration uniformity from the traced grid callables."""
     candidates = set(range(len(solver_matrix)))
-    candidates.difference_update(config.empty_density_states, config.marginal_states)
+    candidates.difference_update(config.fixed_states)
     for component in cashflow_components:
         if isinstance(component, DurationEventSpec):
             candidates.difference_update(
@@ -1719,13 +1717,24 @@ def _midpoint_impl(
             new_fields,
             step_size,
         )
-        config = config._replace(
-            uniform_states=uniform_states,
-            marginal_states=config.marginal_states | uniform_states,
-        )
+        # Under minimum-duration occupancy a uniform state keeps a window:
+        # its cells share one hazard, so the overflow cell stays exact.
+        cells = config.uniform_window
+        if cells:
+            windows = {**dict(config.windows), **dict.fromkeys(uniform_states, cells)}
+            config = config._replace(
+                uniform_states=uniform_states,
+                windows=tuple(sorted(windows.items())),
+            )
+        else:
+            cells = _MARGINAL_MASS_WIDTH
+            config = config._replace(
+                uniform_states=uniform_states,
+                marginal_states=config.marginal_states | uniform_states,
+            )
         state_0 = tuple(
             StateCarry(
-                density=jnp.zeros_like(carry.density[:, :_MARGINAL_MASS_WIDTH]),
+                density=jnp.zeros_like(carry.density[:, :cells]),
                 point_mass=carry.point_mass,
             )
             if i in uniform_states
@@ -1886,7 +1895,7 @@ def _midpoint_impl(
             width = min(n_steps, end * record_every + 1)
 
             def resize(i: int, carry: StateCarry) -> StateCarry:
-                if i in config.marginal_states or i in config.empty_density_states:
+                if i in config.fixed_states:
                     return carry
                 density = carry.density[:, :width]
                 if density.shape[-1] < width:
@@ -1992,6 +2001,7 @@ def _build_initial_carries(
     # across states of the same width, including grids elided during tracing.
     zeros: dict[int, jnp.ndarray] = {}
     state_0: list[StateCarry] = []
+    windows = dict(config.windows)
     for state_index, row in enumerate(rows):
         if state_index in config.empty_density_states:
             density_width = 1
@@ -1999,7 +2009,7 @@ def _build_initial_carries(
             # The entries hold continuous mass and its rounding residual.
             density_width = _MARGINAL_MASS_WIDTH
         else:
-            density_width = config.width
+            density_width = windows.get(state_index, config.width)
         if density_width not in zeros:
             zeros[density_width] = jnp.zeros(
                 (batch_size, density_width), dtype=value_dtype
@@ -2017,8 +2027,7 @@ def _build_initial_carries(
         tail = None
         if (
             config.probability_limit is not None
-            and state_index not in config.empty_density_states
-            and state_index not in config.marginal_states
+            and state_index not in config.fixed_states
         ):
             tail = _TailProbability(
                 mass=jnp.zeros((batch_size,), dtype=value_dtype),

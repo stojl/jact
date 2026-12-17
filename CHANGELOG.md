@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- Promote queries out of `jact.experimental`. `Model.query` and
+  `jact.query` return a `jact.queries.QueryResult` on the JAX reference. The
+  query types live in `jact.queries`, and `jact.experimental` re-exports
+  them as the same objects. `probability` and `cashflow_views` keep working
+  unchanged.
+- Add `Occupancy(part=...)` for the diagnostic reducers: `"continuous"`,
+  `"cells"`, `"point"` and `"tail"`, alone or under chosen names.
+- `Exposure` and `TransitionCount` accept a payment callable as `weight`.
+- Accept cashflow declarations from any state space with the same states
+  and transitions as the model.
+- `compile_plan` traces every declared payment once, including unselected
+  ones, and reports failures before the first batch.
+- Store absorbing states, and states whose rates do not depend on
+  duration, as exact windows under minimum-duration occupancy on JAX.
+  States without inflow stay empty on both engines.
+- `explain` and `explain_query` report each output as bound, with shared
+  histories, shared contributions and duplicates, in `Decision.outputs`.
+
 - Prepare shared scalar calculations once per solve. Pointwise preparation
   can factor bounded products and combine bounded exponentials. Set
   `reassociate=False` to keep the written arithmetic.

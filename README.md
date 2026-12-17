@@ -123,6 +123,36 @@ premium_stream = result.cashflows["raw"]["premium"]
 present_value = result.cashflows["pv_total"]
 ```
 
+The same calculation as a query returns only what it names, together with
+occupancy, exposure or transition counts from the same solve:
+
+```python
+from jact.queries import Exposure, Occupancy, Payments
+
+result = model.query(
+    initial="healthy",
+    horizon=30,
+    steps_per_unit=12,
+    record_every=12,
+    cashflows=cashflows,
+    occupancy=Occupancy(),
+    payments={
+        "raw": Payments(group_by="component"),
+        "pv_total": Payments(
+            weight=lambda t, **kwargs: jnp.exp(-0.03 * t), terminal=True
+        ),
+    },
+    measures={"time_disabled": Exposure("disabled")},
+    age=ages,
+)
+
+premium_stream = result.payments["raw"]["premium"]
+present_value = result.payments["pv_total"]
+```
+
+Each `probability` reducer and cashflow view has an equivalent query; see
+the [mapping table](docs/api_spec.md#from-probability-and-cashflow_views-to-queries).
+
 ## Shared derived fields
 
 Declare reusable features on a model, cashflow declaration, or individual
