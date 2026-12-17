@@ -106,9 +106,31 @@ The interacting pairs gave the following speedups:
 
 Pressure compounds across axes.
 
-Actual registers and spills are being collected with `ptxas -v` on the
-dumped PTX ([script](ptxas_resources.py)). Nsight Compute 11.7 cannot
-attach to the CUDA 12 runtime. The results are pending.
+Actual registers and spills come from `ptxas -v` (CUDA 12.9) on the
+dumped PTX ([script](ptxas_resources.py), [results](ptxas-resources.jsonl)),
+because Nsight Compute 11.7 cannot attach to the CUDA 12 runtime. The
+table gives the largest register count and spill stores across the stage
+kernels, in bytes per thread.
+
+| Case | Warps | Registers | Spill stores | Static estimate (words, spill bytes) |
+| --- | ---: | ---: | ---: | --- |
+| 2 states | 1 | 128 | 0 | 260, 20 |
+| 4 states | 1 | 255 | 12 | 484, 916 |
+| 8 states | 1 / 2 / 4 | 255 | 1,204 / 72 / 4 | 932, 2,708 / 468, 852 / 236, 0 |
+| 16 states | 1 / 2 / 4 | 255 | 5,900 / 1,712 / 308 | 1,828, 6,292 / 916, 2,644 / 460, 820 |
+| 32 components | 1 / 2 / 4 | 255 / 255 / 168 | 1,252 / 384 / 0 | 1,731, 5,904 / 883, 2,512 / 459, 816 |
+| width 4 | 1 | 135 | 0 | 436, 724 |
+| width 32 | 1 | 255 | 312 | 2,676, 9,684 |
+| width 64 | 1 | 255 | 2,848 | 5,236, 19,924 |
+
+Kernels that win clearly spill a few hundred bytes per thread at most. The
+losing points spilled 1,252–5,900 bytes with one warp. The warp counts
+that rescued them brought spills down to 308–384 bytes. Actual spill is
+a better guide than the static estimate, which overstates it severalfold.
+A spill bound of about 400 bytes picks the best measured warp count for 8
+states (2), 16 states (4) and the baseline (1), and it permits 2 for 32
+components. A rule of this kind needs validation on more workloads before
+it replaces the width-based default.
 
 ## Findings
 

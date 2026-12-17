@@ -563,10 +563,12 @@ interacting pairs are now measured as well. With two or four warps, 16
 states reached 2.86× and 32 components 1.46× (default one warp: 0.89×
 and 0.68×), so warps should follow register pressure. Trees reached 8.1×
 at 8 and 4.3× at 80; 160 trees exceed the tracing budget. Eight states
-over 720 steps reached only 1.19×. **Next:** finish the `ptxas` register
-and spill counts (`notes/measurements/kernel_limits/ptxas_resources.py`,
-started but not recorded). Then choose a warp rule or a warp candidate in
-tuning, and take the dispatch decision. The deferred Q7 deprecation is open. Keep whole-plan tuning and automatic dispatch
+over 720 steps reached only 1.19×. Actual `ptxas` counts confirm spilling
+as the cause. The losing points spilled 1,252–5,900 bytes per thread with
+one warp, and the rescuing warp counts brought that down to 308–384
+([report](../measurements/kernel_limits/README.md)). **Next:** validate a
+warp rule based on spills (about 400 bytes) on more workloads, or add warps
+as a tuned candidate. Then take the dispatch decision. The deferred Q7 deprecation is open. Keep whole-plan tuning and automatic dispatch
 unchanged.
 
 **Decision.** Queries replace the old-style output requests: built-in
