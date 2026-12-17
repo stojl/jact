@@ -35,7 +35,7 @@ helpers live under public submodules:
   (`pointwise`, `Shared`, `InputSchema`, `InputSpec`), compiled plans
   (`compile_plan`, `CompiledPlan`, `PortfolioResult`),
   [queries](#queries) (`Occupancy`, `Payments`, `TransitionCount`,
-  `Exposure`, `QueryResult`) and
+  `Exposure`, `QueryResult`, `QueryCoordinates`) and
   [pointwise GPU execution](#experimental-pointwise-gpu-solver).
 - `jact.wrappers` — fitted-model intensity helpers (`bind_intensity`,
   `bind_grouped_intensity`, `bind_exit_intensity`).
@@ -1182,20 +1182,35 @@ takes the same arguments and returns the same `ModelResult` as
 remain valid covariate names. An optional [`InputSchema`](#input-schema)
 binds and checks the inputs of every call.
 
-With `prepare=True` the solver traces the model's pointwise intensities
-and state-rate and transition-lump payments into one program, finds
-values that depend only on the policy, on the policy and time, or on
-duration, and computes them once before the time loop. Policy inputs form
-one row and `Shared` inputs are parameters, so new tables at the same
-shapes reuse a compiled solve. Pointwise derived fields that a function
-reads are computed in the same program, so values shared through them are
-prepared once. Pointwise `groups` and `exits` assignments participate in
-the same program and keep their original vector slots when states are
-pruned. Functions that read array-aware fields or `**kwargs`, events and
-array-aware callables are evaluated as usual. Sums and products may be regrouped so
-that operands with the same dependencies combine first, so results can
-differ from `prepare=False` by rounding; `reassociate=False` keeps the
-written order. Constants are folded exactly in either case. Prepared values are
+With `prepare=True` the solver traces eligible pointwise intensities,
+payments, event dates and duration targets, `Scaled` weights and view or
+query weights into one program. Pointwise derived fields participate in
+the same graph. Pointwise `groups` and `exits` retain their original
+vector slots after state pruning. Policy inputs form one row and `Shared`
+inputs remain runtime parameters, so table changes at fixed shapes reuse
+the executable.
+
+The compiler can prepare expressions depending on policy, duration,
+time or policy and time. A time-only lookup uses one series per clock.
+Policy-only values can be shared across events and intensities. Scheduled
+payments use the left grid and exact durations at the left endpoint.
+Duration events use each policy's effective grid-aligned target, subject
+to the payment limit. A weight spanning events and midpoint payments
+keeps separate samples for both clocks. Array-aware callables and
+callbacks with unknown keyword dependencies retain ordinary evaluation.
+
+With `prepare=True`, the default `reassociate=True` allows sums and
+products to combine operands with the same dependencies first. Grouping
+can change rounding, cancellation, overflow and underflow, including
+whether a result is infinite or NaN. The compiler can also factor a
+common multiplier or combine `exp(a) * exp(b)` into `exp(a + b)` when
+static bounds keep the products in the normal range. Factoring requires
+terms that cannot cancel. No rule enables fast math.
+
+Use `reassociate=False` to preserve written arithmetic. Both modes fold
+literal constants and can evaluate a shared parameter-only scalar once
+per solve. Its value and gradients follow the current parameters.
+Prepared values are
 runtime operands of the solve, so use it under `jax.jit` or in a
 [compiled plan](#compiled-plans) (`compile_plan(..., prepare=True)`);
 `explain` reports each prepared value and its bytes. Preparation stays
@@ -1366,7 +1381,11 @@ from jact.experimental import Exposure, Occupancy, Payments, TransitionCount
 result = solver.query(
     initial=initial, horizon=30, steps_per_unit=12, record_every=12,
     cashflows=cashflows,
-    occupancy={"all": Occupancy(), "settled": Occupancy(minimum_duration=0.5)},
+    occupancy={
+        "all": Occupancy(),
+        "duration": Occupancy(weight="duration"),
+        "settled": Occupancy(minimum_duration=0.5),
+    },
     payments={
         "pv": Payments(weight=discount, terminal=True),
         "benefits": Payments(components=("income",), group_by="state"),
@@ -1377,6 +1396,8 @@ result = solver.query(
     },
     age=ages,
 )
+mean_duration = result.ratio("duration", "all", zero=0.0)
+mean_disabled_duration = mean_duration[..., result.states.index("disabled")]
 result.occupancy["settled"]   # (snapshots, batch, states)
 result.payments["pv"]         # (batch,)
 result.measures["recoveries"] # (batch,)
@@ -1384,23 +1405,97 @@ result.measures["recoveries"] # (batch,)
 
 | Query | Result |
 | --- | --- |
-| `Occupancy(minimum_duration=0.0, every=None)` | Snapshots `(time, batch, state)` in reachable order, including initial points and tail mass |
-| `Payments(components=None, group_by=None, weight=None, terminal=False, every=None)` | One leaf, or a mapping by `"component"`, `"kind"` or `"state"` |
-| `TransitionCount(edge, terminal=False, every=None)` | Expected transitions along `edge`, including same-step transfers |
-| `Exposure(state, terminal=False, every=None)` | Expected time spent in `state` |
+| `Occupancy(minimum_duration=0.0, every=None, weight=None)` | Snapshots `(time, batch, state)` in reachable order, including initial points and tail mass |
+| `Payments(components=None, group_by=None, weight=None, terminal=False, every=None, cumulative=False, states=None, kinds=None, targets=None)` | One leaf or a mapping of static groups |
+| `TransitionCount(edge, terminal=False, every=None, cumulative=False, weight=None)` | Expected transitions along `edge`, including same-step transfers |
+| `Exposure(state, terminal=False, every=None, cumulative=False, weight=None)` | Expected time spent in `state` |
+
+For each flow the default is an interval total. `cumulative=True` sums
+the interval totals through each right endpoint with no extra row at zero.
+It applies separately to each group. `terminal=True` sums over the horizon
+and drops time. Terminal output excludes both `every` and `cumulative=True`.
+Cumulative summation can differ from a terminal total by rounding.
+
+`Exposure` and `TransitionCount` accept `weight="duration"`. This uses
+the same duration as a state rate or transition lump paying `d` at each
+contribution. Existing cohorts and exact points use midpoint duration,
+surviving arrivals use half a step and chained exits use zero. Unweighted
+and weighted measures may be requested together. The duration moment
+requires an uncompressed probability grid and no `payment_duration_limit`.
+An intensity limit still affects the dynamics.
+
+Payment filters intersect. Each of `components`, `states`, `kinds` and
+`targets` accepts a nonempty tuple of distinct names. State names refer
+to reachable states. For a transition lump, `states` selects sources and
+`targets` selects destinations. A target filter excludes all other payment
+kinds. A valid selection with no matching attachments gives zero.
+
+`group_by` accepts one dimension name or a nonempty tuple of distinct
+dimensions. The groups follow these orders.
+
+| Dimension | Coordinates |
+| --- | --- |
+| `"component"` | Selected components in declaration order |
+| `"state"` | Reachable states in result order, with transitions attributed to their source |
+| `"target"` | Reachable destinations in result order, for selections restricted to transition lumps |
+| `"kind"` | `state_rate`, `transition_lump`, `scheduled_event`, `duration_event` |
+
+A single dimension uses string keys. A tuple uses tuple keys in the given
+axis order. The coordinate product varies the last axis fastest and
+includes zeros for combinations with no contributions. Use the coordinate
+metadata for ordering because JAX may sort mapping keys.
+
+```python
+payments = {
+    "by_source": Payments(group_by=("state", "kind"), cumulative=True),
+    "deaths": Payments(targets=("dead",), group_by=("state", "target")),
+}
+measures = {
+    "duration_exposure": Exposure("disabled", weight="duration", every=12),
+    "claims": TransitionCount(("active", "disabled"), terminal=True),
+    "active": Exposure("active", terminal=True),
+}
+```
 
 `QueryResult` has `states`, `occupancy`, `payments` and `measures` and is a
-JAX PyTree with `states` as static data. `occupancy` is `None` without an
+JAX PyTree with static state labels and recording coordinates.
+`occupancy` is `None` without an
 occupancy query, one array for a single `Occupancy` and a mapping for a
 mapping of them. `payments` and `measures` are separate mappings, so a
 payment total never includes a count or exposure. Payment and measure
 names must be distinct.
 
-`result.ratio(numerator, denominator, *, zero)` divides two named
-ungrouped payments or measures from the same result. Both must be
-terminal or cover identical recording intervals. The result keeps the
-operand shape. Supply a scalar `zero` to return wherever the denominator
-is zero. Those entries have zero derivative with respect to the operands.
+`result.coordinates(name)` returns a static `QueryCoordinates` with
+`emission` (snapshot, interval, cumulative or terminal), total `steps`, `steps_per_unit`
+and `every` (steps per record, or `None` for terminal flows). Its
+`boundaries` range includes zero and the final step. Snapshots have a
+value at each boundary, intervals have a value between each consecutive
+pair, cumulative flows cover the origin through each right endpoint,
+and terminal flows have one value over the entire horizon. Occupancy
+coordinates include `states` in reachable order. Grouped payments include
+`group_by` and the ordered `groups`. Use the empty name for unnamed
+occupancy. If a name refers to both occupancy and a flow, coordinate
+lookup and composition reject it as ambiguous.
+
+`result.array(name, group=None)` returns one leaf. Pass `group=` for a
+grouped payment, for example `group=("disabled", "state_rate")`.
+`result.dimensions(name)` returns its axis names in order, drawn from
+`time`, `policy` and `state`. Portfolio sums omit `policy`.
+Outside JIT, `result.rows(name)` iterates host dictionaries with group
+labels, zero-based policy index, state, time and interval start where
+applicable, and `value`. Times use model units.
+
+`solver.explain_query(...)` takes the same arguments as `solver.query`
+and reports dispatch, output bytes and prepared values for that selection.
+
+`result.combine(left, operation, right)` applies `"+"`, `"-"` or `"*"`
+elementwise to two named outputs. `result.ratio(numerator, denominator,
+*, zero)` divides them. Both methods accept pairs of occupancy snapshots
+or pairs of flows from the same result. For grouped payments, supply
+`group=` to select the same key on both operands. Shapes, recording
+schedules and coordinates must match. Neither method broadcasts inputs.
+For division supply a scalar `zero` to return wherever the denominator is
+zero. Those entries have zero derivative with respect to the operands.
 For example, given transition counts named `claims` and exposure named
 `active` on the same schedule, use the following expressions.
 
@@ -1414,7 +1509,23 @@ exposure summed over the same policies, including across streamed chunks.
 It works with `policy_results=False`. Averaging the first expression gives
 each policy equal weight and generally yields a different value.
 
-Occupancy with no `minimum_duration` equals `StateProbability()` from
+On per-policy results, `ratio(..., reduction="sum")` sums the individual
+ratios and `reduction="mean"` averages them, including the supplied zero
+replacement. `reduction="ratio_of_sums"` sums the numerator and denominator
+over policies first and applies the zero rule to the aggregate. These
+reductions preserve any time and state axes. A result containing only
+portfolio sums cannot recover individual ratios.
+
+`Occupancy(weight="duration")` sums mass times duration in model time
+units for each state after applying the inclusive minimum. Regular cells
+use the same left nodes as `Full`, including the final cell that retains
+overflow. Exact points use initial duration plus elapsed time, including
+at time zero. A probability limit that omits regular cells is rejected
+because compressed mass alone cannot recover this moment. Dividing by
+unweighted occupancy with the same minimum gives conditional mean
+duration. On `portfolio.sums` this is the mass-weighted portfolio mean.
+
+Unweighted occupancy with no `minimum_duration` equals `StateProbability()` from
 `solve`. A payment query equals the corresponding cashflow view: no
 selection is `Total`, a selection is `Group`, and grouping by component or
 state equals `Raw` or `ByState` restricted to the selection. A

@@ -146,6 +146,8 @@ class PreparedCashflowView(NamedTuple):
     leaf_names: tuple[str, ...]
     output: CashflowViewOutput
     every: int | None = None
+    cumulative: bool = False
+    joint_keys: tuple[tuple[str, ...], ...] = ()
 
 
 PreparedCashflowViews: TypeAlias = tuple[PreparedCashflowView, ...]

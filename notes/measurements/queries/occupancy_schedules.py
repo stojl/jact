@@ -3,12 +3,14 @@
 Each scenario returns identical trees from every variant. The legacy variant
 runs one ordinary JAX solve per requested schedule. Gradients differentiate
 a weighted total of disabled occupancy and exposure with respect to each
-policy's onset scale.
+policy's onset scale. Flag shared medians over 10% slower than the
+unshared control and report actual scratch separately from logical bytes.
 """
 
 import hashlib
 import json
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -62,24 +64,42 @@ def legacy(scenario, scale):
     return values
 
 
-def fused(engine, scenario, scale):
+@dataclass(frozen=True)
+class SeparateHistory:
+    """One history per request. A distinct type keeps JIT static keys separate."""
+
+    path: tuple[str, ...]
+    minimum: int
+    stride: int
+    duration_weighted: bool
+
+    @property
+    def key(self):
+        return self.path
+
+
+def fused(engine, scenario, scale, *, share=True):
     measures = (
         {"time": Exposure("disabled", every=scenario["stream"])}
         if scenario["stream"]
         else None
     )
-    result = pointwise_solver(MODEL, engine=engine)._execute(
-        *prepare_queries(
-            MODEL,
-            **OPTIONS,
-            occupancy={
-                name: Occupancy(every=every)
-                for name, every in scenario["snapshots"].items()
-            },
-            measures=measures,
-            scale=scale,
-        )
+    plan, inputs, placement = prepare_queries(
+        MODEL,
+        **OPTIONS,
+        occupancy={
+            name: Occupancy(every=every)
+            for name, every in scenario["snapshots"].items()
+        },
+        measures=measures,
+        scale=scale,
     )
+    if not share:
+        requests = tuple(SeparateHistory(*r) for r in plan.probability.requests)
+        control = plan.probability._replace(requests=requests)
+        assert control != plan.probability
+        plan = plan._replace(probability=control)
+    result = pointwise_solver(MODEL, engine=engine)._execute(plan, inputs, placement)
     values = dict(result.probability)
     if measures:
         values["time"] = result.cashflows["time"]
@@ -99,6 +119,7 @@ def run(label, scenario, n):
     scale = jnp.linspace(0.5, 1.5, n, dtype=jnp.float32)
     functions = {
         "legacy": lambda s: legacy(scenario, s),
+        "unshared": lambda s: fused("jax", scenario, s, share=False),
         "jax": lambda s: fused("jax", scenario, s),
     }
     if jax.default_backend() == "gpu":
@@ -107,6 +128,7 @@ def run(label, scenario, n):
     gradient = compare(
         {
             "legacy": total(functions["legacy"]),
+            "unshared": total(functions["unshared"]),
             "jax": total(functions["jax"]),
         },
         (scale,),
@@ -122,16 +144,17 @@ def run(label, scenario, n):
         },
         scale=scale,
     )[0]
+    histories = len({r.key for r in plan.probability.requests})
+    history_bytes = (
+        4 * (plan.config.n_steps // plan.record_every + 1) * n * len(plan.rows)
+    )
     return dict(
         scenario=label,
         base=plan.record_every,
         occupancy_bytes=4 * sum(plan.output_sizes(n) or ()),
         # The reference scan reduces at the base interval before striding.
-        base_history_bytes=4
-        * len(scenario["snapshots"])
-        * (plan.config.n_steps // plan.record_every + 1)
-        * n
-        * len(plan.rows),
+        base_history_bytes=history_bytes * histories,
+        unshared_history_bytes=history_bytes * len(plan.probability.requests),
         forward=forward,
         gradient=gradient,
     )

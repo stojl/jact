@@ -421,3 +421,128 @@ def test_strict_layout_rewrites_preserve_axes_and_stack_dependencies():
         actual = ir.project(ir.outputs[label])(0.0, -0.0, X[0], *TABLES)
         np.testing.assert_array_equal(actual, expected)
         np.testing.assert_equal(np.signbit(actual), np.signbit(expected))
+
+
+def test_reductions_cancel_only_redundant_broadcast_axes():
+    from jax.core import eval_jaxpr
+
+    from jact._rewrite import simplify_layout
+
+    def reductions(x):
+        repeated = jnp.broadcast_to(x, (2, 2))
+        return (
+            jnp.max(repeated, axis=0),
+            jnp.min(repeated, axis=1),
+            jnp.sum(repeated, axis=0),
+            jnp.sum(x[None, :], axis=0),
+            jnp.all(jnp.broadcast_to(x > 0, (3, 2)), axis=0),
+            jnp.any(jnp.broadcast_to(x > 0, (0, 2)), axis=0),
+        )
+
+    x = jnp.array([-2, 3], dtype=jnp.int32)
+    program = simplify_layout(jax.make_jaxpr(reductions)(x).jaxpr)
+    remaining = [
+        eq.primitive.name
+        for eq in program.eqns
+        if eq.primitive.name.startswith("reduce_")
+    ]
+    assert remaining == ["reduce_min", "reduce_sum", "reduce_or"]
+    actual = eval_jaxpr(program, (), x)
+    np.testing.assert_array_equal(actual, reductions(x))
+
+
+@pytest.mark.parametrize("subtract", [False, True])
+def test_bounded_product_rewrites_and_gradients(subtract):
+    dtype = jnp.result_type(float)
+    rows = jnp.ones((2, 1), dtype)
+
+    def products(t, d, row, params):
+        x, y = jnp.tanh(t), jnp.tanh(d)
+        common = jnp.minimum(jnp.maximum(row[0], 1.0), 3.0)
+        first = common * (x + 2.0)
+        factored = (
+            first - (y - 2.0) * common if subtract else first + (y + 2.0) * common
+        )
+        return factored, jnp.exp(x) * jnp.exp(y)
+
+    def trace(policy):
+        return Expressions.trace({("a", "b"): products}, rows, (), numerics=policy)
+
+    strict, fast = trace(STRICT), trace(REASSOCIATE)
+    for ir, mul, exp in ((strict, 3, 2), (fast, 1, 1)):
+        ops = [e.primitive.name for e in ir.program.eqns]
+        assert ops.count("mul") == mul and ops.count("exp") == exp
+        assert set(ir.grouped) <= {a.var for a in ir.analysis().annotations}
+
+    args = (dtype.type(0.4), dtype.type(-0.2), rows[0] * 1.5)
+    tol = 1e-12 if dtype == jnp.float64 else 2e-6
+    for name in ("a", "b"):
+
+        def evaluate(ir):
+            fn = ir.project(ir.outputs[name])
+            return jax.jit(jax.value_and_grad(fn, (0, 1, 2)))(*args)
+
+        for x, y in zip(
+            jax.tree.leaves(evaluate(fast)),
+            jax.tree.leaves(evaluate(strict)),
+            strict=True,
+        ):
+            np.testing.assert_allclose(x, y, rtol=tol, atol=tol)
+
+
+def test_unknown_extreme_and_cancelling_products_are_kept():
+    def unsafe(t, d, row, params):
+        x = jnp.tanh(t) + 2.0
+        y = jnp.tanh(d) + 2.0
+        return (
+            jnp.exp(t) * jnp.exp(d),
+            jnp.exp(x + 1000.0) * jnp.exp(y - 1000.0),
+            x * y - x * 2.0,
+            y * 1e30 + 1e30 * x,
+            y * 1e-30 + 1e-30 * x,
+            t * x + t * y,
+        )
+
+    ir = Expressions.trace({tuple("abcdef"): unsafe}, X, (), numerics=REASSOCIATE)
+    ops = [e.primitive.name for e in ir.program.eqns]
+    assert ops.count("exp") == 4 and ops.count("mul") == 10
+    run = ir.project(ir.outputs["a"])
+    for t, d in ((1000, -1000), (-1000, 0), (np.inf, -np.inf), (np.nan, 1)):
+        t, d = jnp.float32(t), jnp.float32(d)
+        np.testing.assert_array_equal(run(t, d, X[0]), jnp.exp(t) * jnp.exp(d))
+
+
+def test_rewrites_respect_live_outputs_and_remove_dead_uses():
+    def outputs(t, d, row, params):
+        a, b = jnp.exp(jnp.tanh(t)), jnp.exp(jnp.tanh(d))
+        _ = jnp.sin(b)
+        return a, a * b, jnp.squeeze(jnp.broadcast_to(row, (1, 2)), 0)[0]
+
+    ir = Expressions.trace({("a", "ab", "row"): outputs}, X, (), numerics=REASSOCIATE)
+    ops = [e.primitive.name for e in ir.program.eqns]
+    assert ops.count("exp") == 2 and ops.count("mul") == 1
+    assert "sin" not in ops and "broadcast_in_dim" not in ops
+
+
+def test_exponential_bounds_follow_precision_and_propagate_nan():
+    dtype = jnp.result_type(float)
+    limit = 340.0 if dtype == jnp.float64 else 40.0
+    rows = jnp.ones((2, 1), dtype)
+
+    def products(t, d, row, params):
+        x, y = jnp.tanh(t), jnp.tanh(d)
+        return (
+            jnp.exp(x + (limit - 1)) * jnp.exp(y + (limit - 1)),
+            jnp.exp(x - (limit - 1)) * jnp.exp(y - (limit - 1)),
+            jnp.exp(x + limit) * jnp.exp(y - limit),
+        )
+
+    ir = Expressions.trace({("high", "low", "outside"): products}, rows, ())
+    ops = [e.primitive.name for e in ir.program.eqns]
+    assert ops.count("exp") == 4 and ops.count("mul") == 1
+    for name, value in (("high", np.inf), ("low", -np.inf)):
+        run = ir.project(ir.outputs[name])
+        t = dtype.type(value)
+        result = run(t, t, rows[0])
+        assert np.isfinite(result) and result >= np.finfo(dtype).tiny
+        assert np.isnan(run(dtype.type(np.nan), t, rows[0]))

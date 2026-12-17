@@ -205,3 +205,51 @@ Every variant passed the correctness check against the array form with an
 absolute tolerance of 2e-5 for this workload (`TOLERANCE` in the runner):
 its cashflow leaves reach thousands and cancel to about 0.1 in some
 states, where Pallas float32 arithmetic differed by up to 7.6e-6.
+
+### Preparation after adding events and weights
+
+The December 17 B2 regression compares the public solver with preparation
+bound by hand on the same pointwise disability models. The
+[float32](events-check-x64-0.jsonl) and [float64](events-check-x64-1.jsonl)
+records include the ordinary JAX reference, raw samples, compilation,
+first execution, scratch and allocator peaks. Reproduce in the pinned
+environment on one RTX A4000 with the following commands.
+
+```bash
+JAX_ENABLE_X64=0 python benchmarks/benchmark_pointwise.py --workloads disability shared limited --batches 8192 1025 --repeats 10
+JAX_ENABLE_X64=1 python benchmarks/benchmark_pointwise.py --workloads disability shared limited --batches 1025 --repeats 10
+```
+
+Times are warm medians [minimum–maximum] in ms from ten interleaved
+samples. The ratio divides public by hand-wired time. Scratch difference
+is in bytes. Error is the maximum absolute difference across output leaves
+of the public prepared solve against ordinary array-aware JAX.
+
+| Bits | Policies | Workload | Engine | Hand-wired | Public | Ratio | Scratch difference | Error |
+| ---: | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 32 | 8,192 | disability | jax | 77.57 [77.40–77.72] | 77.93 [77.41–78.38] | 1.005 | 0 | 0.00781 |
+| 32 | 8,192 | disability | pallas | 14.96 [14.35–15.44] | 15.29 [15.03–15.66] | 1.022 | 0 | 0.0117 |
+| 32 | 8,192 | shared | jax | 105.50 [105.26–105.92] | 105.80 [105.49–105.97] | 1.003 | 0 | 0.0117 |
+| 32 | 8,192 | shared | pallas | 16.54 [15.70–17.59] | 17.03 [16.42–17.53] | 1.030 | 0 | 0.0117 |
+| 32 | 8,192 | limited | jax | 39.92 [38.07–40.21] | 41.51 [37.97–47.03] | 1.040 | 0 | 0.00586 |
+| 32 | 8,192 | limited | pallas | 10.27 [9.58–10.98] | 10.16 [9.56–10.88] | 0.989 | 0 | 0.00781 |
+| 32 | 1,025 | disability | jax | 12.00 [11.61–12.64] | 11.81 [11.57–12.30] | 0.984 | 0 | 0.00391 |
+| 32 | 1,025 | disability | pallas | 2.03 [2.01–2.05] | 2.03 [2.02–2.04] | 0.998 | 0 | 0.00586 |
+| 32 | 1,025 | shared | jax | 13.98 [13.51–14.58] | 13.83 [13.59–14.23] | 0.989 | 0 | 0.00391 |
+| 32 | 1,025 | shared | pallas | 2.14 [2.12–2.17] | 2.14 [2.12–2.16] | 1.000 | 0 | 0.00781 |
+| 32 | 1,025 | limited | jax | 32.34 [32.01–36.93] | 32.28 [32.11–32.47] | 0.998 | 0 | 0.00391 |
+| 32 | 1,025 | limited | pallas | 1.45 [1.43–1.46] | 1.45 [1.43–1.47] | 1.002 | 0 | 0.00586 |
+| 64 | 1,025 | disability | jax | 105.86 [105.64–106.21] | 105.92 [105.59–106.26] | 1.001 | 0 | 1.46e-11 |
+| 64 | 1,025 | disability | pallas | 94.62 [94.40–94.74] | 94.65 [94.48–94.73] | 1.000 | 0 | 1.46e-11 |
+| 64 | 1,025 | shared | jax | 126.68 [126.60–127.55] | 126.63 [126.53–127.45] | 1.000 | 0 | 7.28e-12 |
+| 64 | 1,025 | shared | pallas | 114.02 [113.95–114.94] | 114.00 [113.91–115.03] | 1.000 | 0 | 1.46e-11 |
+| 64 | 1,025 | limited | jax | 55.17 [55.08–55.28] | 55.24 [55.06–58.97] | 1.001 | 0 | 7.28e-12 |
+| 64 | 1,025 | limited | pallas | 61.01 [60.95–61.12] | 61.00 [60.96–61.06] | 1.000 | 0 | 1.09e-11 |
+
+All comparisons passed the numerical checks and had identical compiled
+scratch. The largest median increase was 4.0% on limited JAX at 8,192
+policies, where the public timing range was also wider. All paired
+ranges overlapped. These timings check the established workloads.
+[Separate tests](../../../tests/test_pointwise_compiler.py) exercise
+scheduled payments, duration targets, weights on both clocks and
+streamed updates. No speedup is inferred for those event workloads.

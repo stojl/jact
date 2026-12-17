@@ -180,3 +180,83 @@ won the network comparison. Tiling lost on all four JAX workloads. The
 small differences among the other candidates overlap their timing ranges.
 These results support keeping the original tuner and dispatch unchanged.
 The measurements precede the grouped callback and layout rewrites.
+
+### Placement at 8,192 policies
+
+The [December 17 repeat](combined-8192.jsonl) used
+`PYTHONPATH=src python benchmarks/benchmark_solve_placements.py --rows 8192`
+on one RTX A4000 with the same float32 workloads and validation protocol.
+Each entry shows held-out median [minimum–maximum] in ms over 12 samples.
+The selected column records the winner on the first batch. In that column
+`jax` means the JAX placement rule. Tiling remains JAX-only.
+
+| Program | Engine | Ordinary | JAX rule | Pallas rule | Split | Tiled | Selected | Selected / best |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: |
+| network | jax | 67.45 [67.21–68.25] | 64.45 [63.96–64.59] | 64.48 [64.36–64.94] | 64.47 [64.37–64.62] | 184.55 [183.51–188.57] | jax | 1.0000 |
+| network | pallas | 10.42 [10.35–10.96] | 10.56 [10.45–11.25] | 10.55 [10.44–11.19] | 10.48 [10.35–11.17] | unsupported | split | 1.0059 |
+| glm | jax | 63.99 [63.94–64.46] | 64.59 [63.98–64.65] | 64.57 [64.50–64.87] | 64.41 [64.33–64.61] | 181.25 [180.68–181.37] | ordinary | 1.0000 |
+| glm | pallas | 8.67 [8.59–8.76] | 8.68 [8.58–8.71] | 8.68 [8.60–8.70] | 8.63 [8.53–8.67] | unsupported | split | 1.0000 |
+| nested | jax | 85.36 [85.27–85.60] | 85.45 [85.37–85.61] | 85.52 [85.37–85.61] | 85.51 [85.35–85.64] | 207.83 [207.06–208.40] | ordinary | 1.0000 |
+| nested | pallas | 10.98 [10.89–11.63] | 11.04 [10.96–11.71] | 11.12 [10.92–11.62] | 10.97 [10.87–11.51] | unsupported | split | 1.0000 |
+| joint | jax | 84.73 [84.64–85.32] | 84.93 [84.66–85.07] | 84.97 [84.85–85.63] | 84.84 [84.73–85.48] | 186.83 [186.30–187.27] | ordinary | 1.0000 |
+| joint | pallas | 13.41 [13.28–13.70] | 13.40 [13.18–14.02] | 13.41 [13.22–14.03] | 13.39 [13.27–14.04] | unsupported | ordinary | 1.0011 |
+
+The largest absolute output error against ordinary JAX was 9.06e-6.
+All eight selections were within 0.6% of the fastest held-out median.
+The JAX network benefited from preparation, with overlapping ranges
+for the two rules and the split candidate. Ordinary execution won on
+the other three JAX workloads. The Pallas candidates had overlapping
+ranges on every workload. Tiling was slower throughout. These results
+support retaining the existing tuner and automatic selection.
+
+## Bounded products
+
+The `products` case uses a common multiplier in two terms, a product of
+two exponentials and a scalar function of a runtime parameter. The
+prepared strict control keeps the written arithmetic. The default
+prepared run can factor the sum and add the two exponents. Both runs
+compute the parameter-only sine once and pass one float32 value (4 bytes)
+to the loop. The [structure tests](../../../tests/test_compiler_structure.py)
+check operation counts, gradients, NaNs, precision boundaries and cases
+where cancellation or an unbounded operand prevents a rewrite.
+
+For float32 the compiler permits each exponent in [−40, 40] and each
+factor magnitude in [2⁻³⁰, 2³⁰]. For float64 the corresponding intervals
+are [−340, 340] and [2⁻²⁵⁰, 2²⁵⁰]. The margins keep both original and
+rewritten products normal. Terms combined after factoring must have
+matching signs after accounting for subtraction. The proof uses literal
+constants, bounds on `tanh`, selections, minima, maxima and scalar
+addition and subtraction. It never uses observed parameter values.
+
+Reproduce the [raw measurements](products-8192.jsonl) serially in the
+pinned environment. Redirect the group to a fresh file.
+
+```bash
+export PYTHONPATH=src:. JAX_ENABLE_X64=0
+{
+  python -c 'from benchmarks.compare_solvers import environment; import json; print(json.dumps(dict(environment=environment())))'
+  for engine in jax pallas; do
+    for flags in '' '--prepare --strict' '--prepare'; do
+      python benchmarks/benchmark_compiler.py --case products --engines "$engine" $flags
+    done
+  done
+} > products-new.jsonl
+```
+
+On the RTX A4000 with 8,192 float32 policies, the scalar loop went from
+six multiplications and three exponentials to four multiplications and
+two exponentials, adding one addition. These are counts in the prepared
+graph before backend optimization. The table gives the median and range
+in milliseconds across seven warm solves.
+
+| Engine | Ordinary | Prepared strict | Prepared default |
+| --- | --- | --- | --- |
+| JAX | 86.45 (86.38–86.58) | 86.22 (86.03–86.29) | 86.17 (86.11–86.32) |
+| Pallas | 15.19 (15.12–15.32) | 15.24 (15.08–15.41) | 15.07 (13.79–15.29) |
+
+The two prepared ranges overlap on each engine. This run establishes no
+speedup. Maximum absolute differences from ordinary JAX were 2.45e−6
+for occupancy and 1.15e−5 for present value (rounded up). Both prepared
+policies had the same maximum differences. Strict mode preserves the
+written arithmetic in the compiler graph. Backend fusion and placement
+can still change rounding.

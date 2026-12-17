@@ -30,8 +30,8 @@ shows the complete binding and independent numerical reference.
   with its own interval keeps the array result. The base snapshot
   interval is the greatest common divisor of the requested intervals.
   Streams without their own interval keep `record_every`, even below the
-  base. JAX reduces every request at each base boundary and keeps every
-  `stride`-th row, so no output buffer enters the scan carry. Pallas
+  base. JAX reduces each distinct minimum and weight at each base
+  boundary and keeps every `stride`-th row for each request, so no output buffer enters the scan carry. Pallas
   writes each request only at its own boundaries. Neither engine stores
   density histories. Automatic dispatch excludes multiple schedules.
 * Payment selection is a set of declared component names. Omission selects
@@ -329,6 +329,41 @@ took 501.77 and 234.36 ms and legacy gradients took 1,114.86 and 932.16 ms.
 A one-step base makes the checkpointed scan save the carry at every step.
 The ungrouped coprime gradient therefore needs 2.9 times the scratch of
 two separate solves while running 2.7 times faster.
+
+### Shared snapshot histories
+
+The [December 17 run](schedules-shared.jsonl) adds a control to
+[the schedule benchmark](occupancy_schedules.py). Both JAX variants run
+one fused solve. The control keys the scan history by request name and
+the implementation keys it by minimum duration and weight. Both reduce
+on the same base grid. Separate legacy solves supply the reference.
+The comparison includes forced Pallas for forward values and ordinary
+JAX for gradients. Maximum absolute differences from the reference were
+3.28e-7 forward and 3.36e-8 for gradients.
+
+Warm medians [minimum–maximum] in ms over ten interleaved samples on one
+RTX A4000 with JAX 0.7.2, float32. Scratch is compiled temporary storage
+in decimal MB. The threshold for investigation was a 10% median slowdown.
+
+| Policies | Schedule | Pass | Separate histories | Shared | Separate scratch | Shared scratch |
+| ---: | --- | --- | ---: | ---: | ---: | ---: |
+| 1,025 | nested | forward | 8.92 [8.86–9.00] | 8.91 [8.84–10.19] | 3.36 | 3.36 |
+| 1,025 | nested | gradient | 45.05 [45.00–45.08] | 44.94 [44.87–44.98] | 72.55 | 72.17 |
+| 1,025 | coprime | forward | 9.29 [9.22–10.04] | 9.25 [9.18–11.25] | 5.96 | 5.96 |
+| 1,025 | coprime | gradient | 35.84 [35.72–35.97] | 36.57 [36.47–36.79] | 555.05 | 549.12 |
+| 8,192 | nested | forward | 63.77 [63.67–63.94] | 64.11 [63.65–64.94] | 26.75 | 26.75 |
+| 8,192 | nested | gradient | 302.56 [302.13–303.50] | 302.36 [302.02–302.69] | 579.74 | 576.69 |
+| 8,192 | coprime | forward | 73.93 [73.85–74.02] | 74.23 [73.84–74.82] | 47.59 | 47.59 |
+| 8,192 | coprime | gradient | 234.77 [234.55–235.28] | 235.08 [234.76–235.96] | 4436.04 | 4388.59 |
+
+At 8,192 policies the logical base histories including time zero fell
+from 6.09 to 3.05 MB for nested schedules and from 70.98 to 35.49 MB for
+coprime schedules. Compiled forward scratch was identical down to the
+byte in all four comparisons. Gradient scratch fell by 3.05 and 47.45 MB
+at 8,192 policies. The largest slowdown was 2.0% for the coprime gradient
+at 1,025 policies, with disjoint timing ranges. Forward medians changed
+by less than 0.6%. Sharing saves some reverse-mode storage. The dominant
+cost for coprime gradients remains the saved carries at every step.
 
 ### Checkpoint groups
 

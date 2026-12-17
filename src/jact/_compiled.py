@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any
 
@@ -92,11 +92,11 @@ def _policy_axes(result: Any, terminal: Mapping[str, bool]) -> Any:
     if isinstance(result, ModelResult):
         cashflows = None if result.cashflows is None else flows(result.cashflows)
         return ModelResult(result.states, ones(result.probability), cashflows)
-    return type(result)(
-        result.states,
-        ones(result.occupancy),
-        flows(result.payments),
-        flows(result.measures),
+    return replace(
+        result,
+        occupancy=ones(result.occupancy),
+        payments=flows(result.payments),
+        measures=flows(result.measures),
     )
 
 

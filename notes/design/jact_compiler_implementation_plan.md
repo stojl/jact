@@ -131,16 +131,23 @@ Each stage should leave the branch testable.
 
 ### 6.2 One graph per model in the solve path
 
-- [ ] Trace every pointwise intensity, payment, derived field, grouped predictor, event function and query weight of a model into one shared representation, with named policy, shared and parameter leaves from the input schema. Users need not declare derived fields to obtain reuse.
-- [ ] Take sampling contexts from the numerical plan: midpoint and left-endpoint clocks, exact initial points (where a duration-only value becomes policy-time dependent), arrivals, chained transfers, duration targets, cutoffs and distinct intensity, payment and probability limits. Share only expressions with compatible inputs and contexts.
-- [ ] Prepare automatically inside `pointwise_solver` and `compile_plan`, and report candidates and decisions through `explain`. Array-aware callables keep their existing path; locality is never inferred from output shape.
+- [x] Trace every eligible pointwise intensity, payment, derived field, grouped predictor, event function and query weight of a model into one shared representation, with named policy, shared and parameter leaves from the input schema. Users need not declare derived fields to obtain reuse.
+- [x] Take sampling contexts from the numerical plan: midpoint and left-endpoint clocks, exact initial points (where a duration-only value becomes policy-time dependent), arrivals, chained transfers, duration targets, cutoffs and distinct intensity, payment and probability limits. Share only expressions with compatible inputs and contexts.
+- [x] Prepare automatically inside `pointwise_solver` and `compile_plan`, and report candidates and decisions through `explain`. Array-aware callables keep their existing path; locality is never inferred from output shape.
+
+The [event and weight regressions](../../tests/test_pointwise_compiler.py)
+cover scheduled dates, exact points, effective duration targets, mixed
+clocks and updates through a compiled stream. `explain_query` reports
+preparation after query selection. Pointwise functions need explicit
+input names for graph placement. Array-aware and unrestricted keyword
+callbacks keep their existing evaluator.
 
 **Gate:** a public pointwise model with no hand wiring matches today's hand-wired automatic preparation within noise, legacy outputs are unchanged, and table updates reuse the executable.
 
 ### 6.3 Numerical policy and general rewrites
 
 - [x] Define an explicit floating-point policy that every transformation respects. The strict mode preserves written arithmetic; reassociation is explicitly permitted or not. Cover overflow, underflow, NaN, infinity and cancellation. Never enable fast-math or approximations silently.
-- [ ] Express rewrites as general graph rules: dead-code elimination, common subexpression elimination, constant folding of global expressions, dependency-aware grouping of any associative operation (the existing sum grouping moves under the policy), factorization of shared expressions, simplification of broadcasts, indexing and reductions, and loop-invariant motion. An exponential or product rewrite applies wherever its mathematical and numerical preconditions hold, never as a pipeline for one link function.
+- [x] Express rewrites as general graph rules: dead-code elimination, common subexpression elimination, constant folding of global expressions, dependency-aware grouping of any associative operation (the existing sum grouping moves under the policy), factorization of shared expressions, simplification of broadcasts, indexing and reductions, and loop-invariant motion. An exponential or product rewrite applies wherever its mathematical and numerical preconditions hold, never as a pipeline for one link function.
 - [x] Intern expressions only when primitive semantics, typed constants, operands and static parameters match; never because runtime values happen to agree.
 - [x] Preserve differentiation through extracted programs.
 

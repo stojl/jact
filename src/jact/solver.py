@@ -50,6 +50,7 @@ from ._planning import (
     prepare_solve,
     seed_point_mass,
 )
+from ._pointwise import PreparedRate
 from ._sampling import Context, GridSamples, Phase, SamplingPlan
 from ._tracing import transformed
 from .cashflows import (
@@ -1197,6 +1198,9 @@ def _evaluate_weight(
 ) -> jnp.ndarray:
     if weight is None:
         return jnp.ones_like(template)
+    if isinstance(weight, PreparedRate):
+        value = weight.vector(intensity_kwargs.inputs, t, phase)
+        return jnp.asarray(value, dtype=template.dtype)
     try:
         value = (
             intensity_kwargs.graph.call(
@@ -2042,6 +2046,8 @@ def _format_cashflow_view_values(
         view_values = terminals[index] if view.terminal else streams[index]
         if view_values is None:
             raise ValueError("Solver result is missing a cashflow view.")
+        if view.cumulative:
+            view_values = tuple(jnp.cumsum(x, axis=0) for x in view_values)
         if view.output == "single":
             formatted[view.name] = view_values[0]
         else:

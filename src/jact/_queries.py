@@ -19,6 +19,7 @@ from ._planning import prepare_solve
 from ._query_ir import (
     CountMeasure,
     ExposureMeasure,
+    Grouping,
     Interval,
     LogicalQuery,
     OccupancyMeasure,
@@ -40,27 +41,53 @@ class Occupancy:
 
     minimum_steps: int = 0
     every: int | None = None
+    duration_weighted: bool = False
 
     def request(self, name: str) -> Request:
-        return Request(name, OccupancyMeasure(self.minimum_steps), Snapshot(self.every))
+        return Request(
+            name,
+            OccupancyMeasure(
+                self.minimum_steps, duration_weighted=self.duration_weighted
+            ),
+            Snapshot(self.every),
+        )
 
 
-def _flow(terminal: bool, every: int | None) -> Interval | Terminal:
+def _duration_weight(weight: str | None) -> bool:
+    if weight not in (None, "duration"):
+        raise ValueError("Measure weight must be 'duration' or None.")
+    return weight == "duration"
+
+
+def _flow(terminal: bool, every: int | None, cumulative: bool) -> Interval | Terminal:
+    if type(cumulative) is not bool:
+        raise TypeError("cumulative must be a boolean.")
+    if cumulative and terminal:
+        raise ValueError("cumulative and terminal are mutually exclusive.")
     if terminal and every is not None:
         raise ValueError("every requires an interval and must divide the step count.")
-    return Terminal() if terminal else Interval(every)
+    return Terminal() if terminal else Interval(every, cumulative)
 
 
 @dataclass(frozen=True)
 class Payments:
     components: tuple[str, ...] | None = None
-    group_by: Literal["component", "kind", "state"] | None = None
+    group_by: Grouping = None
     weight: Weight | ArrayLike | None = None
     terminal: bool = False
     every: int | None = None
+    cumulative: bool = False
+    states: tuple[str, ...] | None = None
+    kinds: tuple[str, ...] | None = None
+    targets: tuple[str, ...] | None = None
 
     def request(self, name: str, declaration: cf.CashflowDeclaration) -> Request:
-        if self.group_by not in (None, "component", "kind", "state"):
+        axes = self.group_by if isinstance(self.group_by, tuple) else (self.group_by,)
+        if self.group_by is not None and (
+            not axes
+            or any(a not in ("component", "kind", "state", "target") for a in axes)
+            or len(set(axes)) != len(axes)
+        ):
             raise ValueError(f"Unknown payment dimension {self.group_by!r}.")
         components = self.components
         if components is not None:
@@ -81,8 +108,15 @@ class Payments:
         view = cf._normalised_view(cf.Total(weight=self.weight, terminal=self.terminal))
         return Request(
             name,
-            PaymentMeasure(components, self.group_by, cast(Any, view.weight)),
-            _flow(self.terminal, self.every),
+            PaymentMeasure(
+                components,
+                self.group_by,
+                cast(Any, view.weight),
+                self.states,
+                self.kinds,
+                self.targets,
+            ),
+            _flow(self.terminal, self.every, self.cumulative),
         )
 
 
@@ -93,9 +127,15 @@ class TransitionCount:
     edge: tuple[str, str]
     terminal: bool = False
     every: int | None = None
+    cumulative: bool = False
+    weight: Literal["duration"] | None = None
 
     def request(self, name: str) -> Request:
-        return Request(name, CountMeasure(self.edge), _flow(self.terminal, self.every))
+        return Request(
+            name,
+            CountMeasure(self.edge, _duration_weight(self.weight)),
+            _flow(self.terminal, self.every, self.cumulative),
+        )
 
 
 @dataclass(frozen=True)
@@ -105,10 +145,14 @@ class Exposure:
     state: str
     terminal: bool = False
     every: int | None = None
+    cumulative: bool = False
+    weight: Literal["duration"] | None = None
 
     def request(self, name: str) -> Request:
         return Request(
-            name, ExposureMeasure(self.state), _flow(self.terminal, self.every)
+            name,
+            ExposureMeasure(self.state, _duration_weight(self.weight)),
+            _flow(self.terminal, self.every, self.cumulative),
         )
 
 

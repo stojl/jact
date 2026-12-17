@@ -178,6 +178,8 @@ class FieldGraph:
         nodes = self.by_name
         if isinstance(fn, IdentityCallable):
             fn = fn.fn
+        if isinstance(fn, PreparedRate):
+            return fn.vector(values)
         if isinstance(fn, Pointwise):
             values = fn.select(values, len(args))
             roles: dict[str, Role] = {}

@@ -36,7 +36,8 @@ from .probability import (
 )
 from .typing import Weight
 
-Grouping: TypeAlias = Literal["component", "kind", "state"] | None
+Dimension: TypeAlias = Literal["component", "kind", "state", "target"]
+Grouping: TypeAlias = Dimension | tuple[Dimension, ...] | None
 KINDS = ("state_rate", "transition_lump", "scheduled_event", "duration_event")
 
 
@@ -56,6 +57,7 @@ class OccupancyMeasure:
 
     minimum_steps: int = 0
     part: Part = "state"
+    duration_weighted: bool = False
 
 
 @dataclass(frozen=True)
@@ -69,6 +71,9 @@ class PaymentMeasure:
     components: tuple[str, ...] | None = None
     group_by: Grouping = None
     weight: Weight | Scalar | None = None
+    states: tuple[str, ...] | None = None
+    kinds: tuple[str, ...] | None = None
+    targets: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -76,6 +81,7 @@ class ExposureMeasure:
     """Expected time in one state: a unit state rate."""
 
     state: str
+    duration_weighted: bool = False
 
 
 @dataclass(frozen=True)
@@ -83,6 +89,7 @@ class CountMeasure:
     """Expected transitions along one edge: a unit transition lump."""
 
     edge: tuple[str, str]
+    duration_weighted: bool = False
 
 
 FlowMeasure: TypeAlias = PaymentMeasure | ExposureMeasure | CountMeasure
@@ -101,6 +108,7 @@ class Interval:
     """Flow summed over intervals of ``every`` steps (None: ``record_every``)."""
 
     every: int | None = None
+    cumulative: bool = False
 
 
 @dataclass(frozen=True)

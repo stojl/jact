@@ -231,6 +231,7 @@ def test_stream_aggregates_without_policy_results():
     )
 
     queries: dict[str, Any] = _queries()
+    queries["occupancy"]["duration"] = jact.experimental.Occupancy(weight="duration")
     queries["measures"]["active"] = Exposure("active", terminal=True)
     aggregate = compile_plan(
         model,
@@ -251,7 +252,12 @@ def test_stream_aggregates_without_policy_results():
     assert aggregate.compilations == 1 and aggregate.executions == 3
     reference = cast(Any, expected.result)
     sums = cast(Any, out.sums)
-    for name in ("all", "settled"):
+    assert sums.coordinates("duration") == reference.coordinates("all")
+    _close(
+        sums.ratio("duration", "all", zero=0),
+        expected.sums.ratio("duration", "all", zero=0),
+    )
+    for name in ("all", "settled", "duration"):
         np.testing.assert_allclose(
             sums.occupancy[name], reference.occupancy[name].sum(1), rtol=2e-5
         )
@@ -266,6 +272,16 @@ def test_stream_aggregates_without_policy_results():
         reference.measures["claims"].sum() / reference.measures["active"].sum(),
         rtol=2e-5,
     )
+    policy_ratios = reference.ratio("claims", "active", zero=0.0)
+    for op, value in (
+        ("sum", policy_ratios.sum()),
+        ("mean", policy_ratios.mean()),
+        ("ratio_of_sums", incidence),
+    ):
+        _close(reference.ratio("claims", "active", zero=0.0, reduction=op), value)
+    assert sums.dimensions("duration") == ("time", "state")
+    with pytest.raises(ValueError, match="policy results"):
+        sums.ratio("claims", "active", zero=0.0, reduction="mean")
     assert not np.isclose(
         incidence, reference.ratio("claims", "active", zero=0.0).mean()
     )

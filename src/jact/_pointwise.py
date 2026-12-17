@@ -15,6 +15,7 @@ from ._physical import place
 from ._rewrite import (
     REASSOCIATE,
     STRICT,
+    bounded_products,
     fold_constants,
     group_associative,
     intern,
@@ -44,6 +45,10 @@ class Domain:
     state: int
     prior: Any
     payment: bool = False
+    contexts: frozenset[Context] | None = None
+    target: Callable[..., Any] | None = None
+    arity: int = 2
+    batch_size: int | None = None
 
 
 @dataclass(eq=False)
@@ -54,7 +59,8 @@ class Factor:
     step, and fixed same-step durations. A ``regions`` cut is constant
     between duration thresholds: ``regions`` holds the sorted thresholds,
     the value in each of the K + 1 intervals and the value at each
-    threshold, replacing the per-policy point array.
+    threshold, replacing the per-policy point array. A mixed view uses
+    separate midpoint and left-endpoint tables for its time-dependent cuts.
     """
 
     kind: str
@@ -62,10 +68,11 @@ class Factor:
     points: Any = None
     fixed: Any = None
     regions: tuple[Any, Any, Any] | None = None
+    left: Any = None
 
     @property
     def arrays(self):
-        found = (self.values, self.points, *(self.regions or ()), self.fixed)
+        found = (self.values, self.points, *(self.regions or ()), self.fixed, self.left)
         return tuple(v for v in found if v is not None)
 
 
@@ -99,14 +106,52 @@ class PreparedRate:
     def operands(self):
         return tuple(x for f in self.factors for x in f.arrays)
 
+    def vector(self, inputs, t=None, phase="left"):
+        """Evaluate a date or weight on its policy rows, without a cell axis."""
+        values = []
+        axes = []
+        for factor in self.factors:
+            if factor.kind == "global":
+                values.append(factor.values)
+                axes.append(None)
+                continue
+            if factor.kind in ("time", "time_clocks"):
+                table = (
+                    factor.left
+                    if factor.kind == "time_clocks" and phase == "left"
+                    else factor.values
+                )
+                values.append(table[self.index(t, phase)])
+                axes.append(None)
+                continue
+            axes.append(0)
+            if factor.kind == "policy":
+                values.append(factor.values)
+            else:
+                table = (
+                    factor.left
+                    if factor.kind == "clocks" and phase == "left"
+                    else factor.values
+                )
+                values.append(table[:, self.index(t, phase)])
+        return jax.vmap(
+            self.residual, (None, None, 0, *axes), axis_size=self.domain.batch_size
+        )(t, None, self.row(inputs), *values)
+
+    def index(self, t, phase):
+        # Left endpoints may round just below their integer step index.
+        step = t * self.frequency
+        return (jnp.round(step) if phase == "left" else step).astype(jnp.int32)
+
     def evaluate(self, context, t, d, features):
-        if context.phase != "mid" or context.kind not in (
+        if context.phase != self.domain.grid.context.phase or context.kind not in (
             "grid",
             "point",
             "arrival",
             "chained",
+            "target",
         ):
-            raise ValueError("Prepared rates require midpoint sampling.")
+            raise ValueError("Prepared rate has a different sampling clock.")
         if (
             context.kind in ("grid", "point")
             and context.limit != self.domain.grid.context.limit
@@ -114,7 +159,7 @@ class PreparedRate:
             raise ValueError("Prepared duration limit differs from solver sampling.")
         if context.kind == "point" and context.state != self.domain.state:
             raise ValueError("Prepared exact durations belong to a different source.")
-        i = (t * self.frequency).astype(jnp.int32)
+        i = self.index(t, context.phase)
         values = []
         axes = []
         for f in self.factors:
@@ -128,18 +173,25 @@ class PreparedRate:
                 else:
                     values.append(f.fixed[int(context.kind == "chained")][None])
                 axes.append(0)
+            elif f.kind == "time":
+                values.append(f.values[i])
+                axes.append(None)
             else:
-                values.append(f.values if f.kind == "policy" else f.values[:, i])
+                values.append(
+                    f.values if f.kind in ("global", "policy") else f.values[:, i]
+                )
                 axes.append(None)
         cells = jax.vmap(self.residual, (None, 0, None, *axes))
         policy_axes = tuple(
-            0 if axis is None or value.ndim == 2 else None
+            0 if value.ndim and (axis is None or value.ndim == 2) else None
             for value, axis in zip(values, axes, strict=True)
         )
         shared = context.kind == "grid"
-        return jax.vmap(cells, (None, None if shared else 0, 0, *policy_axes))(
-            t, d[0] if shared else d, features, *values
-        )
+        return jax.vmap(
+            cells,
+            (None, None if shared else 0, 0, *policy_axes),
+            axis_size=self.domain.batch_size,
+        )(t, d[0] if shared else d, features, *values)
 
     def __call__(self, t, d, features):
         # Direct use outside FieldRuntime (which supplies the exact context).
@@ -173,7 +225,7 @@ class Expressions:
         """Trace callbacks on one policy row of ``x``, an array or a PyTree.
 
         ``numerics`` is the floating-point policy for rewrites; by default
-        ``group`` permits reassociating sums by dependency class.
+        ``group`` permits grouping sums and products and simplifying bounded products.
         """
         if numerics is None:
             numerics = REASSOCIATE if group else STRICT
@@ -208,6 +260,7 @@ class Expressions:
         grouped = {}
         if numerics.reassociate:
             program, grouped = group_associative(program, lambda i: _axis(i, policy))
+            program = bounded_products(program, grouped)
         if len(program.outvars) != len(labels) or any(
             v.aval.shape for v in program.outvars
         ):
@@ -396,16 +449,17 @@ def compile_rates(
     engine=None,
     group=True,
     numerics=None,
+    left_times=None,
 ):
-    """Bind scalar or tuple-labelled predictions to a common midpoint clock.
+    """Bind scalar or tuple-labelled predictions on midpoint and event clocks.
 
     A block size of zero requests whole-array preparation. The default caps
     interpolation scratch space for large portfolios on the measured grid.
     ``engine`` selects the placement rule (see ``Expressions.placements``).
-    ``group=False`` keeps sums in their written order, one cut per term;
+    ``group=False`` keeps the written arithmetic.
     ``numerics`` (a ``FloatPolicy``) states the permitted rewrites instead.
     """
-    size = len(jax.tree.leaves(x)[0])
+    size = next(iter(domains.values())).batch_size or len(jax.tree.leaves(x)[0])
     if block is None:
         block = 1024 if size * len(times) >= 8192 * 360 else 0
     if block < 0:
@@ -438,10 +492,14 @@ def compile_rates(
             if context.kind == "grid":
                 return "reuse across policies and steps"
             return "share exact durations within a source"
+        if context == "global":
+            return "reuse across all policies, steps and cells"
         if context == "policy":
             return "reuse across steps and cells"
         if context[0] == "regions":
             return "evaluate once per duration region"
+        if context[0] == "time":
+            return "reuse across policies and duration cells"
         if context[0] == "policy_time":
             return "reuse across duration cells"
         return "same-step arrival and chained exit"
@@ -467,6 +525,9 @@ def compile_rates(
 
     contexts = {}
     for label, domain in domains.items():
+        if domain.contexts is not None:
+            contexts[label] = domain.contexts
+            continue
         state = domain.state
         found = {domain.grid.context, domain.grid.point(state)}
         if domain.payment:
@@ -492,11 +553,12 @@ def compile_rates(
                 return None
         return tuple(found)
 
-    for label, cuts in place(analysis, engine).items():
+    placements = place(analysis, engine)
+    # Bind input-only clocks before preparing samples at their resolved targets.
+    for label in sorted(placements, key=lambda k: domains[k].arity != 0):
+        cuts = placements[label]
         domain = domains[label]
         grid = domain.grid
-        if grid.context.phase != "mid":
-            raise ValueError("Prepared rates require midpoint sampling.")
         factors = []
         for v, kind in cuts.items():
             run = ir.project(v)
@@ -504,7 +566,10 @@ def compile_rates(
             def get(context, build):
                 return sample(v, context, build, label)
 
-            if kind == "policy":
+            if kind == "global":
+                values = get(kind, lambda: run(None, None, *blank, *params))
+                factors.append(Factor(kind, values))
+            elif kind == "policy":
                 values = get(
                     kind,
                     lambda: jax.vmap(
@@ -512,27 +577,57 @@ def compile_rates(
                     )(x),
                 )
                 factors.append(Factor(kind, values))
-            elif kind == "policy_time":
+            elif kind in ("policy_time", "time"):
 
-                def ages(row):
-                    return jax.vmap(lambda t: run(t, None, *leaves(row), *params))(
-                        times
-                    )
+                def table_for(phase):
+                    clock = times if phase == "mid" else left_times
+                    if clock is None:
+                        raise ValueError(
+                            "Left endpoint samples require the solve clock."
+                        )
 
-                factors.append(
-                    Factor(
-                        kind,
-                        get(
-                            (kind, grid.context.phase), lambda: policies(ages, x, block)
-                        ),
+                    if kind == "time":
+                        return get(
+                            (kind, phase),
+                            lambda: jax.vmap(lambda t: run(t, None, *blank, *params))(
+                                clock
+                            ),
+                        )
+
+                    def ages(row):
+                        return jax.vmap(lambda t: run(t, None, *leaves(row), *params))(
+                            clock
+                        )
+
+                    return get((kind, phase), lambda: policies(ages, x, block))
+
+                phases = {c.phase for c in contexts[label]}
+                if phases == {"left", "mid"}:
+                    factors.append(
+                        Factor(
+                            "clocks" if kind == "policy_time" else "time_clocks",
+                            table_for("mid"),
+                            left=table_for("left"),
+                        )
                     )
+                else:
+                    factors.append(Factor(kind, table_for(grid.context.phase)))
+            elif domain.target is not None:
+                target = next(iter(contexts[label]))
+                values = get(
+                    target,
+                    lambda: jax.vmap(lambda d: run(None, d, *blank, *params))(
+                        domain.target(rates)
+                    ),
                 )
+                factors.append(Factor("policy", values))
             else:
 
                 def durations(ds):
                     return jax.vmap(lambda d: run(None, d, *blank, *params))(ds)
 
                 point = grid.point(domain.state)
+                clock = left_times if point.phase == "left" else times
                 values = get(grid.context, lambda: durations(grid.durations[0]))
                 thresholds = regional(v)
                 points = regions = None
@@ -540,7 +635,7 @@ def compile_rates(
                     points = get(
                         point,
                         lambda: policies(
-                            lambda p: durations(point.clamp(p + times)),
+                            lambda p: durations(point.clamp(p + clock)),
                             domain.prior,
                             block,
                         ),
@@ -611,8 +706,12 @@ def compile_rates(
 
 def placement_records(callables):
     """Placement records of the prepared rates among ``callables``, once each."""
+    from ._cashflow_ir import IdentityCallable
+
     seen = {}
     for fn in callables:
+        if isinstance(fn, IdentityCallable):
+            fn = fn.fn
         if isinstance(fn, PreparedRate):
             for record in fn.placement:
                 seen.setdefault(id(record), record)
@@ -626,7 +725,7 @@ def prepare_pointwise(fn, features, prior, tables, times, grid, frequency):
     )["rate"]
 
 
-def _private(fn: Pointwise, fields=None):
+def _private(fn: Pointwise, fields=None, arity=2):
     """A public pointwise function in the private ``(t, d, row, tables)`` form.
 
     ``fields`` maps pointwise derived field names to their graph nodes; the
@@ -647,7 +746,7 @@ def _private(fn: Pointwise, fields=None):
 
         for name in (fn.reads() or ()) & fields.keys():
             field(name)
-        return fn.fn(t, d, **fn.select(values, 2))
+        return fn.fn(*(t, d)[:arity], **fn.select(values, arity))
 
     return call
 
@@ -671,26 +770,27 @@ def _group_outputs(fn, fields, slots):
 def prepare_plan(plan, inputs, engine=None, diagnostics=None, numerics=REASSOCIATE):
     """Prepare a model's pointwise intensities and payments in one graph.
 
-    Every pointwise intensity and every state-rate or transition-lump payment
-    core that reads only solve inputs is traced into a single program, with
-    the policy inputs as one row and the shared inputs as parameters. The
+    Eligible intensities, payments, event dates and weights are traced
+    into one program, with the policy inputs as one row and the shared
+    inputs as parameters. The
     placement layer then decides what to prepare, and each function is
     replaced by its prepared rate. Eligible groups and exits retain their original
-    output slots. Pointwise fields are traced inline. Events and array-aware
-    callables keep their ordinary evaluation. Prepared values
-    are runtime operands: new tables at fixed shapes reuse the executable.
+    output slots. Pointwise fields are traced inline. Array-aware callables
+    keep their ordinary evaluation. Prepared values are runtime operands.
+    New tables at fixed shapes reuse the executable.
     ``numerics`` is the floating-point policy for the program's rewrites.
     """
     from dataclasses import replace
 
     from ._cashflow_ir import (
+        DurationEventSpec,
         IdentityCallable,
-        StateRateSpec,
-        TransitionLumpSpec,
-        TransitionPayment,
+        ScheduledEventSpec,
     )
+    from ._planning import _attachments, payment_samples
     from ._sampling import SamplingPlan
     from .model import _GroupedSlice
+    from .solver import _duration_event_index
 
     batch = inputs.batch_size
     policy, shared = {}, {}
@@ -714,15 +814,20 @@ def prepare_plan(plan, inputs, engine=None, diagnostics=None, numerics=REASSOCIA
                 *({dep} if dep not in fields else needs[dep] for dep in deps)
             )
 
-    def reads_of(fn):
+    def reads_of(fn, arity=2):
         """Solve inputs ``fn`` reads directly or through fields, or None."""
         reads = fn.reads()
         if reads is None:
             return None
-        # Inputs are the names after the positional time and duration.
-        positional = [p.name for p in (fn._parameters or ())[:2]]
+        positional = [p.name for p in (fn._parameters or ())[:arity]]
         reads = reads - set(positional)
         if not reads <= {*policy, *shared, *fields}:
+            return None
+        if any(
+            (arity < 2 and fields[r].needs_duration)
+            or (arity == 0 and fields[r].needs_time)
+            for r in reads & fields.keys()
+        ):
             return None
         return set().union(*(needs[r] if r in fields else {r} for r in reads))
 
@@ -745,6 +850,7 @@ def prepare_plan(plan, inputs, engine=None, diagnostics=None, numerics=REASSOCIA
         value = jnp.asarray(inputs.initial.durations[index], inputs.dtype)
         return jnp.broadcast_to(value, (batch,))
 
+    contexts = plan.contexts()
     callbacks, domains, eligible_fns = {}, {}, []
     matrix = plan.reduced.solver_matrix
     groups = {}
@@ -755,38 +861,107 @@ def prepare_plan(plan, inputs, engine=None, diagnostics=None, numerics=REASSOCIA
                 groups.setdefault(fn.group, {})[label] = fn
             elif eligible(fn):
                 callbacks[label] = _private(fn, fields)
-                eligible_fns.append(fn)
+                eligible_fns.append((fn, 2))
             else:
                 continue
-            domains[label] = Domain(sampling.intensity, i, prior(i))
+            domains[label] = Domain(
+                sampling.intensity, i, prior(i), contexts=contexts.intensities[i]
+            )
     for group, slots in groups.items():
         callbacks[tuple(slots)] = _group_outputs(group, fields, tuple(slots.values()))
-        eligible_fns.append(group)
-    for spec in plan.components:
-        if not isinstance(spec, (StateRateSpec, TransitionLumpSpec)):
-            continue
-        for payment in spec.payments:
-            core = getattr(payment.payment, "fn", payment.payment)
-            label = f"task {payment.task_id}"
-            if eligible(core) and label not in callbacks:
-                state = (
-                    payment.source_index
-                    if isinstance(payment, TransitionPayment)
-                    else payment.state_index
+        eligible_fns.append((group, 2))
+    samples = payment_samples(plan.components, sampling)
+
+    def register(label, fn, domain):
+        if isinstance(fn, IdentityCallable):
+            fn = fn.fn
+        if (
+            isinstance(fn, Pointwise)
+            and reads_of(fn, domain.arity) is not None
+            and label not in callbacks
+        ):
+            callbacks[label] = _private(fn, fields, domain.arity)
+            eligible_fns.append((fn, domain.arity))
+            domains[label] = domain
+
+    def vector_domain(phases, arity=1):
+        grid = sampling.event if phases == {"left"} else sampling.payment
+        return Domain(
+            grid,
+            -1,
+            None,
+            contexts=frozenset(Context("time", phase) for phase in phases),
+            arity=arity,
+        )
+
+    def target_samples(attachment):
+        def resolve(rates):
+            source = attachment.at_duration
+            date = rates.get(f"target {attachment.task_id}")
+            if date is not None and date.factors:
+                date.inputs = tuple(policy)
+                value = date.vector(policy)
+            elif callable(source):
+                values = plan.fields.input_only(inputs.covariates)
+                value = plan.fields.call(
+                    source, (), values, "vector", "Duration event target"
                 )
-                callbacks[label] = _private(core, fields)
-                eligible_fns.append(core)
-                domains[label] = Domain(sampling.payment, state, prior(state), True)
+            else:
+                value = source
+            _, effective = _duration_event_index(jnp.asarray(value), plan.step_size)
+            return sampling.event.context.clamp(jnp.broadcast_to(effective, (batch,)))
+
+        return resolve
+
+    for index, spec in enumerate(plan.components):
+        if isinstance(spec, ScheduledEventSpec):
+            register(f"when {index}", spec.when, vector_domain({"left"}, 0))
+        for slot, attachment in enumerate(_attachments(spec)):
+            task = attachment.task_id
+            state, _, grid = samples[task]
+            target = None
+            if isinstance(spec, DurationEventSpec):
+                register(
+                    f"target {task}", attachment.at_duration, vector_domain({"left"}, 0)
+                )
+                target = target_samples(attachment)
+                grid = sampling.event
+            assert grid is not None
+            register(
+                f"task {task}",
+                attachment.payment,
+                Domain(
+                    grid,
+                    state,
+                    prior(state),
+                    grid.context.phase == "mid",
+                    contexts.tasks[task],
+                    target,
+                ),
+            )
+            register(
+                f"scale {index} {slot}",
+                attachment.weight,
+                vector_domain({grid.context.phase}),
+            )
+    for view in plan.views:
+        phases = {c.phase for c in contexts.outputs[view.name] if c.kind == "time"}
+        if phases:
+            register(f"weight {view.name}", view.weight, vector_domain(phases))
     # Only the inputs that prepared functions read enter the program.
-    used = set().union(*(reads_of(fn) or set() for fn in eligible_fns))
+    used = set().union(*(reads_of(fn, arity) or set() for fn, arity in eligible_fns))
     policy = {k: v for k, v in policy.items() if k in used}
     shared = {k: v for k, v in shared.items() if k in used}
-    if not callbacks or not policy:
+    if not callbacks:
         return plan
+    domains = {k: replace(v, batch_size=batch) for k, v in domains.items()}
 
     steps, frequency = plan.config.n_steps, round(1 / plan.step_size)
-    i = jnp.arange(steps, dtype=inputs.dtype)
-    times = (i // frequency) + (i % frequency) * (1 / frequency) + 0.5 / frequency
+    # The scan clock follows the duration grid even with lower precision inputs.
+    i = jnp.arange(steps, dtype=inputs.duration_mid.dtype)
+    record = plan.record_every
+    left = (i // record) * (record * plan.step_size) + (i % record) * plan.step_size
+    times = left + 0.5 * plan.step_size
     rates = compile_rates(
         callbacks,
         domains,
@@ -795,6 +970,7 @@ def prepare_plan(plan, inputs, engine=None, diagnostics=None, numerics=REASSOCIA
         times,
         frequency,
         diagnostics=diagnostics,
+        left_times=left,
         engine=engine,
         numerics=numerics,
     )
@@ -806,6 +982,10 @@ def prepare_plan(plan, inputs, engine=None, diagnostics=None, numerics=REASSOCIA
     names = tuple(policy)
     for rate in rates.values():
         rate.inputs = names
+        # The target builder closes over the unbound plan and runtime inputs.
+        # Its samples are now explicit operands.
+        if rate.domain.target is not None:
+            rate.domain = replace(rate.domain, target=None)
     bound = replace(
         plan.reduced,
         solver_matrix=tuple(
@@ -814,16 +994,28 @@ def prepare_plan(plan, inputs, engine=None, diagnostics=None, numerics=REASSOCIA
         ),
     )
     components = []
-    for spec in plan.components:
-        if isinstance(spec, (StateRateSpec, TransitionLumpSpec)):
-            spec = spec._replace(
-                payments=tuple(
-                    p._replace(payment=IdentityCallable(rates[f"task {p.task_id}"]))
-                    if f"task {p.task_id}" in rates
-                    else p
-                    for p in spec.payments
+    for index, spec in enumerate(plan.components):
+        if isinstance(spec, ScheduledEventSpec):
+            spec = spec._replace(when=rates.get(f"when {index}", spec.when))
+        items = []
+        for slot, item in enumerate(_attachments(spec)):
+            if isinstance(spec, DurationEventSpec):
+                item = item._replace(
+                    at_duration=rates.get(f"target {item.task_id}", item.at_duration)
+                )
+            items.append(
+                item._replace(
+                    payment=rates.get(f"task {item.task_id}", item.payment),
+                    weight=rates.get(f"scale {index} {slot}", item.weight),
                 )
             )
-        components.append(spec)
-    # Derived fields read only by prepared functions are no longer evaluated.
-    return plan._replace(reduced=bound, components=tuple(components)).prune_fields()
+        if isinstance(spec, DurationEventSpec):
+            components.append(spec._replace(targets=tuple(items)))
+        else:
+            components.append(spec._replace(payments=tuple(items)))
+    views = tuple(
+        v._replace(weight=rates.get(f"weight {v.name}", v.weight)) for v in plan.views
+    )
+    return plan._replace(
+        reduced=bound, components=tuple(components), views=views
+    ).prune_fields()

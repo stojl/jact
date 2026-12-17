@@ -12,8 +12,9 @@ model family. ``FloatPolicy`` states which rewrites may change rounding:
 * Reassociation must be permitted. It regroups chains of one associative
   operation (sums, products) so that operands sharing a dependency class
   combine first, which gives placement one value per class to prepare.
-  Rounding, overflow and underflow can differ from the written order, so
-  results agree only to rounding.
+  Rounding, cancellation, overflow and underflow can differ from the
+  written order. Factoring and combining exponentials additionally require
+  static bounds on the affected products.
 
 Nothing here approximates a function or enables fast-math.
 """
@@ -34,8 +35,8 @@ class FloatPolicy:
     """Which rewrites may change floating-point results.
 
     ``reassociate`` permits regrouping chains of an associative operation by
-    dependency class. The strict policy (the default) keeps the written
-    arithmetic.
+    dependency class and simplifying bounded products. The strict policy
+    (the default) keeps the written arithmetic.
     """
 
     reassociate: bool = False
@@ -61,7 +62,9 @@ def simplify_layout(program: Any) -> Any:
 
     A scalar selected from a stack must not inherit the dependencies of
     its siblings. Track only unsharded scalar broadcasts, length-one slices
-    and the matching squeeze. Preserve conversions and all arithmetic.
+    and the matching squeeze. Cancel a broadcast followed by a reduction
+    over just the inserted axes when it provably returns the source.
+    Keep floating-point arithmetic intact, including signed zeros.
     """
     aliases: dict[Any, Any] = {}
     broadcasts: dict[Any, Any] = {}
@@ -95,6 +98,47 @@ def simplify_layout(program: Any) -> Any:
             broadcasts[out] = eq
             if out.aval.shape == (1,) and eq.invars[0].aval.shape == ():
                 stacks[out] = (eq.invars[0],)
+        elif name == "squeeze" and x in broadcasts:
+            source = broadcasts[x]
+            original = source.invars[0]
+            retained = tuple(
+                i
+                for i in range(len(source.params["shape"]))
+                if i not in eq.params["dimensions"]
+            )
+            if (
+                retained == source.params["broadcast_dimensions"]
+                and original.aval == out.aval
+            ):
+                aliases[out] = original
+                continue
+        elif x in broadcasts and name in {
+            "reduce_or",
+            "reduce_and",
+            "reduce_min",
+            "reduce_max",
+            "reduce_sum",
+            "reduce_prod",
+        }:
+            source = broadcasts[x]
+            original = source.invars[0]
+            axes = eq.params["axes"]
+            shape = source.params["shape"]
+            retained = tuple(i for i in range(len(shape)) if i not in axes)
+            # Identical input and output shapes alone do not prove that the
+            # original dimensions survive. Empty reductions yield identities.
+            if (
+                retained == source.params["broadcast_dimensions"]
+                and original.aval == out.aval
+                and original.aval.dtype.kind in "biu"
+                and all(shape[i] > 0 for i in axes)
+                and (
+                    name not in ("reduce_sum", "reduce_prod")
+                    or all(shape[i] == 1 for i in axes)
+                )
+            ):
+                aliases[out] = original
+                continue
         elif name == "concatenate" and all(
             isinstance(v, core.Var) and v in stacks for v in args
         ):
@@ -108,15 +152,147 @@ def simplify_layout(program: Any) -> Any:
                 continue
         body.append(eq)
     outputs = list(map(resolve, program.outvars))
-    if aliases:
-        live = {x for x in outputs if isinstance(x, core.Var)}
-        kept = []
-        for eq in reversed(body):
-            if eq.effects or live.intersection(eq.outvars):
-                kept.append(eq)
-                live.update(operands(eq))
-        body = kept[::-1]
-    return program.replace(eqns=body, outvars=outputs)
+    return _live(program.replace(eqns=body, outvars=outputs))
+
+
+def _live(program: Any) -> Any:
+    """Drop unused pure equations before counting uses or folding literals."""
+    live = {x for x in program.outvars if isinstance(x, core.Var)}
+    kept = []
+    for eq in reversed(program.eqns):
+        if eq.effects or live.intersection(eq.outvars):
+            kept.append(eq)
+            live.update(operands(eq))
+    return program.replace(eqns=kept[::-1])
+
+
+Bounds = tuple[float, float]
+_UNKNOWN = (-np.inf, np.inf)
+
+
+def _bounds(eq: Any, get: Callable[[Any], Bounds]) -> Bounds:
+    """Enclose non-NaN results. Unknown inputs include both infinities.
+
+    The guarded identities propagate NaNs on both sides. Only use monotone
+    operations, rounding endpoints in the output dtype. Never inspect a
+    parameter's current value.
+    """
+    op = eq.primitive
+    if op is jax.lax.tanh_p:
+        return -1.0, 1.0
+    if op is jax.lax.select_n_p:
+        choices = [get(x) for x in eq.invars[1:]]
+        return min(lo for lo, _ in choices), max(hi for _, hi in choices)
+    if op not in (jax.lax.min_p, jax.lax.max_p, jax.lax.add_p, jax.lax.sub_p):
+        return _UNKNOWN
+    (a, b), (c, d) = map(get, eq.invars)
+    if op is jax.lax.min_p:
+        return min(a, c), min(b, d)
+    if op is jax.lax.max_p:
+        return max(a, c), max(b, d)
+    if op is jax.lax.sub_p:
+        c, d = -d, -c
+    dtype = eq.outvars[0].aval.dtype
+    with np.errstate(over="ignore"):
+        lo, hi = float(dtype.type(a + c)), float(dtype.type(b + d))
+    if np.isnan(lo) or np.isnan(hi):
+        return _UNKNOWN
+    return lo, hi
+
+
+def bounded_products(program: Any, grouped: dict[Any, tuple[Any, ...]]) -> Any:
+    """Factor products and combine exponentials after permitted grouping.
+
+    Only replace private producer pairs. A shared producer would still have
+    to run. Use generous margins inside the normal range of each dtype for
+    both evaluation orders, and exclude cancellation in the factored sum.
+    """
+    from collections import Counter
+
+    uses = Counter(v for eq in program.eqns for v in operands(eq))
+    uses.update(v for v in program.outvars if isinstance(v, core.Var))
+    bounds: dict[Any, Bounds] = {}
+    producers = {}
+    removed = set()
+    body = []
+
+    def get(x: Any) -> Bounds:
+        if isinstance(x, core.Literal):
+            value = float(x.val)
+            return (value, value) if np.isfinite(value) else _UNKNOWN
+        return bounds.get(x, _UNKNOWN)
+
+    def rewrite(eq: Any, out: Any) -> list[Any] | None:
+        if eq.primitive not in (jax.lax.add_p, jax.lax.sub_p, jax.lax.mul_p):
+            return None
+        if not all(isinstance(v, core.Var) and v in producers for v in eq.invars):
+            return None
+        x, y = eq.invars
+        if uses[x] != 1 or uses[y] != 1:
+            return None
+        left, right = producers[x], producers[y]
+        if left.primitive is not right.primitive or any(
+            v.aval != out.aval for v in (*left.invars, *right.invars, x, y)
+        ):
+            return None
+        single = out.aval.dtype == np.float32
+        tmp = core.Var(out.aval)
+        if eq.primitive is jax.lax.mul_p:
+            if left.primitive is not jax.lax.exp_p or left.params != right.params:
+                return None
+            args = left.invars + right.invars
+            # exp(±80) and exp(±680) are normal in f32 and f64 respectively.
+            limit = 40 if single else 340
+            if all(-limit <= lo <= hi <= limit for lo, hi in map(get, args)):
+                return [
+                    eq.replace(primitive=jax.lax.add_p, invars=args, outvars=[tmp]),
+                    left.replace(invars=[tmp], outvars=[out]),
+                ]
+            return None
+        if left.primitive is not jax.lax.mul_p:
+            return None
+        limit = 2.0 ** (30 if single else 250)
+
+        def sign(v: Any) -> int:
+            lo, hi = get(v)
+            if 1 / limit <= lo <= hi <= limit:
+                return 1
+            if -limit <= lo <= hi <= -1 / limit:
+                return -1
+            return 0
+
+        for i, common in enumerate(left.invars):
+            for j, other in enumerate(right.invars):
+                if _key(common) != _key(other) or not sign(common):
+                    continue
+                a, b = left.invars[1 - i], right.invars[1 - j]
+                direction = 1 if eq.primitive is jax.lax.add_p else -1
+                if sign(a) * sign(b) == direction:
+                    return [
+                        eq.replace(invars=[a, b], outvars=[tmp]),
+                        left.replace(invars=[common, tmp], outvars=[out]),
+                    ]
+        return None
+
+    for eq in program.eqns:
+        if len(eq.outvars) == 1:
+            out = eq.outvars[0]
+            if not out.aval.shape and out.aval.dtype in (np.float32, np.float64):
+                replacement = rewrite(eq, out)
+                if replacement:
+                    body.extend(replacement)
+                    removed.update(eq.invars)
+                    grouped.pop(out, None)
+                    continue
+                producers[out] = eq
+                bounds[out] = _bounds(eq, get)
+        body.append(eq)
+    if not removed:
+        return program
+    for v, terms in list(grouped.items()):
+        if v in removed or any(isinstance(t, core.Var) and t in removed for t in terms):
+            del grouped[v]
+    return fold_constants(_live(program.replace(eqns=body)))
 
 
 def intern(program: Any) -> Any:

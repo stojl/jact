@@ -244,7 +244,12 @@ def test_queries_on_pallas():
         lambda x: x.astype(jnp.float32) if hasattr(x, "astype") else x, inputs
     )
     request: dict[str, Any] = dict(
-        occupancy={"all": Occupancy(), "settled": Occupancy(minimum_duration=0.5)},
+        occupancy={
+            "all": Occupancy(),
+            "settled": Occupancy(minimum_duration=0.5),
+            "duration": Occupancy(weight="duration"),
+            "held": Occupancy(minimum_duration=0.5, weight="duration", every=12),
+        },
         payments={"pv": Payments(weight=DISCOUNT, terminal=True)},
         measures={"count": TransitionCount(("disabled", "active"))},
         cashflows=flows,
@@ -317,6 +322,10 @@ def test_ratio_requires_aligned_flows_and_masks_zero_derivatives():
         **inputs,
     )
     actual = jax.jit(lambda r: r.ratio("paid", "time", zero=0.0))(result)
+    assert result.coordinates("time").boundaries == range(0, 37, 6)
+    assert result.coordinates("terminal").emission == "terminal"
+    assert result.coordinates("groups").group_by == "state"
+    assert result.coordinates("groups").groups == result.states
     assert actual.shape == (6, 5)
     np.testing.assert_allclose(
         actual, result.payments["paid"] / result.measures["time"]
@@ -350,10 +359,240 @@ def test_snapshot_schedules_share_one_history_per_minimum():
     )
     state = (StateCarry(density=jnp.array([[0.3, 0.7]]), point_mass=None, tail=None),)
     histories = jax.vmap(lambda i: requests(state, i))(jnp.arange(5))
-    assert set(histories) == {0, 1}
+    assert set(histories) == {(0, False), (1, False)}
     selected = requests.select(histories)
     assert selected["fast"].shape == (5, 1, 1)
     assert selected["slow"].shape == (3, 1, 1)
     np.testing.assert_array_equal(selected["slow"], selected["fast"][::2])
     np.testing.assert_allclose(selected["fast"], 0.7)
     np.testing.assert_allclose(selected["all"], 1.0)
+
+
+def test_duration_weighted_snapshots_match_full_and_compose():
+    model, _, inputs = _model()
+    solver = pointwise_solver(model, engine="jax")
+    result = solver.query(
+        occupancy={
+            "mass": Occupancy(),
+            "duration": Occupancy(weight="duration"),
+            "held": Occupancy(weight="duration", minimum_duration=0.5, every=12),
+        },
+        **inputs,
+    )
+    grid = result.coordinates("duration")
+    assert grid.states == result.states
+    assert grid.emission == "snapshot" and grid.steps_per_unit == 12
+    assert grid.boundaries == range(0, 37, 6)
+    full = model.solve(**inputs, probability=jact.probability.Full()).probability
+    ages = np.arange(36) / 12
+    for name, minimum, stride in (("duration", 0, 1), ("held", 0.5, 2)):
+        expected = np.asarray(full["density"]) @ np.where(ages >= minimum, ages, 0)
+        for state, point in full["point_mass"].items():
+            initial = np.linspace(0, 1, 5) if state == "disabled" else 0
+            elapsed = initial + np.arange(7)[:, None] / 2
+            expected[..., result.states.index(state)] += np.asarray(point) * np.where(
+                elapsed >= minimum, elapsed, 0
+            )
+        _close(result.occupancy[name], expected[::stride])
+    mean = jax.jit(lambda r: r.ratio("duration", "mass", zero=-1))(result)
+    np.testing.assert_allclose(mean[0, :, 1], np.linspace(0, 1, 5))
+    np.testing.assert_array_equal(mean[0, :, 2], -1)
+    _close(
+        result.combine("mass", "*", "duration"),
+        result.occupancy["mass"] * result.occupancy["duration"],
+    )
+    with pytest.raises(ValueError, match="schedule"):
+        result.ratio("held", "mass", zero=0)
+    with pytest.raises(ValueError, match="uncompressed"):
+        solver.query(
+            occupancy=Occupancy(weight="duration"),
+            probability_duration_limit=1,
+            **inputs,
+        )
+
+
+def test_duration_gradient_at_exact_initial_point():
+    model = jact.Model(
+        states=("a", "b"), transitions={("a", "b"): pointwise(lambda t, d: 0.0)}
+    )
+    solver = pointwise_solver(model, engine="jax")
+
+    def total(duration):
+        return solver.query(
+            initial="a",
+            initial_duration=duration,
+            horizon=1,
+            steps_per_unit=2,
+            occupancy=Occupancy(weight="duration"),
+        ).occupancy.sum()
+
+    value, derivative = jax.value_and_grad(total)(jnp.array([0.25]))
+    np.testing.assert_allclose(value, 2.25)
+    np.testing.assert_allclose(derivative, [3])
+
+
+def test_annual_valuation_against_full_and_unit_payments():
+    """Q4 worked valuation, including a padded final batch."""
+    from jact.experimental import InputSchema, compile_plan
+
+    model, flows, inputs = _model()
+    initial, age = inputs.pop("initial"), inputs.pop("age")
+    inputs["record_every"] = 12
+    plan = compile_plan(
+        model,
+        InputSchema.of(initial_states=("active", "disabled"), age=age),
+        batch_size=3,
+        cashflows=flows,
+        occupancy={"mass": Occupancy(), "moment": Occupancy(weight="duration")},
+        payments={
+            "income": Payments(components=("benefit",)),
+            "pv": Payments(components=("benefit",), weight=DISCOUNT, terminal=True),
+        },
+        measures={
+            "claims": TransitionCount(("active", "disabled"), terminal=True),
+            "exposure": Exposure("active", terminal=True),
+        },
+        **inputs,
+    )
+    portfolio = plan.run(initial, age=age)
+    result = cast(QueryResult, portfolio.result)
+    sums = cast(QueryResult, portfolio.sums)
+    reference = model.solve(
+        initial=initial,
+        age=age,
+        cashflows=model.state_space.cashflows(
+            {
+                "income": flows.component("benefit"),
+                "claims": cf.TransitionLump(
+                    {("active", "disabled"): lambda t, d, **kw: 1.0}
+                ),
+                "exposure": cf.StateRate({"active": lambda t, d, **kw: 1.0}),
+            }
+        ),
+        cashflow_views={
+            "annual": cf.Raw(),
+            "pv": cf.Raw("income", weight=DISCOUNT, terminal=True),
+        },
+        probability=jact.probability.Full(),
+        **inputs,
+    )
+    cash = cast(Any, reference.cashflows)
+    annual = cash["annual"]
+    assert result.coordinates("income").boundaries == range(0, 37, 12)
+    assert result.coordinates("mass").states == reference.states
+    assert result.payments["income"].shape == (3, 5)
+    _close(result.payments["income"], annual["income"])
+    _close(result.payments["pv"], cash["pv"])
+    _close(sums.payments["pv"], cash["pv"].sum())
+    for name in ("claims", "exposure"):
+        _close(result.measures[name], annual[name].sum(0))
+    _close(
+        sums.ratio("claims", "exposure", zero=np.nan),
+        annual["claims"].sum() / annual["exposure"].sum(),
+    )
+
+    disabled = reference.states.index("disabled")
+    full = reference.probability
+    grid = full["density"][..., disabled, :]
+    points = full["point_mass"]["disabled"]
+    elapsed = jnp.arange(4)[:, None] + jnp.linspace(0, 1, 5)
+    moment = grid @ (jnp.arange(36) / 12) + points * elapsed
+    mass = grid.sum(-1) + points
+    _close(result.occupancy["mass"][..., disabled], mass)
+    _close(result.ratio("moment", "mass", zero=np.nan)[..., disabled], moment / mass)
+
+
+def test_cumulative_duration_flows_and_joint_groups():
+    model, flows, inputs = _model()
+    solver = pointwise_solver(model, engine="jax")
+    edge = ("disabled", "active")
+    requests: dict[str, Any] = dict(
+        cashflows=flows,
+        payments={
+            "joint": Payments(group_by=("state", "component"), cumulative=True),
+            "death": Payments(
+                kinds=("transition_lump",), states=("disabled",), targets=("dead",)
+            ),
+            "edges": Payments(group_by=("state", "target"), components=("death",)),
+            "zero": Payments(targets=("active",)),
+            "interval": Payments(),
+            "to_date": Payments(cumulative=True),
+        },
+        measures={
+            "time": Exposure("disabled", weight="duration", every=12, cumulative=True),
+            "plain": Exposure("disabled", every=12),
+            "depart": TransitionCount(edge, weight="duration", terminal=True),
+            "count": TransitionCount(edge, cumulative=True),
+        },
+        **inputs,
+    )
+    result = solver.query(**requests)
+    unit = pointwise(lambda t, d: d)
+    reference = model.solve(
+        **inputs,
+        cashflows=model.state_space.cashflows(
+            {
+                "time": cf.StateRate({"disabled": unit}),
+                "plain": cf.StateRate({"disabled": pointwise(lambda t, d: 1.0)}),
+                "depart": cf.TransitionLump({edge: unit}),
+                "count": cf.TransitionLump({edge: pointwise(lambda t, d: 1.0)}),
+                "death": cf.TransitionLump(
+                    {("disabled", "dead"): pointwise(lambda t, d: 5.0)}
+                ),
+            }
+        ),
+    )
+    raw = cast(Any, reference.cashflows)["raw"]
+    _close(result.measures["time"], raw["time"].cumsum(0)[1::2])
+    _close(result.measures["plain"], raw["plain"][::2] + raw["plain"][1::2])
+    _close(result.measures["depart"], raw["depart"].sum(0))
+    _close(result.measures["count"], raw["count"].cumsum(0))
+    _close(result.payments["death"], raw["death"])
+    _close(result.array("edges", group=("disabled", "dead")), raw["death"])
+    np.testing.assert_array_equal(result.payments["zero"], 0)
+    _close(result.payments["to_date"], result.payments["interval"].cumsum(0))
+    _close(sum(result.payments["joint"].values()), result.payments["to_date"])
+    assert result.coordinates("joint").groups == tuple(
+        (s, c) for s in result.states for c in flows.names
+    )
+    np.testing.assert_array_equal(result.array("joint", group=("dead", "benefit")), 0)
+    assert result.dimensions("joint") == ("time", "policy")
+    record = next(result.rows("joint"))
+    assert record == dict(
+        state="active", component="benefit", time=0.5, start=0.0, policy=0, value=0.0
+    )
+    with pytest.raises(ValueError, match="coordinates"):
+        result.ratio("interval", "to_date", zero=0)
+    if jax.default_backend() == "gpu":
+        _close(
+            pointwise_solver(model, engine="pallas").query(**requests),
+            result,
+            rtol=5e-5,
+        )
+
+
+def test_flow_validation_and_empty_selection():
+    model, flows, inputs = _model()
+    solver = pointwise_solver(model, engine="jax")
+    for option in (
+        dict(probability_duration_limit=1.0),
+        dict(payment_duration_limit=0.5),
+    ):
+        with pytest.raises(ValueError, match="Duration-weighted"):
+            solver.query(
+                **inputs,
+                **cast(dict[str, Any], option),
+                measures={"d": Exposure("active", weight="duration")},
+            )
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        solver.query(
+            **inputs, measures={"d": Exposure("active", terminal=True, cumulative=True)}
+        )
+    with pytest.raises(ValueError, match="states"):
+        solver.query(
+            **inputs, cashflows=flows, payments={"x": Payments(states=("missing",))}
+        )
+    result = solver.query(
+        **inputs, cashflows=flows, payments={"x": Payments(targets=("active",))}
+    )
+    np.testing.assert_array_equal(result.array("x"), 0)

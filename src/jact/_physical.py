@@ -159,8 +159,8 @@ def place(analysis: Analysis, engine: str | None = None) -> dict[str, dict[Any, 
     ``engine="jax"`` time- and duration-dependent values are prepared only
     when they contain a lookup such as interpolation: measured tree
     ensembles ran faster in the loop on JAX, where prepared storage grew
-    with every tree. Only policy, policy-time and duration classes can be
-    prepared.
+    with every tree. Global scalar calculations are shared across
+    policies and clocks. Simple parameter views stay in place.
     """
     if engine not in (None, "jax", "pallas"):
         raise ValueError("engine must be 'jax', 'pallas' or None.")
@@ -175,12 +175,21 @@ def place(analysis: Analysis, engine: str | None = None) -> dict[str, dict[Any, 
         expensive = a.heavy
         if engine == "jax" and axes != {"policy"}:
             expensive = expensive and a.lookup
-        if axes == {"policy"} and (a.depth >= 5 or expensive):
+        if (
+            not axes
+            and a.parameters
+            and a.primitive
+            not in ("slice", "squeeze", "reshape", "convert_element_type")
+        ):
+            kinds[v] = "global"
+        elif axes == {"policy"} and (a.depth >= 5 or expensive):
             # Prefer the common predictor to cheap consumer-specific
             # transformations of that predictor.
             if upstream_uses[v] <= len(a.consumers):
                 kinds[v] = "policy"
                 upstream_uses[v] = len(a.consumers)
+        elif expensive and a.lookup and axes == {"time"}:
+            kinds[v] = "time"
         elif expensive and axes == {"time", "policy"}:
             kinds[v] = "policy_time"
         elif expensive and axes == {"duration"}:

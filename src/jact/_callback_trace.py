@@ -47,6 +47,7 @@ def trace_cell(plan, inputs, calls, weights, labels):
         for s, fn, kind, task in calls
     ]
     rates = [fn for _, fn, _, _ in calls if isinstance(fn, PreparedRate)]
+    rates.extend(w for w in weights if isinstance(w, PreparedRate))
     indices = {}
     groups = {}
     arrays = []
@@ -96,7 +97,18 @@ def trace_cell(plan, inputs, calls, weights, labels):
             _broadcast_grid_output(value, (1, 1), label)
         template = jnp.zeros(1, inputs.dtype)
         return results + tuple(
-            _evaluate_weight(w, t, fields, template, "mid") for w in weights
+            jnp.asarray(
+                w.residual(
+                    t,
+                    None,
+                    jax.tree.map(lambda a: a[0], w.row(fields.inputs)),
+                    *(prepared[k] for k in next(operands)),
+                ),
+                dtype=inputs.dtype,
+            )
+            if isinstance(w, PreparedRate)
+            else _evaluate_weight(w, t, fields, template, "mid")
+            for w in weights
         )
 
     expr = jax.make_jaxpr(cell)(

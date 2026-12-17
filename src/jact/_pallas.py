@@ -152,7 +152,10 @@ def solve(
     schedules = (
         None
         if occupancy is None
-        else tuple((r.path, r.minimum, r.stride * record) for r in occupancy.requests)
+        else tuple(
+            (r.path, r.minimum, r.stride * record, r.duration_weighted)
+            for r in occupancy.requests
+        )
     )
     per_unit = 1 if occupancy is None else occupancy.steps_per_unit
     # Leaves and their result paths come from the bound output requirements.
@@ -257,12 +260,18 @@ def solve(
             age = ((i - slot) & (width - 1)) if compressed else i - slot
             grid_index = jnp.minimum(age, cells) if compressed else jnp.maximum(age, 0)
 
-            def sample(t, d, index=0, point=False, fixed=None):
+            def sample(t, d, index=0, point=False, fixed=None, left=False):
                 counts = {}  # Threshold counts per shared threshold array.
 
                 def load(kind, refs):
+                    if kind == "global":
+                        return refs[0][()]
                     if kind == "policy":
                         return refs[0][p]
+                    if kind in ("time", "time_clocks"):
+                        return refs[int(left and kind == "time_clocks")][i]
+                    if kind == "clocks":
+                        return refs[int(left)][p, i]
                     if kind == "policy_time":
                         return refs[0][p, i]
                     if point and kind.startswith("regions"):
@@ -390,9 +399,9 @@ def solve(
             contributions = {}
             left_values = left_cells = ()
             if event_kinds:
-                left_values = sample(t, left_grid[0])
+                left_values = sample(t, left_grid[0], left=True)
                 left_cells = (
-                    jax.vmap(lambda d: sample(t, d))(left_grid[grid_index])
+                    jax.vmap(lambda j: sample(t, left_grid[j], j))(grid_index)
                     if moving and _KIND_SCHEDULED_EVENT in event_kinds.values()
                     else ()
                 )
@@ -521,6 +530,7 @@ def solve(
 
             emit = jax.lax.rem(i + 1, record) == 0
             if streams:
+
                 def save_interval(idx, refs):
                     period = periods[idx]
                     due = emit if period == record else jax.lax.rem(i + 1, period) == 0
@@ -542,24 +552,33 @@ def solve(
                 # without a boundary in this stage has no output buffer.
                 held = (i + 1 - slot) & (width - 1)
                 held = held if compressed else jnp.minimum(held, cells - 1)
-                for path, minimum, period in schedules:
+                for path, minimum, period, weighted in schedules:
                     if path not in out:
                         continue
 
                     @pl.when(jax.lax.rem(i + 1, period) == 0)
-                    def save_occupancy(path=path, minimum=minimum, period=period):
+                    def save_occupancy(
+                        path=path, minimum=minimum, period=period, weighted=weighted
+                    ):
                         k = jax.lax.div(i, period) - start // period
                         threshold = (minimum - (i + 1)).astype(inputs.dtype) / per_unit
                         for s in range(len(rows)):
                             mass = zero
                             if s in seeds:
                                 mass = seeds[s][0] * jnp.exp(next_logs[s])
+                                if weighted:
+                                    mass *= (
+                                        seeds[s][1]
+                                        + (i + 1).astype(inputs.dtype) / per_unit
+                                    )
                                 if minimum:
                                     mass = _where(seeds[s][1] >= threshold, mass, zero)
                             if s in marginal:
                                 mass += remaining[s][0] + remaining[s][1]
                             elif s in moving:
                                 values = survivors[s]
+                                if weighted:
+                                    values *= held.astype(inputs.dtype) / per_unit
                                 if minimum:
                                     values = _where(held >= minimum, values, zero)
                                 mass += jnp.sum(values)
@@ -621,9 +640,7 @@ def solve(
                             )
                         if write_tail:
                             out[tail_key][k, p, s] = (
-                                jnp.sum(
-                                    _where(duration == cells, survivors[s], zero)
-                                )
+                                jnp.sum(_where(duration == cells, survivors[s], zero))
                                 if compressed
                                 else zero
                             )
@@ -673,12 +690,14 @@ def solve(
         zero = jnp.zeros(n, inputs.dtype)
         source = occupancy or restriction
         requests = schedules or (
-            ((), 0 if restriction is None else restriction.minimum, record),
+            ((), 0 if restriction is None else restriction.minimum, record, False),
         )
-        for path, minimum, _ in requests:
+        for path, minimum, _, weighted in requests:
             initial_mass = []
             for i in range(len(rows)):
                 value = points[i][0] if i in points else zero
+                if weighted and i in points:
+                    value = value * points[i][1]
                 if minimum and i in points:
                     assert source is not None
                     threshold = minimum / source.steps_per_unit
@@ -706,7 +725,7 @@ def solve(
             for leaf in leaves
             if count and not (write_tail and leaf.path == duration_key)
         }
-        for path, _, period in schedules or ():
+        for path, _, period, _ in schedules or ():
             output.pop(path, None)
             if size := end // period - start // period:
                 output[path] = jax.ShapeDtypeStruct((size, n, len(rows)), inputs.dtype)

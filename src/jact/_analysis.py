@@ -363,7 +363,9 @@ def analyze(
                         if isinstance(found := axis_state.get(v), frozenset)
                     },
                     candidate=(
-                        v not in finals
+                        # A final lookup may require preparation for a scalar
+                        # kernel. A global result can be shared across calls.
+                        (v not in finals or not axes or (lookup[v] and heavy[v]))
                         and bool(readers)
                         and v.aval.dtype in (jnp.float32, jnp.float64)
                         # Splitting one result of a multi-result instruction

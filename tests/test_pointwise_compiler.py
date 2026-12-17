@@ -692,3 +692,253 @@ def test_automatic_group_preparation(engine, assignment):
             jax.tree.leaves(exe(weights)), jax.tree.leaves(expected), strict=True
         ):
             np.testing.assert_allclose(a, b, rtol=2e-5, atol=2e-6)
+
+
+def _event_fixture():
+    from jact import cashflows as cf
+    from jact.experimental import pointwise as pw
+
+    model = jact.Model(
+        states=("a", "b"),
+        transitions={
+            ("a", "b"): pw(lambda t, d, *, z: 0.25 + 0.01 * z),
+            ("b", "a"): pw(lambda t, d: 0.1),
+        },
+        derived=pw({"z": lambda x: jnp.exp(x * 0.9 + 0.05) * 1.01 + 0.01}),
+    )
+    scale = pw(lambda t, *, x, table: 1.0 + jnp.interp(x + t, table[0], table[1]))
+    core = pw(lambda t, d, *, z, table: z + t + jnp.interp(d, table[0], table[1]))
+    date = pw(lambda *, z: z * 0.4)
+    flows = model.state_space.cashflows(
+        {
+            "scheduled": cf.ScheduledEvent(
+                when=date, payments={"b": cf.Scaled("core", weight=scale)}
+            ),
+            "target": cf.DurationEvent(
+                at_durations={"b": date},
+                payments={"b": cf.Scaled("core", weight=scale)},
+            ),
+            "rate": cf.StateRate({"a": cf.Scaled("core", weight=scale)}),
+        },
+        cores={"core": core},
+    )
+    x = jnp.linspace(0.1, 0.8, 5)
+    table = jnp.array([[0.0, 0.4, 1.0, 2.0, 3.0], [4.0, 5.0, 2.0, 3.0, 1.0]])
+    opts: dict[str, Any] = dict(
+        initial=model.state_space.initial_distribution(
+            {
+                "a": {"mass": 0.8, "duration": 0.0},
+                "b": {"mass": 0.2, "duration": jnp.linspace(0.0, 0.5, 5)},
+            }
+        ),
+        horizon=2,
+        steps_per_unit=12,
+        record_every=3,
+        cashflows=flows,
+        cashflow_views={
+            "v": cf.Raw(weight=scale),
+            "pv": cf.Total(weight=scale, terminal=True),
+        },
+        payment_duration_limit=0.63,
+    )
+    return model, opts, x, table
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_prepared_clocks_events_weights_and_updates(engine):
+    from jact.experimental import Shared, pointwise_solver
+
+    model, options, x, table = _event_fixture()
+    solver = pointwise_solver(model, engine=engine, prepare=True)
+    records = solver.explain(**options, x=x, table=Shared(table)).preparation
+    phases = {
+        r["domain"][1]
+        for r in records
+        if isinstance(r["domain"], tuple)
+        and r["domain"][0] == "policy_time"
+        and "weight pv" in r["consumers"]
+    }
+    assert phases == {"mid", "left"}
+    assert any(
+        isinstance(r["domain"], dict) and r["domain"]["kind"] == "target"
+        for r in records
+    )
+    assert any(
+        {"intensity 0 1", "when 0", "target 1"} <= set(r["consumers"]) for r in records
+    )
+    exe = (
+        jax.jit(lambda x, w: solver.solve(**options, x=x, table=Shared(w)))
+        .lower(x, table)
+        .compile()
+    )
+    for features, values in ((x, table), (x[::-1], table.at[1].multiply(1.2))):
+        expected = model.solve(**options, x=features, table=Shared(values))
+        actual = exe(features, values)
+        for a, b in zip(
+            jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True
+        ):
+            np.testing.assert_allclose(a, b, rtol=3e-5, atol=2e-6)
+
+
+def test_prepared_event_gradients():
+    from jact.experimental import Shared, pointwise_solver
+
+    model, options, x, table = _event_fixture()
+
+    def gradients(prepare):
+        solver = pointwise_solver(model, engine="jax", prepare=prepare)
+
+        def value(x, w):
+            out = solver.solve(**options, x=x, table=Shared(w))
+            return out.cashflows["pv"].sum()
+
+        return jax.grad(value, (0, 1))(x, table)
+
+    for a, b in zip(gradients(True), gradients(False), strict=True):
+        np.testing.assert_allclose(a, b, rtol=5e-5, atol=1e-4)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_time_only_weight_and_left_grid_without_policy_inputs(engine):
+    from jact import cashflows as cf
+    from jact.experimental import Shared, pointwise, pointwise_solver
+
+    model = jact.Model(
+        states=("a", "b"), transitions={("a", "b"): pointwise(lambda t, d: 0.4)}
+    )
+    weight = pointwise(lambda t, *, curve: jnp.interp(t, curve[0], curve[1]))
+    flows = model.state_space.cashflows(
+        {
+            "rate": cf.StateRate({"a": pointwise(lambda t, d: 1.0)}),
+            "event": cf.ScheduledEvent(
+                when=pointwise(lambda: 0.75),
+                payments={
+                    "b": pointwise(
+                        lambda t, d, *, curve: jnp.interp(d, curve[0], curve[1])
+                    )
+                },
+            ),
+        }
+    )
+    args: dict[str, Any] = dict(
+        initial="a",
+        horizon=1,
+        steps_per_unit=4,
+        cashflows=flows,
+        cashflow_views={"v": cf.Raw(weight=weight)},
+        curve=Shared(jnp.array([[0.0, 0.25, 1.0], [1.0, 2.0, 3.0]])),
+    )
+    solver = pointwise_solver(model, engine=engine, prepare=True)
+    from jact.experimental import Payments
+
+    decision = solver.explain_query(
+        **{k: v for k, v in args.items() if k != "cashflow_views"},
+        payments={"mixed": Payments(weight=weight, cumulative=True)},
+    )
+    assert {
+        r["domain"]
+        for r in decision.preparation
+        if isinstance(r["domain"], tuple) and "weight mixed" in r["consumers"]
+    } == {("time", "mid"), ("time", "left")}
+    actual = solver.solve(**args)
+    expected = model.solve(**args)
+    for a, b in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
+        np.testing.assert_allclose(a, b, rtol=3e-5, atol=2e-6)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_prepared_event_queries_stream_joint_cumulative_payments(engine):
+    from jact.experimental import InputSchema, Payments, Shared, compile_plan
+
+    model, options, x, table = _event_fixture()
+    initial = options.pop("initial")
+    views = options.pop("cashflow_views")
+    schema = InputSchema.of(initial_states=("a", "b"), x=x, table=Shared(table))
+    plan = compile_plan(
+        model,
+        schema,
+        batch_size=3,
+        engine=engine,
+        prepare=True,
+        policy_results=False,
+        payments={
+            "history": Payments(
+                group_by=("component", "state"),
+                weight=views["v"].weight,
+                cumulative=True,
+            ),
+            "pv": Payments(terminal=True, weight=views["pv"].weight),
+        },
+        **options,
+    )
+    for values in (table, table.at[1].multiply(1.1)):
+        out = plan.stream([(initial, {"x": x})], table=values)
+        expected = model.solve(
+            **options, initial=initial, x=x, table=Shared(values), cashflow_views=views
+        )
+        flows: Any = expected.cashflows
+        assert out.result is None and out.batches == 2
+        for component, state in (("scheduled", "b"), ("target", "b"), ("rate", "a")):
+            actual = out.sums.array("history", group=(component, state))
+            np.testing.assert_allclose(
+                actual, flows["v"][component].sum(1).cumsum(), rtol=3e-5, atol=2e-6
+            )
+        np.testing.assert_allclose(out.sums.array("pv"), flows["pv"].sum(), rtol=3e-5)
+    assert plan.compilations == 1
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_global_scalar_shared_across_rate_and_weight(engine):
+    from jact import cashflows as cf
+    from jact.experimental import Shared, pointwise, pointwise_solver
+
+    model = jact.Model(
+        states=("a", "b"),
+        transitions={("a", "b"): pointwise(lambda t, d, *, p: jnp.exp(p) + t)},
+    )
+    args: dict[str, Any] = dict(
+        initial="a",
+        horizon=1,
+        steps_per_unit=4,
+        cashflows=model.state_space.cashflows(
+            {"rate": cf.StateRate({"a": pointwise(lambda t, d: 1.0)})}
+        ),
+        cashflow_views={"v": cf.Raw(weight=pointwise(lambda t, *, p: jnp.exp(p)))},
+    )
+    solver = pointwise_solver(model, engine=engine, prepare=True, reassociate=False)
+    dtype = jnp.result_type(float)
+    decision = solver.explain(**args, p=Shared(dtype.type(-1)))
+    (record,) = (r for r in decision.preparation if r["domain"] == "global")
+    assert record["samples"] == 1 and record["bytes"] == dtype.itemsize
+    assert len(record["consumers"]) == 2 and record["parameters"] == [0]
+
+    def solve(p, solve_fn):
+        return solve_fn(**args, p=Shared(p)).cashflows["v"]["rate"].sum()
+
+    actual = jax.jit(partial(solve, solve_fn=solver.solve))
+    expected = partial(solve, solve_fn=model.solve)
+    for p in (dtype.type(-1), dtype.type(-2)):
+        np.testing.assert_allclose(actual(p), expected(p), rtol=3e-5)
+        if engine == "jax":
+            np.testing.assert_allclose(
+                jax.grad(actual)(p), jax.grad(expected)(p), rtol=3e-5
+            )
+
+
+def test_global_scalar_with_higher_precision_scan_clock():
+    from jax.experimental import enable_x64
+
+    from jact.experimental import Shared, pointwise, pointwise_solver
+
+    with enable_x64():
+        model = jact.Model(
+            states=("a", "b"),
+            transitions={("a", "b"): pointwise(lambda t, d, *, p: jnp.exp(p) + t)},
+        )
+        solver = pointwise_solver(model, engine="jax", prepare=True)
+        args: dict[str, Any] = dict(
+            initial="a", horizon=1, steps_per_unit=4, p=Shared(jnp.float32(-1))
+        )
+        np.testing.assert_allclose(
+            solver.solve(**args).probability, model.solve(**args).probability
+        )

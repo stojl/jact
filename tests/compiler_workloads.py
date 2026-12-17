@@ -18,6 +18,7 @@ NAMES = (
     "network",
     "nested",
     "joint",
+    "products",
     "trees80",
 )
 
@@ -53,6 +54,12 @@ def program(name):
         if name == "nested":
             z = nonlinear(x, w)
             return jnp.sin(z + t) * jnp.tanh(z - d)
+        if name == "products":
+            a, b = jnp.tanh(t - x[1]), jnp.tanh(d - x[0])
+            common = 2.0 + jnp.tanh(t - d)
+            total = common * (2.0 + a) + (2.0 + b) * common
+            link = jnp.tanh(jnp.exp(a) * jnp.exp(b))
+            return 0.02 * total + 0.1 * link + jnp.sin(w[0])
         if name == "joint":
             return jnp.sin((x[0] + t) * d + w[0])
         raise ValueError(name)

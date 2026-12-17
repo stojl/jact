@@ -186,13 +186,25 @@ Time schedules should use model time units at the new surface and lower to valid
 
 **Objective:** make the new surface strictly more useful than legacy views.
 
-- [ ] Add filtering and weighting over state, duration, source/target, payment kind and component, subject to valid source semantics.
-- [ ] Add static grouping, including joint group axes where the contribution IR supports them. Document coordinate ordering and structural zeros.
-- [ ] Add independent snapshot/interval schedules, cumulative flows, terminal reductions and duration-weighted occupancy/exposure.
-- [ ] Add arithmetic and ratios on evaluated quantities with strict coordinate alignment and explicit zero behavior.
-- [ ] Add policy aggregation with a reduction contract that distinguishes sum of ratios, mean of ratios and ratio of sums.
-- [ ] Define a unified `QueryResult`: named outputs, array access, static dimensions/coordinates, JAX PyTree compatibility and an optional tabular conversion outside the compiled solver.
-- [ ] Validate duration queries against retained information and approximation settings. Reject unrecoverable duration-dependent quantities rather than treating a compressed tail as exact.
+- [x] Add filtering and weighting over state, duration, source/target, payment kind and component, subject to valid source semantics.
+- [x] Add static grouping, including joint group axes where the contribution IR supports them. Document coordinate ordering and structural zeros.
+- [x] Add independent snapshot/interval schedules, cumulative flows, terminal reductions and duration-weighted occupancy/exposure.
+- [x] Add arithmetic and ratios on aligned occupancy snapshots and flows with explicit zero behavior. Grouped payments select the same key on aligned operands.
+- [x] Add policy aggregation with a reduction contract that distinguishes sum of ratios, mean of ratios and ratio of sums.
+- [x] Define a unified `QueryResult`: named outputs, array access, static dimensions/coordinates, JAX PyTree compatibility and an optional tabular conversion outside the compiled solver.
+- [x] Validate duration queries against retained information and approximation settings. Reject unrecoverable duration-dependent quantities rather than treating a compressed tail as exact.
+
+The [annual valuation regression](../../tests/test_public_queries.py) exercises
+the section 4 calculations through the [experimental API](../../docs/api_spec.md#queries).
+It checks the conditional mean against retained density and exact points,
+claims and exposure against unit payments, and annual benefits and discounted
+portfolio totals against legacy views. Static output coordinates survive
+JIT and aggregation. Joint groups preserve structural zeros. The
+[streaming tests](../../tests/test_compiled_plan.py) distinguish sums and
+means of per-policy ratios from ratios of portfolio sums. The
+[event tests](../../tests/test_pointwise_compiler.py) exercise cumulative
+joint payments with runtime table changes on JAX and forced Pallas.
+The API remains experimental through Q7.
 
 **Exit gate:** the illustrative valuation in section 4 is expressible through the new API, including annual income, incidence, conditional duration and portfolio PV; each output has a reference calculation and shape/coordinate tests. Mathematical composition is limited to deterministic evaluated quantities at this stage.
 

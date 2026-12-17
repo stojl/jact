@@ -45,7 +45,7 @@ def measure(fn, args, check=None):
     )
 
 
-def run(name, batch, engine, prepared):
+def run(name, batch, engine, prepared, reassociate=True):
     score, weights = program(name)
     x = jnp.asarray(np.random.default_rng(42).uniform(0, 3, (batch, 3)), jnp.float32)
     prior = x[:, 2]
@@ -86,7 +86,9 @@ def run(name, batch, engine, prepared):
         return value
 
     args = jax.block_until_ready((x, prior, weights))
-    solver = pointwise_solver(model, engine=engine, prepare=prepared)
+    solver = pointwise_solver(
+        model, engine=engine, prepare=prepared, reassociate=reassociate
+    )
     errors = []
     peak = {}
 
@@ -117,6 +119,7 @@ def run(name, batch, engine, prepared):
                 12,
                 engine=engine,
                 diagnostics=records,
+                group=reassociate,
             )["rate"].operands
 
         stats["standalone_preparation"] = measure(preparation, args)
@@ -131,11 +134,12 @@ if __name__ == "__main__":
     parser.add_argument("--batch", type=int, default=8192)
     parser.add_argument("--engines", nargs="+", default=["jax", "pallas"])
     parser.add_argument("--prepare", action="store_true")
+    parser.add_argument("--strict", action="store_true")
     args = parser.parse_args()
     if args.case:
         (engine,) = args.engines
         try:
-            stats = run(args.case, args.batch, engine, args.prepare)
+            stats = run(args.case, args.batch, engine, args.prepare, not args.strict)
         except (ValueError, NotImplementedError) as exc:
             if engine != "pallas" or "Use model.solve" not in str(exc):
                 raise
@@ -147,6 +151,7 @@ if __name__ == "__main__":
                     batch=args.batch,
                     engine=engine,
                     prepared=args.prepare,
+                    reassociate=args.prepare and not args.strict,
                     **stats,
                 )
             )
@@ -167,6 +172,7 @@ if __name__ == "__main__":
                             "--engines",
                             engine,
                             *flag,
+                            *(["--strict"] if args.strict else []),
                         ],
                         check=True,
                     )

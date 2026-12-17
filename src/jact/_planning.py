@@ -6,6 +6,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from functools import partial
+from itertools import product
 from numbers import Integral
 from typing import Any, Literal, NamedTuple, TypeAlias, cast
 
@@ -160,13 +161,18 @@ class DurationOccupancy(NamedTuple):
 
     minimum: int
     steps_per_unit: int
+    duration_weighted: bool = False
 
     def __call__(
         self, state: tuple[StateCarry, ...], step: int | jnp.ndarray = 0
     ) -> jnp.ndarray:
         values: list[jnp.ndarray] = []
         for carry in state:
-            mass = jnp.sum(carry.density[:, self.minimum :], axis=-1)
+            density = carry.density[:, self.minimum :]
+            if self.duration_weighted:
+                ages = jnp.arange(carry.density.shape[-1], dtype=density.dtype)
+                density = density * (ages[self.minimum :] / self.steps_per_unit)
+            mass = jnp.sum(density, axis=-1)
             # Binding rejects thresholds inside the compressed tail.
             if carry.tail is not None:
                 mass += carry.tail.mass
@@ -174,7 +180,11 @@ class DurationOccupancy(NamedTuple):
             if point is not None:
                 remaining = jnp.asarray(self.minimum - step, dtype=point.d_0.dtype)
                 threshold = remaining / self.steps_per_unit
-                mass += jnp.where(point.d_0 >= threshold, point.value, 0)
+                value = point.value
+                if self.duration_weighted:
+                    elapsed = jnp.asarray(step, dtype=value.dtype) / self.steps_per_unit
+                    value = value * (point.d_0 + elapsed)
+                mass += jnp.where(point.d_0 >= threshold, value, 0)
             values.append(mass)
         return jnp.stack(values, axis=-1)
 
@@ -182,19 +192,24 @@ class DurationOccupancy(NamedTuple):
 class OccupancySnapshot(NamedTuple):
     """One occupancy request recorded every ``stride`` base snapshots.
 
-    An empty path stores the single unnamed vector. A zero minimum uses the
+    An empty path stores the single unnamed vector. An unweighted zero minimum uses the
     ordinary state probability reduction and keeps marginal storage.
     """
 
     path: tuple[str, ...]
     minimum: int
     stride: int
+    duration_weighted: bool = False
+
+    @property
+    def key(self) -> tuple[int, bool]:
+        return self.minimum, self.duration_weighted
 
 
 class OccupancySet(NamedTuple):
     """Occupancy requests sharing a base snapshot interval and one solve.
 
-    The reference scan stores one history per distinct minimum on the base
+    The reference scan stores one history per minimum and weight on the base
     grid and selects each request's boundaries afterwards. Reverse mode
     saves no output buffer in the scan carry. Pallas writes each request
     on its own schedule.
@@ -207,27 +222,29 @@ class OccupancySet(NamedTuple):
 
     def reducer(self, request: OccupancySnapshot) -> DurationOccupancy | None:
         """The duration restriction, or None for ordinary state probability."""
-        if request.minimum:
-            return DurationOccupancy(request.minimum, self.steps_per_unit)
+        if request.minimum or request.duration_weighted:
+            return DurationOccupancy(
+                request.minimum, self.steps_per_unit, request.duration_weighted
+            )
         return None
 
     def __call__(
         self, state: tuple[StateCarry, ...], step: int | jnp.ndarray = 0
-    ) -> dict[int, jnp.ndarray]:
+    ) -> dict[tuple[int, bool], jnp.ndarray]:
         unrestricted = resolve_callback(StateProbability(), ())
-        values: dict[int, jnp.ndarray] = {}
+        values: dict[tuple[int, bool], jnp.ndarray] = {}
         for request in self.requests:
-            if request.minimum in values:
+            if request.key in values:
                 continue
             reducer = self.reducer(request)
-            values[request.minimum] = (
+            values[request.key] = (
                 unrestricted(state) if reducer is None else reducer(state, step)
             )
         return values
 
-    def select(self, history: dict[int, jnp.ndarray]) -> Any:
+    def select(self, history: dict[tuple[int, bool], jnp.ndarray]) -> Any:
         """Keep each request's boundaries, including time zero."""
-        values = {r.path: history[r.minimum][:: r.stride] for r in self.requests}
+        values = {r.path: history[r.key][:: r.stride] for r in self.requests}
         if values.keys() == {()}:
             return values[()]
         return {path[0]: value for path, value in values.items()}
@@ -805,6 +822,13 @@ def _one(t: Any, d: Any) -> float:
 
 
 _unit = Pointwise(_one)
+
+
+@Pointwise
+def _duration(t: Any, d: Any) -> Any:
+    return d
+
+
 _KIND_INDEX: dict[type[Any], int] = {
     StateRateSpec: 0,
     TransitionLumpSpec: 1,
@@ -840,6 +864,7 @@ class _Part(NamedTuple):
     component: int
     kind: int
     state: int | None
+    target: int | None = None
 
 
 def _sum(parts: Sequence[int]) -> CashflowViewSource:
@@ -854,6 +879,7 @@ def _bind_payments(
     components: CashflowComponentSpecs,
     names: tuple[str, ...],
     states: tuple[str, ...],
+    rows: tuple[StateRow, ...],
     requests: Sequence[Request],
     explicit: bool,
 ) -> tuple[CashflowComponentSpecs, list[PreparedCashflowView]]:
@@ -871,59 +897,137 @@ def _bind_payments(
         return tuple(index[name] for name in chosen)
 
     measures = [cast(PaymentMeasure, r.measure) for r in requests]
+    for m in measures:
+        for field, values, domain in (
+            ("states", m.states, states),
+            ("kinds", m.kinds, KINDS),
+            ("targets", m.targets, states),
+        ):
+            if values is not None and (
+                type(values) is not tuple
+                or not values
+                or any(v not in domain for v in values)
+                or len(set(values)) != len(values)
+            ):
+                raise ValueError(
+                    f"Payment {field} must select distinct names from {domain}."
+                )
     used = sorted({i for m in measures for i in selected(m)})
+    # A target is meaningful only on a transition lump. Partition by edge
+    # only where requested, preserving task IDs across all matching views.
+    edge_split: set[int] = set()
+    for m in measures:
+        axes = m.group_by if isinstance(m.group_by, tuple) else (m.group_by,)
+        if m.targets or "target" in axes:
+            for i in selected(m):
+                kind = KINDS[_KIND_INDEX[type(components[i])]]
+                if (
+                    not m.targets
+                    and (m.kinds is None or kind in m.kinds)
+                    and not isinstance(components[i], TransitionLumpSpec)
+                ):
+                    raise ValueError("Grouping by target requires transition lumps.")
+                edge_split.add(i)
     split = {
         i
         for m in measures
-        if m.group_by == "state" and (explicit or m.components is not None)
+        if m.states
+        or (m.group_by == "state" and (explicit or m.components is not None or m.kinds))
+        or (isinstance(m.group_by, tuple) and "state" in m.group_by)
         for i in selected(m)
     }
     parts: list[CashflowComponentSpec] = []
     labels: list[_Part] = []
+
+    def matches(m: PaymentMeasure, part: _Part) -> bool:
+        return (
+            (m.kinds is None or KINDS[part.kind] in m.kinds)
+            and (
+                m.states is None
+                or (part.state is not None and states[part.state] in m.states)
+            )
+            and (
+                m.targets is None
+                or (part.target is not None and states[part.target] in m.targets)
+            )
+        )
+
+    def add(part: CashflowComponentSpec, label: _Part) -> None:
+        if any(label.component in selected(m) and matches(m, label) for m in measures):
+            parts.append(part)
+            labels.append(label)
+
     for i in used:
         spec = components[i]
         kind = _KIND_INDEX[type(spec)]
+        if i in edge_split and isinstance(spec, TransitionLumpSpec):
+            for a in spec.payments:
+                target = rows[a.source_index].targets[a.hazard_slot]
+                add(TransitionLumpSpec((a,)), _Part(i, kind, a.source_index, target))
+            continue
         for state in range(len(states)) if i in split else (None,):
             part = spec if state is None else _partition(spec, state)
             if state is None or _attachments(part):
-                parts.append(part)
-                labels.append(_Part(i, kind, state))
-
-    def of(i: int) -> list[int]:
-        return [p for p, label in enumerate(labels) if label.component == i]
+                add(part, _Part(i, kind, state))
 
     views: list[PreparedCashflowView] = []
     for request, measure in zip(requests, measures, strict=True):
         chosen = selected(measure)
         group = measure.group_by
         keys: tuple[str, ...]
-        if group == "component":
-            order = sorted(set(chosen))
-            keys = tuple(names[i] for i in order)
-            sources = tuple(_sum(of(i)) for i in order)
-        elif measure.components is None and not explicit:
-            if group is None:
-                keys, sources = (request.name,), (TotalSource(),)
-            elif group == "state":
-                keys = states
-                sources = tuple(StateSource(s) for s in range(len(states)))
-            else:
-                keys = KINDS
-                sources = tuple(KindSource(k) for k in range(len(KINDS)))
+        joint: tuple[tuple[str, ...], ...] = ()
+        aggregate = (
+            not explicit
+            and measure.components is None
+            and not (measure.states or measure.kinds or measure.targets)
+        )
+        members = [
+            (p, x)
+            for p, x in enumerate(labels)
+            if x.component in chosen and matches(measure, x)
+        ]
+        if aggregate and group is None:
+            keys, sources = (request.name,), (TotalSource(),)
+        elif aggregate and group == "state":
+            keys = states
+            sources = tuple(StateSource(s) for s in range(len(states)))
+        elif aggregate and group == "kind":
+            keys = KINDS
+            sources = tuple(KindSource(k) for k in range(len(KINDS)))
         elif group is None:
             keys = (request.name,)
-            sources = (_sum([p for i in chosen for p in of(i)]),)
+            sources = (
+                _sum([p for i in chosen for p, x in members if x.component == i]),
+            )
         else:
-            members = [(p, labels[p]) for i in sorted(set(chosen)) for p in of(i)]
-            if group == "kind":
-                keys = KINDS
-                groups = [[p for p, x in members if x.kind == k] for k in range(4)]
+            axes = group if isinstance(group, tuple) else (group,)
+            domains = {
+                "component": tuple(names[i] for i in sorted(chosen)),
+                "state": states,
+                "target": states,
+                "kind": KINDS,
+            }
+            coordinates = tuple(product(*(domains[a] for a in axes)))
+            if isinstance(group, tuple):
+                joint = coordinates
+                keys = tuple(map(str, range(len(joint))))
             else:
-                keys = states
-                groups = [
-                    [p for p, x in members if x.state == s] for s in range(len(states))
-                ]
-            sources = tuple(ComponentSumSource(tuple(g)) for g in groups)
+                keys = domains[group]
+            buckets: dict[tuple[str, ...], list[int]] = {c: [] for c in coordinates}
+            for p, x in members:
+                values = {
+                    "component": names[x.component],
+                    "kind": KINDS[x.kind],
+                }
+                if x.state is not None:
+                    values["state"] = states[x.state]
+                if x.target is not None:
+                    values["target"] = states[x.target]
+                buckets[tuple(values[a] for a in axes)].append(p)
+            sources = tuple(
+                _sum(g) if group == "component" else ComponentSumSource(tuple(g))
+                for g in buckets.values()
+            )
         views.append(
             PreparedCashflowView(
                 name=request.name,
@@ -932,6 +1036,7 @@ def _bind_payments(
                 sources=sources,
                 leaf_names=keys,
                 output="single" if group is None else "mapping",
+                joint_keys=joint,
             )
         )
     return tuple(parts), views
@@ -954,11 +1059,26 @@ def _bind_measures(
     units: dict[str, CashflowComponent] = {}
     for request in requests:
         measure = request.measure
+        assert isinstance(measure, (CountMeasure, ExposureMeasure))
+        if measure.duration_weighted and (
+            plan.config.width < plan.config.n_steps
+            or plan.config.payment_limit is not None
+        ):
+            raise ValueError(
+                "Duration-weighted measures require an uncompressed grid "
+                "and no payment duration limit."
+            )
+        core = _duration if measure.duration_weighted else _unit
         if isinstance(measure, CountMeasure):
-            key, unit = measure.edge, TransitionLump({measure.edge: _unit})
+            key, unit = (
+                (measure.edge, measure.duration_weighted),
+                TransitionLump({measure.edge: core}),
+            )
         else:
-            assert isinstance(measure, ExposureMeasure)
-            key, unit = measure.state, StateRate({measure.state: _unit})
+            key, unit = (
+                (measure.state, measure.duration_weighted),
+                StateRate({measure.state: core}),
+            )
         if key not in keys:
             keys[key] = len(units)
             units[request.name] = unit
@@ -993,11 +1113,15 @@ def _bind_occupancy(
 ) -> SolverPlan:
     """Bind one or more snapshot schedules on a common base interval."""
     steps = plan.config.n_steps
-    intervals: dict[tuple[str, ...], int] = {}
-    minimums: dict[tuple[str, ...], int] = {}
+    snapshots: list[OccupancySnapshot] = []
     for request in query.occupancy:
         path = () if query.single else (request.name,)
-        minimum = cast(OccupancyMeasure, request.measure).minimum_steps
+        measure = cast(OccupancyMeasure, request.measure)
+        minimum = measure.minimum_steps
+        if plan.config.width < steps and measure.duration_weighted:
+            raise ValueError(
+                "Duration-weighted occupancy requires an uncompressed duration grid."
+            )
         if type(minimum) is not int or minimum < 0:
             raise ValueError("minimum_steps must be a nonnegative integer.")
         if plan.config.width < steps and minimum >= plan.config.width:
@@ -1011,20 +1135,22 @@ def _bind_occupancy(
             every = _validate_positive_integer("every", every)
             if steps % every:
                 raise ValueError("every must divide the step count.")
-        intervals[path] = every
-        minimums[path] = minimum
-    if query.single and intervals[()] == plan.record_every:
+        snapshots.append(
+            OccupancySnapshot(path, minimum, every, measure.duration_weighted)
+        )
+    if (
+        query.single
+        and snapshots[0].stride == plan.record_every
+        and not snapshots[0].duration_weighted
+    ):
         # One schedule on the recording grid keeps the plain reductions.
-        if minimums[()] == 0:
+        if snapshots[0].minimum == 0:
             return plan
-        reducer = DurationOccupancy(minimums[()], steps_per_unit)
+        reducer = DurationOccupancy(snapshots[0].minimum, steps_per_unit)
         return plan._replace(probability=reducer, output=DurationOccupancy)
-    base = math.gcd(*intervals.values())
+    base = math.gcd(*(r.stride for r in snapshots))
     occupancy = OccupancySet(
-        tuple(
-            OccupancySnapshot(path, minimums[path], every // base)
-            for path, every in intervals.items()
-        ),
+        tuple(r._replace(stride=r.stride // base) for r in snapshots),
         steps_per_unit,
     )
     return plan._replace(record_every=base, probability=occupancy, output=OccupancySet)
@@ -1050,9 +1176,13 @@ def _bind_parts(
         )
     for request in query.occupancy:
         measure = cast(OccupancyMeasure, request.measure)
-        if measure.minimum_steps or cast(Snapshot, request.evaluation).every:
+        if (
+            measure.duration_weighted
+            or measure.minimum_steps
+            or cast(Snapshot, request.evaluation).every
+        ):
             raise ValueError(
-                "Occupancy parts take neither a minimum duration nor a schedule."
+                "Occupancy parts cannot take a minimum duration, weight or schedule."
             )
     bound = tuple(((name,) if name else (), part) for name, part in layout)
     if output is Full and plan.config.probability_limit is None:
@@ -1122,6 +1252,7 @@ def bind_outputs(
         plan.components,
         declaration.names if declaration is not None else (),
         states,
+        plan.rows,
         payments,
         explicit=bool(measures),
     )
@@ -1142,7 +1273,10 @@ def bind_outputs(
                 raise ValueError(
                     "every requires an interval and must divide the step count."
                 )
-        views[i] = view._replace(every=None if every == plan.record_every else every)
+        views[i] = view._replace(
+            every=None if every == plan.record_every else every,
+            cumulative=cast(Interval, evaluation).cumulative,
+        )
     return plan._replace(
         has_cashflows=query.cashflows or bool(query.flows),
         components=components,

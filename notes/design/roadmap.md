@@ -1,10 +1,11 @@
 # Jact development roadmap
 
-**16 December 2026 · Reviewed through `eecccb8` on `perf/gpu-solver-throughput`**
+**17 December 2026 · Reviewed through `d9746d8` on `perf/gpu-solver-throughput`**
 
 **Phase 3 is active.** The runtime track (A1–A5) is complete. The
 [correctness checks](#compiler-correctness) passed. The first [combined placement comparison](#general-placement-and-optimization)
-passed on CUDA. Keep automatic selection unchanged and continue Q4 and Q6.
+passed on CUDA. Q4, B2 and B3 are implemented in the experimental interface. Keep automatic
+selection unchanged and continue B4 and Q6.
 
 Two detailed plans continue this roadmap: the [compiler implementation
 plan](jact_compiler_implementation_plan.md) (milestones M0–M7) and the
@@ -19,12 +20,12 @@ from model families. [Next steps](#next-steps) fixes the combined order.
 | --- | --- |
 | 1. Complete the Triton implementation | Closed with limitations |
 | 2. Pointwise mathematical formulations | Implemented and validated in `jact.experimental`. Opt-in, with a residual ordinary-JAX interpolation slowdown (step 7). |
-| 3. Jact compiler | Runtime complete for A1–A5. Compiler analysis is in place and B2–B6 are partially implemented. |
+| 3. Jact compiler | Runtime complete for A1–A5. Compiler analysis is in place and B2–B3 are implemented. B4–B6 are partially implemented. |
 
 | Phase 3 milestone | Current scope | Remaining work |
 | --- | --- | --- |
-| C1–C6, M1 | Graph analysis separated from placement (B1). Opt-in preparation inside solves, floating-point policy, nested dependency analysis and duration regions (B2–B5). | Extend callback coverage, rewrites, nested programs and evaluation domains. |
-| C7, Q1–Q2 | Public experimental queries and built-in legacy outputs share one query IR. | Result composition (Q4) and a supported route for custom reducers before retirement (Q7). |
+| C1–C6, M1 | Graph analysis separated from placement (B1). Opt-in preparation inside solves, floating-point policy, nested dependency analysis and duration regions (B2–B5). | Extend nested programs and evaluation domains. |
+| C7, Q1–Q2, Q4 | Queries and built-in legacy outputs share one IR. Aligned arithmetic and policy reductions are available. | A supported route for custom reducers before retirement (Q7). |
 | C8 | Derived-field pruning, output byte checks and scratch bounds. | Further state pruning and query-driven optimization (Q6). |
 | C9, M3 | Duration region tables and optional tuning across three whole-plan candidates (B6). | Validate per-expression costs inside full solves before widening dispatch. |
 | C10, M4, Q5 | Compiled queries, fixed-size batch reuse and bounded aggregate streaming. | Defer caching prepared values until a workload justifies it. |
@@ -268,7 +269,9 @@ duration events.
 **Progress.** Public in `jact.experimental` ([spec](../../docs/api_spec.md#queries),
 [tests](../../tests/test_public_queries.py)), with occupancy, payment,
 count and exposure equivalence to legacy outputs as regressions, JAX and
-Pallas. Aligned ratios of ungrouped flows are available on individual results and portfolio sums.
+Pallas. Aligned arithmetic and ratios on occupancy or ungrouped
+flows are available on individual results and portfolio sums. Duration
+weights require an uncompressed grid.
 
 ### 3.3 Query-driven numerical planning (C8)
 
@@ -357,13 +360,13 @@ bind `compile_rates` by hand as comparators.
 | Principle | In place | Missing |
 | --- | --- | --- |
 | Computation graphs | Several callbacks traced into one Jaxpr; every value annotated with dependency class, parameters, shape, dtype, depth, operation count, consumers and sampling contexts ([`_analysis.py`](../../src/jact/_analysis.py)) | Measured rather than structural cost |
-| Dependency classes | All eight classes of time, duration and policy annotated, with parameter leaves | Individual policy input leaves; only P, PT and D can be prepared, not global, T, TD, PD or PTD |
+| Dependency classes | All eight classes of time, duration and policy annotated, with parameter leaves | Individual policy input leaves; placement for global, TD, PD and PTD beyond the private evaluator |
 | Subexpression extraction | Explicit slice boundaries and local vector cuts on JAX | Multi-output cuts and non-scalar operands in persistent kernels |
 | Algebraic rewrites | [`_rewrite.py`](../../src/jact/_rewrite.py) under an explicit `FloatPolicy`: interning, exact constant folding, grouping of sums and products by dependency class when reassociation is permitted | Factorization, broadcast and reduction simplification, exponential and product rewrites with their overflow preconditions |
 | Nested programs | Dependencies through nested calls (each output reads only what its body reads) and pure conditionals, with call boundaries kept; ordinary jit bodies can be opened individually for local JAX evaluation | Loops and scans (opaque), arbitrary PyTree values and automatic selection of nested cuts |
-| Model-wide sharing | A model's pointwise intensities, midpoint payments and the pointwise derived fields they read, in one graph inside the solve (`prepare=True`) | Events and weights |
+| Model-wide sharing | Eligible pointwise intensities, payments, derived fields, event dates, targets and weights in one graph inside the solve (`prepare=True`) | Array-aware callbacks remain outside the graph |
 | Evaluation domains | Values that read duration only through comparisons are evaluated once per region in prepared JAX and Pallas solves; detection also covers time | Time regions, thresholds that depend on the policy |
-| Sampling awareness | Midpoint grid, exact points, arrivals, chained transfers; `SolverPlan.contexts()` records every context of a plan, including event clocks, duration targets and weights | Preparation for left-endpoint event clocks, duration targets and weights |
+| Sampling awareness | Midpoint grid, exact points, arrivals, chained transfers; `SolverPlan.contexts()` records every context of a plan, including event clocks, duration targets and weights | Further placement decisions by context |
 | Analysis and execution | Analysis emits candidates and decides nothing; `_physical.place` holds the baseline heuristic | Decisions from measured costs (B6) |
 | Validation | Workloads, [structure tests](../../tests/test_compiler_structure.py) and [single-cut comparisons](../measurements/compiler/README.md) | Multi-cut choices in the solve |
 
@@ -406,15 +409,51 @@ stacked scalars. Q4 adds `QueryResult.ratio(..., zero=...)` on aligned
 ungrouped flows, including `portfolio.sums` after streaming. Q6 shares
 one JAX snapshot history per duration minimum across schedules.
 
-**Resume here.** The full CPU run passed (685 passed, 174 skipped) before
-the final query edits. Four focused query tests, Pyright and Ruff passed
-afterward. Logical sharding passed and the schema digest
-starts with `a0ddc067`. Rerun the full CPU and CUDA regression commands
-below on the final checkpoint, including float64. Continue Q4 with
-coordinate-aware composition and duration-weighted occupancy, and Q6
-with measurements of shared histories. Remaining compiler work includes
-events, weights, reduction simplification and guarded arithmetic rewrites.
-Recheck placement on larger portfolios before any dispatch change.
+**17 December checkpoint.** The regressions at `d9746d8` passed on CPU
+(687), CUDA (184) and float64 CUDA (66). The [Q4 valuation](../../tests/test_public_queries.py)
+now checks annual income, incidence, conditional duration and portfolio PV.
+`QueryResult` carries static recording grids and labels through JIT and
+streaming, with aligned arithmetic and explicit zero handling. On JAX and
+Pallas, `Occupancy(weight="duration")` uses retained cell durations and
+exact initial points. Binding rejects a compressed grid. JAX shares a
+history across schedules only when the minimum and weight agree.
+[Measurements](../measurements/queries/README.md#shared-snapshot-histories)
+showed identical forward scratch and 47.45 MB less gradient scratch for
+coprime schedules at 8,192 policies. The largest slowdown was 2.0%.
+The updated tests passed on CPU (691), CUDA (186 plus the annual
+valuation run separately) and float64 CUDA (66). Logical sharding and
+the 864 legacy schemas passed. At [8,192 policies](../measurements/compiler/README.md#placement-at-8192-policies),
+all eight selections were within 0.6% of the best held-out median.
+The compiler also cancels redundant reductions over nonempty broadcast
+axes for integer and Boolean inputs, retaining sums and products unless
+each reduced axis is a singleton.
+
+**Q4 and B2.** The [query API](../../docs/api_spec.md#queries) now
+includes cumulative flows, duration-weighted exposure and transition
+counts, payment filters and joint groups, aligned arithmetic, policy
+reductions and host records. The [annual valuation](../../tests/test_public_queries.py)
+and [streamed joint payments](../../tests/test_pointwise_compiler.py)
+cover the two milestones together. Preparation includes eligible
+pointwise dates, targets, event payments and weights. Time lookups use
+separate left and midpoint samples, including on forced Pallas.
+
+The [B2 comparison](../measurements/pointwise/README.md#preparation-after-adding-events-and-weights)
+retained identical scratch and overlapping timing ranges across 18
+comparisons. The CPU suite passed 697 tests, the main CUDA suite passed
+194 and the float64 CUDA suite passed 66. The streamed joint payment
+regression was also run separately on both engines. All 864 legacy
+schemas retained their digest.
+
+B3 passed the full CPU run (704 passed, 178 skipped), the main CUDA
+run (198 passed, six skipped) and the float64 CUDA run (66 passed).
+Additional precision boundary checks passed on CPU and CUDA. The
+[bounded products comparison](../measurements/compiler/README.md#bounded-products)
+removed two multiplications and one exponential per scalar evaluation.
+The prepared timing ranges overlapped on both engines.
+
+**Resume here.** Continue B4 with nested programs and non-scalar
+intermediates and Q6 with query-driven storage and accumulation.
+Keep whole-plan tuning and automatic dispatch unchanged.
 
 **Decision.** Queries replace the old-style output requests: built-in
 `probability` reducers and `cashflow_views`. The legacy surfaces keep
@@ -653,14 +692,19 @@ B2. **One graph per model in the solve path (§6.2).** Trace all pointwise
     prepared bytes and scratch equal the hand-wired binding; times matched
     within noise on JAX and forced Pallas (paired limited JAX: 38.43 against
     38.50 ms); new tables reuse the executable; ordinary and legacy solves are
-    unchanged. It stays opt-in until B3 sets the floating-point policy and
+    unchanged. Preparation stays opt-in until
     B6 decides from measured costs. Pointwise derived fields are now traced
     inline, so the income protection model is prepared without hand wiring:
     at 8,192 policies prepared JAX took 84.06 ms against 108.19 ms ordinary,
     and with its interpolation prepared it now runs on forced Pallas in
     15.70 ms ([measurements](../measurements/pointwise/README.md#derived-fields-in-the-prepared-graph)).
-    Not yet in the graph: grouped and `exits` intensities, events and
-    weights.
+    Grouped and `exits` intensities keep their original slots. Scheduled
+    and duration events, `Scaled` weights and query or view weights now
+    participate in the same graph. The plan supplies the sampling contexts.
+    `explain_query` reports the selected query's storage and preparation.
+    The [event tests](../../tests/test_pointwise_compiler.py) check
+    gradients, exact point clocks, time-only lookups without policy
+    inputs, duration cutoffs and table updates at a fixed shape.
 
 B3. **Numerical policy and general rewrites (§6.3).** An explicit
     floating-point policy that every rewrite respects, including the
@@ -669,7 +713,7 @@ B3. **Numerical policy and general rewrites (§6.3).** An explicit
     operations, factorization, simplification, and exponential or product
     rewrites wherever their preconditions hold.
 
-    **Progress.** Policy and first rules done.
+    **Implemented for scalar graphs.**
     [`_rewrite.py`](../../src/jact/_rewrite.py) defines `FloatPolicy`:
     exact rules always apply (interning only with equal primitives,
     operands, typed constants and parameters; constant folding of
@@ -678,14 +722,14 @@ B3. **Numerical policy and general rewrites (§6.3).** An explicit
     strict; automatic preparation (`prepare=True`, itself opt-in) permits
     reassociation by dependency class by default, as the measured grouping
     of tree ensembles did, and `reassociate=False` keeps the written order.
-    Grouping now covers any associative chain (sums and products). On the 48
-    workload variants decisions, prepared bytes and values are unchanged.
-    Structure tests cover strict order, grouping of both operations,
-    folding with NaN and infinity, interning and gradients through
-    extracted programs. Remaining: factorization, broadcast and reduction
-    simplification, and exponential and product rewrites with explicit
-    overflow preconditions; parameter-only (global) expressions are folded
-    only when they read no inputs at all.
+    Grouping covers sums and products. Static bounds also allow shared
+    factors to move outside non-cancelling sums and differences, and
+    products of exponentials to share one exponential. Unknown ranges
+    retain the original products. Strict rules eliminate dead expressions,
+    compose broadcasts, resolve stacked scalar indexing and remove
+    redundant squeezes and eligible integer and Boolean reductions.
+    Parameter-only scalar calculations can run once per solve on either
+    engine and remain differentiable on JAX. See the [product checks](../measurements/compiler/README.md#bounded-products).
 
 B4. **Nested programs and non-scalar values (§6.4).**
 
@@ -789,7 +833,7 @@ fit on the root filesystem. Only regenerating the XGBoost fixture needs
 
 ```bash
 # python3.12 -m venv --without-pip /dev/shm/jact
-# TMPDIR=/dev/shm python3.12 -m pip --python /dev/shm/jact install --no-cache-dir -r .github/cuda/0.7.2.txt typing_extensions
+# TMPDIR=/dev/shm python3.12 -m pip --python /dev/shm/jact install --no-cache-dir -r .github/cuda/0.7.2.txt typing_extensions pytest-xdist
 export PATH=/dev/shm/jact/bin:$PATH PYTHONPATH=src JAX_PLATFORMS=cuda,cpu
 export XLA_PYTHON_CLIENT_PREALLOCATE=false JAX_ENABLE_X64=0
 out=notes/measurements/queries

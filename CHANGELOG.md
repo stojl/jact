@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Prepare shared scalar calculations once per solve. Pointwise preparation
+  can factor bounded products and combine bounded exponentials. Set
+  `reassociate=False` to keep the written arithmetic.
+
+- Extend opt-in pointwise preparation to event dates, duration targets,
+  event payments and weights on JAX and Pallas. Inspect query preparation
+  with `PointwiseSolver.explain_query`.
+- Add cumulative flows, joint payment groups, payment filters and duration
+  weights for occupancy, exposure and transition counts. Experimental
+  results support policy reductions and iteration over host records.
+  Use `QueryResult.coordinates`, `combine` and `ratio` to inspect recording
+  grids and compose aligned results, including streamed portfolio sums.
+  Duration weights require an uncompressed probability grid.
 - Add experimental pointwise functions. `jact.experimental.pointwise` marks
   an intensity, payment, derived field, weight or event clock written for
   one policy at scalar time and duration. Jact maps it over only the policy
