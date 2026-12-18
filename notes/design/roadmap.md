@@ -571,6 +571,19 @@ warp rule based on spills (about 400 bytes) on more workloads, or add warps
 as a tuned candidate. Then take the dispatch decision. The deferred Q7 deprecation is open. Keep whole-plan tuning and automatic dispatch
 unchanged.
 
+**18 December — M5 [CPU policy blocks](../measurements/cpu_blocks/README.md).**
+At 8,192 float32 policies, solving blocks of 2,048 inside one JAX call
+cut the prepared disability median from 4.39 to 3.99 s and fitted trees
+from 4.59 to 4.14 s. Both used about a quarter of the full scratch.
+The same width slowed nine-state care from 203 to 462 ms and marginal
+occupancy from 19.66 to 20.41 ms. Keep blocking experimental.
+
+**Next CPU experiment.** Repeat the full and 2,048-policy cases with
+fixed CPU affinity at 1, 2, 4 and 8 available cores. Include preparation
+on and off for disability and trees, and shared and inline care fields.
+Keep the same outputs and precision. Compare scratch and throughput before
+considering a CPU rule or native code.
+
 **Decision.** Queries replace the old-style output requests: built-in
 `probability` reducers and `cashflow_views`. The legacy surfaces keep
 working through adapters until the replacement meets its gates, and are
@@ -930,7 +943,7 @@ this GPU it was at most 3.1× faster and often slower. The static register
 estimate did not predict the crossover across axes. Still open: profiler
 counters, warps, tree ensembles and interacting combinations.
 
-Deferred: CPU planning (M5), Mosaic and multi-GPU (M6),
+Deferred: native CPU code (M5), Mosaic and multi-GPU (M6),
 new query algorithms (M7); a prepared-value cache keyed on parameter
 identity; promoting `jact.experimental` names to the stable surface (a
 release decision); and a model calibrated to real product data (no data
@@ -948,8 +961,8 @@ has a real product's structure with illustrative parameters).
   the fitting benchmark's three updates took 28.25 ms for the hybrid and
   29.30 ms for JAX, so native derivative kernels are not yet justified.
 - **CPU.** Sharing fields cut the nine-state CPU combined median from
-  1,054 to 459 ms. Compare cache-sized policy blocks on more models before
-  considering a native CPU backend.
+  1,054 to 459 ms. The [first block comparison](../measurements/cpu_blocks/README.md)
+  found gains on two prepared workloads. CPU scaling remains open.
 - **Mosaic GPU.** Start only after Phase 3 stabilizes the numerical IR.
   Compare against the frozen Triton baseline.
 
