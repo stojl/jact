@@ -105,3 +105,10 @@ def masked_store(ref, index, value, *, mask):
         pallas_api()[0].store(ref, index, value, mask=mask)
     else:
         store(ref.at[index], value, mask=mask)
+
+
+def barrier():
+    """Order the lanes of one program between steps (``__syncthreads``)."""
+    from jax.experimental.pallas import triton
+
+    triton.debug_barrier()

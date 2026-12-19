@@ -10,6 +10,7 @@ import jax.numpy as jnp
 
 from . import _gpu_callbacks as callbacks
 from . import _gpu_compat as compat
+from . import _projection
 from ._callback_trace import trace_callbacks
 from ._cashflow_ir import (
     StateRateSpec,
@@ -49,6 +50,9 @@ from .solver import (
     _survive_marginal,
     _transfer_factor,
 )
+
+# Grid payment tasks from which each step evaluates their rates by chunks.
+CHUNKED_TASKS = 16
 
 
 def _where(condition, yes, no):
@@ -121,7 +125,18 @@ def solve(
     automatic=False,
     record_logs=False,
     devices=(),
+    reassociate=False,
+    diagnostics=None,
+    chunk_payments=None,
 ) -> tuple[_SolverResult, Layout]:
+    """Run the persistent kernel stages.
+
+    ``reassociate`` permits summing eligible grid payments over steps before
+    applying their rates (``_projection``). ``diagnostics`` receives the
+    chosen ``Projection``. ``chunk_payments`` evaluates grid payment rates
+    one chunk of lanes at a time inside each step; ``None`` chooses it from
+    the number of grid payment tasks. All three are private benchmark hooks.
+    """
     sampling = SamplingPlan.build(
         inputs.duration_mid,
         inputs.duration_left,
@@ -193,6 +208,54 @@ def solve(
         if kind >= _KIND_SCHEDULED_EVENT
         for task, _ in terms
     }
+    projection = None
+    if reassociate and tasks and not devices:
+        projection = _projection.plan(
+            program,
+            kinds,
+            tasks,
+            components,
+            weight_start,
+            plan.views,
+            moving,
+            frozenset(event_kinds),
+            labels,
+        )
+        if diagnostics is not None:
+            diagnostics.append(projection)
+        if not projection.tasks:
+            projection = None
+    projected = projection.tasks if projection else frozenset()
+    exposure_states = projection.states if projection else ()
+    # Grid payment weights staged per (state, edge), so that rates can be
+    # evaluated over a few lanes at a time instead of the whole width.
+    grid_tasks = [
+        task
+        for task, (s, _, _) in tasks.items()
+        if s in moving and task not in event_kinds and task not in projected
+    ]
+    if chunk_payments is None:
+        # Measured on the RTX A4000: from 16 tasks the full-width rates
+        # dominate compilation and spill; below 8 staging costs more.
+        chunk_payments = len(grid_tasks) >= CHUNKED_TASKS
+    staged = {}
+    for task in grid_tasks if chunk_payments else ():
+        s, edge, _ = tasks[task]
+        staged.setdefault((s, edge), len(staged))
+    chunked = {
+        task: (staged[tasks[task][0], tasks[task][1]], tasks[task][2])
+        for task in grid_tasks
+        if chunk_payments
+    }
+    # Exposure rows: one per state indexed by duration cell (every cell and
+    # the tail if any), then one per exact initial point indexed by step.
+    exposure_size = cells + int(compressed)
+    series_rows = {}
+    if projection is not None:
+        series_rows = {
+            s: len(exposure_states) + q
+            for q, s in enumerate(s for s in exposure_states if s in points)
+        }
     events = _event_operands(plan, inputs, points) if event_kinds else {}
     whole = shared_leaf_mask(inputs.covariates, plan.fields.shared)
     fields, constants, points, events = compat.forward(
@@ -205,6 +268,7 @@ def solve(
     )
 
     def kernel(
+        exposure_in,
         fields,
         constants,
         tables,
@@ -214,6 +278,8 @@ def solve(
         left_grid,
         event_refs,
         previous,
+        exposure,
+        staging,
         out,
         streams,
         checkpoint,
@@ -222,6 +288,7 @@ def solve(
         start,
         end,
         width,
+        chunk,
     ):
         p = pl.program_id(0)
         evaluate = callbacks.bind(program, p, fields, constants, whole)
@@ -247,18 +314,45 @@ def solve(
             else jax.tree.map(initialize, layout)
         )
 
-        def step(local, carry):
-            i = local + start
-            cohorts, totals, logs, amounts = carry
+        def aggregate(event, values, contributions, scaled=True):
+            weights = values[weight_start:]
+            by_state = (zero,) * len(rows)
+            by_kind = (zero,) * 4
+            by_component = []
+            for kind, terms in components:
+                subtotal = zero
+                if (kind >= _KIND_SCHEDULED_EVENT) == event:
+                    for task, w in terms:
+                        if task not in contributions:
+                            continue
+                        subtotal, by_state, by_kind = _add_cashflow_contribution(
+                            subtotal,
+                            by_state,
+                            by_kind,
+                            state_index=tasks[task][0],
+                            kind=kind,
+                            contribution=contributions[task] * weights[w],
+                        )
+                by_component.append(subtotal)
+            return tuple(
+                tuple(
+                    _source_value(source, tuple(by_component), by_state, by_kind)
+                    * (weight if scaled else 1)
+                    for source in view.sources
+                )
+                for view, weight in zip(plan.views, weights[-len(plan.views) :])
+            )
+
+        def clock(i):
             t = jax.lax.div(i, record) * (record * dt) + jax.lax.rem(i, record) * dt
             # A weak float64 clock lets Triton choose float32 intrinsics.
             # Match the strong scalar used to trace the callback.
-            t = jnp.asarray(t, dtype=inputs.dtype)
+            return jnp.asarray(t, dtype=inputs.dtype)
+
+        def samplers(i, t):
+            # Sample at step ``i`` with left clock ``t``. The exposure
+            # projection also calls these after the loop.
             tm = sampling.intensity.context.clock(t, dt)
-            # Gather the reference linspace midpoints, including at jumps.
-            # Slots for future arrivals have zero mass and a valid duration.
-            age = ((i - slot) & (width - 1)) if compressed else i - slot
-            grid_index = jnp.minimum(age, cells) if compressed else jnp.maximum(age, 0)
 
             def sample(t, d, index=0, point=False, fixed=None, left=False):
                 counts = {}  # Threshold counts per shared threshold array.
@@ -332,6 +426,30 @@ def solve(
                     for at_limit, value in zip(cutoff, values)
                 )
 
+            def point_values(s, d):
+                values = point_sample(tm, d, sampling.intensity.point(s), hazard_cut)
+                if split:
+                    payments = point_sample(
+                        tm, d, sampling.payment.point(s), payment_cut
+                    )
+                    values = values[:n_hazards] + payments[n_hazards:]
+                return values
+
+            return sample, at_grid, point_sample, point_values, left_cut
+
+        def step(local, carry):
+            i = local + start
+            cohorts, totals, logs, amounts, entries = carry
+            entries = dict(entries)
+            t = clock(i)
+            tm = sampling.intensity.context.clock(t, dt)
+            # Gather the reference linspace midpoints, including at jumps.
+            # Slots for future arrivals have zero mass and a valid duration.
+            age = ((i - slot) & (width - 1)) if compressed else i - slot
+            grid_index = jnp.minimum(age, cells) if compressed else jnp.maximum(age, 0)
+
+            sample, at_grid, point_sample, point_values, left_cut = samplers(i, t)
+
             grid_values = jax.vmap(at_grid)(grid_index) if moving else ()
             first = at_grid(0)
             raw = [zero] * len(rows)
@@ -368,15 +486,7 @@ def solve(
                         survivors[s] = _survive_density(mass, total)
                 if s in seeds:
                     initial_mass, duration = seeds[s]
-                    d = duration + tm
-                    values = point_sample(
-                        tm, d, sampling.intensity.point(s), hazard_cut
-                    )
-                    if split:
-                        payments = point_sample(
-                            tm, d, sampling.payment.point(s), payment_cut
-                        )
-                        values = values[:n_hazards] + payments[n_hazards:]
+                    values = point_values(s, duration + tm)
                     h, total, factor = hazards(row, values)
                     point = initial_mass * jnp.exp(logs[s])
                     for (target, _), rate in zip(row, h):
@@ -414,6 +524,71 @@ def solve(
                     else sample(tm, grid[grid.shape[0] - 2], fixed=0)
                 )
                 exit_values = sample(tm, grid[grid.shape[0] - 1], fixed=1)
+                if projection is not None:
+                    # One exposure row per state, indexed by duration cell.
+                    # The previous step wrote these slots from other lanes.
+                    scale = dt * first[len(first) - len(plan.views)]
+                    index = jnp.clip(age, 0, exposure_size - 1)
+                    valid = (age >= 0) & (age < exposure_size)
+                    compat.barrier()
+                    for r, s in enumerate(exposure_states):
+                        mass, _, _, total, _ = density_flows[s]
+                        row = exposure[p, r, index]
+                        compat.masked_store(
+                            exposure,
+                            (p, r, index),
+                            row + scale * (mass * jnp.exp(-0.5 * total)),
+                            mask=valid,
+                        )
+                        # Surviving arrivals earn half a step at entry.
+                        entries[s] += 0.5 * scale * arrivals[s]
+                    for s, r in series_rows.items():
+                        total = point_flows[s][3]
+                        mid = seeds[s][0] * jnp.exp(logs[s] - 0.5 * total)
+                        exposure[p, r, i] = scale * mid
+                chunk_values = {}
+                if chunked:
+                    # Each lane writes its own weight, then reads other lanes'.
+                    compat.barrier()
+                    for (s, edge), r in staged.items():
+                        mass, _, rates, total, factor = density_flows[s]
+                        staging[p, r, slot] = (
+                            dt * (mass * jnp.exp(-0.5 * total))
+                            if edge is None
+                            else mass * (rates[edge] * factor)
+                        )
+                    compat.barrier()
+                    span = min(chunk, width)
+                    lanes = jnp.arange(span, dtype=jnp.asarray(i).dtype)
+                    # Without a ring, slots above the step hold no mass yet.
+                    count = (
+                        width // span
+                        if compressed
+                        else jnp.minimum(i // span + 1, width // span)
+                    )
+
+                    def accumulate(c, totals):
+                        j = c * span + lanes
+                        cell = ((i - j) & (width - 1)) if compressed else i - j
+                        cell = (
+                            jnp.minimum(cell, cells)
+                            if compressed
+                            else jnp.maximum(cell, 0)
+                        )
+                        values = jax.vmap(at_grid)(cell)
+                        weights = {r: staging[p, r, j] for r in staged.values()}
+                        return {
+                            task: totals[task] + weights[r] * values[k]
+                            for task, (r, k) in chunked.items()
+                        }
+
+                    totals = jax.lax.fori_loop(
+                        0,
+                        count,
+                        accumulate,
+                        {task: jnp.zeros(span, inputs.dtype) for task in chunked},
+                    )
+                    chunk_values = {task: jnp.sum(v) for task, v in totals.items()}
                 for task, (s, edge, k) in tasks.items():
                     value = zero
                     if event_kinds.get(task) == _KIND_SCHEDULED_EVENT:
@@ -445,7 +620,9 @@ def solve(
                             value * sample(t, context.clamp(target))[k]
                         )
                         continue
-                    if s in density_flows:
+                    if task in chunk_values:
+                        value = chunk_values[task]
+                    elif s in density_flows and task not in projected:
                         mass, values, rates, total, factor = density_flows[s]
                         if edge is None:
                             value = dt * jnp.sum(
@@ -453,14 +630,14 @@ def solve(
                             )
                         else:
                             value = jnp.sum(mass * rates[edge] * factor * values[k])
-                    if s in point_flows:
+                    if s in point_flows and task not in projected:
                         point, values, rates, total, factor = point_flows[s]
                         if edge is None:
                             mid = seeds[s][0] * jnp.exp(logs[s] - 0.5 * total)
                             value += dt * mid * values[k]
                         else:
                             value += point * rates[edge] * factor * values[k]
-                    if s in inflow_flows:
+                    if s in inflow_flows and task not in projected:
                         rates, factor = inflow_flows[s]
                         if edge is None:
                             value += 0.5 * dt * arrivals[s] * entry[k]
@@ -470,42 +647,12 @@ def solve(
                             )
                     contributions[task] = value
             if plan.views:
-
-                def aggregate(event, values):
-                    weights = values[weight_start:]
-                    by_state = (zero,) * len(rows)
-                    by_kind = (zero,) * 4
-                    by_component = []
-                    for kind, terms in components:
-                        subtotal = zero
-                        if (kind >= _KIND_SCHEDULED_EVENT) == event:
-                            for task, w in terms:
-                                subtotal, by_state, by_kind = (
-                                    _add_cashflow_contribution(
-                                        subtotal,
-                                        by_state,
-                                        by_kind,
-                                        state_index=tasks[task][0],
-                                        kind=kind,
-                                        contribution=contributions[task] * weights[w],
-                                    )
-                                )
-                        by_component.append(subtotal)
-                    return tuple(
-                        tuple(
-                            _source_value(
-                                source, tuple(by_component), by_state, by_kind
-                            )
-                            * weight
-                            for source in view.sources
-                        )
-                        for view, weight in zip(plan.views, weights[-len(plan.views) :])
-                    )
-
-                step_values = aggregate(False, first)
+                step_values = aggregate(False, first, contributions)
                 if event_kinds:
                     step_values = jax.tree.map(
-                        jnp.add, step_values, aggregate(True, left_values)
+                        jnp.add,
+                        step_values,
+                        aggregate(True, left_values, contributions),
                     )
                 amounts = jax.tree.map(jnp.add, amounts, step_values)
 
@@ -645,11 +792,73 @@ def solve(
                                 else zero
                             )
 
-            return survivors, remaining, next_logs, amounts
+            return survivors, remaining, next_logs, amounts, entries
 
         final = jax.lax.fori_loop(0, end - start, step, init)
+        amounts = final[3]
+        if projection is not None and end == steps:
+            compat.barrier()
+            # Rates and component weights read neither the clock nor the
+            # step. Exact points read their own clock. Emit each program
+            # once and contract one chunk of lanes at a time.
+            sample, at_grid, *_ = samplers(0, zero)
+            first = at_grid(0)
+            entry = (
+                first
+                if sampling.arrival_uses_grid
+                else sample(zero, grid[grid.shape[0] - 2], fixed=0)
+            )
+            entries = final[4]
+            size = max(exposure_size, steps if series_rows else 0)
+
+            def at_point(s, j):
+                t = clock(j)
+                d = seeds[s][1] + sampling.intensity.context.clock(t, dt)
+                return samplers(j, t)[3](s, d)
+
+            def contract(c, totals):
+                # Match the loop counter, which is int64 with JAX_ENABLE_X64.
+                j = c * chunk + jnp.arange(chunk, dtype=c.dtype)
+                index = jnp.minimum(j, exposure_size - 1)
+                values = jax.vmap(at_grid)(index)
+                by_duration = {
+                    s: _where(j < exposure_size, exposure[p, r, index], zero)
+                    for r, s in enumerate(exposure_states)
+                }
+                index = jnp.minimum(j, steps - 1)
+                held = {
+                    s: (
+                        _where(j < steps, exposure[p, r, index], zero),
+                        jax.vmap(partial(at_point, s))(index),
+                    )
+                    for s, r in series_rows.items()
+                }
+                totals = dict(totals)
+                for task in projected:
+                    s, _, k = tasks[task]
+                    totals[task] = totals[task] + by_duration[s] * values[k]
+                    if s in held:
+                        totals[task] = totals[task] + held[s][0] * held[s][1][k]
+                return totals
+
+            totals = jax.lax.fori_loop(
+                0,
+                -(-size // chunk),
+                contract,
+                {task: jnp.zeros(chunk, inputs.dtype) for task in projected},
+            )
+            contributions = {}
+            for task in projected:
+                s, _, k = tasks[task]
+                contributions[task] = jnp.sum(totals[task]) + entries[s] * entry[k]
+            # The exposure rows already carry the common view weight.
+            amounts = jax.tree.map(
+                jnp.add,
+                amounts,
+                aggregate(False, first, contributions, scaled=False),
+            )
         for idx, refs in pv.items():
-            for ref, amount in zip(refs, final[-1][idx]):
+            for ref, amount in zip(refs, amounts[idx]):
                 ref[p] = amount
         if checkpoint is not None:
 
@@ -716,6 +925,11 @@ def solve(
         ]
     scalar = jax.ShapeDtypeStruct((n,), inputs.dtype)
     previous = None
+    exposure = None
+    if projection is not None:
+        rows_count = len(exposure_states) + len(series_rows)
+        length = max(exposure_size, steps if series_rows else 0)
+        exposure = jnp.zeros((n, rows_count, length), inputs.dtype)
     pv = {}
     streamed = {i: [] for i, stream in enumerate(interval) if stream}
     accumulators = tuple((scalar,) * len(v.sources) for v in plan.views)
@@ -734,6 +948,7 @@ def solve(
             {s: (scalar, scalar) for s in marginal},
             {s: scalar for s in points},
             accumulators,
+            {s: scalar for s in exposure_states},
         )
         stream_shape = {
             i: (jax.ShapeDtypeStruct((num_intervals, n), inputs.dtype),)
@@ -746,17 +961,28 @@ def solve(
             for i, stream in enumerate(interval)
             if not stream and end == steps
         }
-        prob, streams, previous, pv = pl.pallas_call(
-            partial(kernel, start=start, end=end, width=width),
+        exposure, _, prob, streams, previous, pv = pl.pallas_call(
+            partial(
+                kernel, start=start, end=end, width=width, chunk=32 * warps
+            ),
             grid=(n,),
             out_shape=(
+                jax.ShapeDtypeStruct(exposure.shape, exposure.dtype)
+                if exposure is not None
+                else None,
+                jax.ShapeDtypeStruct((n, len(staged), width), inputs.dtype)
+                if staged
+                else None,
                 output,
                 stream_shape,
                 layout if end < steps else None,
                 terminal_shape,
             ),
             compiler_params=params(num_warps=warps),
+            # Each stage adds to the exposure rows of the previous one.
+            input_output_aliases={} if exposure is None else {0: 0},
         )(
+            exposure,
             fields,
             constants,
             compat.forward(prepared),

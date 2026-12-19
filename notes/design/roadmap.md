@@ -4,7 +4,9 @@
 
 **Phase 3 is active.** [Pallas GPU experiments](#pallas-gpu-optimization)
 found gains from mixed warp schedules in float32 and from projecting
-independent payment rates onto shared exposure.
+independent payment rates onto shared exposure. Forced Pallas now evaluates
+many payment rates by chunks of lanes, which cut compilation from minutes
+to seconds.
 The runtime track (A1–A5) is complete. The
 [correctness checks](#compiler-correctness) passed. The first [combined placement comparison](#general-placement-and-optimization)
 passed on CUDA. Q4 and B2–B4 are implemented in the experimental interface. Q6 now
@@ -30,7 +32,7 @@ from model families. [Next steps](#next-steps) fixes the combined order.
 | Phase 3 milestone | Current scope | Remaining work |
 | --- | --- | --- |
 | C1–C6, M1 | Graph analysis separated from placement (B1). Opt-in preparation inside solves, floating-point policy, nested dependency analysis and duration regions (B2–B5). | Extend evaluation domains. |
-| M2, M3 | Persistent kernel sweep complete. Mixed warp schedules, preparation and payment grouping improved selected workloads on the RTX A4000. | [Pallas follow-up](#pallas-gpu-optimization) on generalizing exposure projection and validating schedules beyond the measured cases. |
+| M2, M3 | Persistent kernel sweep complete. Mixed warp schedules, preparation, chunked payments and exposure projection improved selected workloads on the RTX A4000. | [Pallas follow-up](#pallas-gpu-optimization) on hazard-bound kernels, a warp rule after projection and reuse-aware plan choice. |
 | C7, Q1–Q2, Q4 | Queries and built-in legacy outputs share one IR. Aligned arithmetic and policy reductions are available. | A supported route for custom reducers before retirement (Q7). |
 | C8 | Derived-field pruning, output byte checks, scratch bounds and storage chosen per state (Q6). | Window storage on Pallas, duplicate output streams and further query-driven optimization (Q6). |
 | C9, M3 | Duration region tables and optional tuning across three whole-plan candidates (B6). Heuristic placement within 0.6% of best on held-out batches. | Revisit dispatch after further joint measurements. |
@@ -383,6 +385,8 @@ bind `compile_rates` by hand as comparators.
 
 **19 December experiments.** The [validation report](../measurements/kernel_limits/validation.md)
 follows the [initial measurements](../measurements/kernel_limits/alternatives.md).
+The [projection report](../measurements/kernel_limits/projection.md) covers
+items 5 and 6.
 Keep automatic dispatch and production tuning unchanged.
 
 1. [x] **Validate per-stage warp schedules.** [Sixteen comparisons](../measurements/kernel_limits/validation-tables.md#schedules)
@@ -412,22 +416,39 @@ Keep automatic dispatch and production tuning unchanged.
    six-state schedule was estimated to beat JAX at batch 17 when
    preselected and at batches 103–105 with search. Projection won at
    batch one when preselected and needed 88–89 batches with search.
+5. [x] **Generalize exposure projection.** [The report](../measurements/kernel_limits/projection.md)
+   uses a private `reassociate` hook of `_pallas.solve` with the
+   kernel's own transitions and sampling. Eligibility comes from traced
+   clock dependencies, one shared terminal view weight and explicit
+   permission. With per-policy initial points at 8,192 policies, two
+   states and 72 components took 24.63 ms against 282.88 ms on JAX and
+   155.57 ms on chunked Pallas, with 23.8 MB more scratch. The generic
+   path beat the two-state prototype (24.56 against 44.40 ms). At eight
+   states hazards dominated: 388.42 ms, or 137.74 ms with warps 1124.
+   Rates that read time stay in the loop at no cost.
+6. [x] **Chunk payment rates inside each step.** Full-width evaluation of
+   every rate made Triton compile for 149–337 s at 72 components. From 16
+   grid payment tasks, forced Pallas now stages one weight row per state
+   and edge and evaluates rates by chunks of `32 × warps` lanes. At two
+   states and 72 components compilation fell from 148.9 to 20.6 s and the
+   warm median from 1,743 to 156 ms. All measured default compilations
+   now take at most 39 s. The staging buffer costs 24–103 MB at 8,192
+   policies. Dispatch is unchanged.
 
 **Next GPU work, in priority order**
 
-1. **Generalize exposure projection.** Test a benchmark adapter using
-   the solver's transition and sampling logic. Infer eligibility from
-   traced dependencies, common weights and reassociation permission.
-   Vary initial point durations per policy, component count and state
-   count. Measure execution time and additional scratch against JAX
-   and the existing Pallas solver.
+1. **Chunk hazard evaluation.** With six to sixteen states the hazards
+   dominate time, spills and compilation. This needs cohorts in memory.
 2. **Validate warp scheduling.** Check mixed schedules on more float32
-   models where the rule changes the default. Investigate the float64
+   models where the rule changes the default, and derive a rule that
+   holds after chunking and projection. Investigate the float64
    regression separately.
 3. **Account for reuse when choosing a plan.** Compare total costs at
    different batch counts, including compilation, candidate search,
    first execution and warm calls.
-4. **Investigate duration tiling and kernel decomposition.** Test whether
+4. **Reduce projection scratch.** Contract the initial point series
+   every chunk of steps and project transition lumps per edge.
+5. **Investigate duration tiling and kernel decomposition.** Test whether
    splitting work across programs helps when the persistent kernel
    reaches its limits. Preserve same-step arrivals and chained transfers.
 
@@ -1118,8 +1139,8 @@ correctness only. Keep timing runs serial.
 
 ```bash
 JAX_PLATFORMS=cpu python -m pytest -q -n 4  # pytest-xdist; one process takes 5+ min
-python -m pytest -q -n 3 --require-cuda tests/test_tree_queries.py tests/test_queries.py tests/test_pallas_valuation.py tests/test_pallas_sharding.py tests/test_pointwise_compiler.py tests/test_pointwise_contract.py tests/test_pointwise_equivalence.py tests/test_compiled_plan.py tests/test_public_queries.py -k 'not test_shared_gradients'
-JAX_ENABLE_X64=1 python -m pytest -q -n 3 --require-cuda tests/test_pointwise_contract.py tests/test_pointwise_equivalence.py tests/test_gpu_precision.py
+python -m pytest -q -n 3 --require-cuda tests/test_tree_queries.py tests/test_queries.py tests/test_pallas_valuation.py tests/test_pallas_sharding.py tests/test_pointwise_compiler.py tests/test_pointwise_contract.py tests/test_pointwise_equivalence.py tests/test_compiled_plan.py tests/test_public_queries.py tests/test_pallas_payments.py -k 'not test_shared_gradients'
+JAX_ENABLE_X64=1 python -m pytest -q -n 3 --require-cuda tests/test_pointwise_contract.py tests/test_pointwise_equivalence.py tests/test_gpu_precision.py tests/test_pallas_payments.py
 JAX_PLATFORMS=cpu XLA_FLAGS=--xla_force_host_platform_device_count=3 python -m pytest -q tests/test_pallas_sharding.py
 JAX_PLATFORMS=cpu python notes/measurements/output_planning/*/schemas.py | sha256sum  # a0ddc067…
 pyright --pythonpath /dev/shm/jact/bin/python
