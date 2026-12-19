@@ -8,7 +8,7 @@ the spill bytes stored and loaded. The JSON lines pair these with the
 kernel's static estimate from ``explain``.
 
 Run from the repository root with the pinned environment:
-``PYTHONPATH=src:benchmarks:. python notes/measurements/kernel_limits/ptxas_resources.py``
+PYTHONPATH=src:benchmarks:. python notes/measurements/kernel_limits/ptxas_resources.py
 """
 
 from __future__ import annotations
@@ -70,9 +70,9 @@ print(json.dumps(dict(
 """
 
 
-def resources(dump: Path) -> list[dict]:
+def resources(dump: Path, pattern: str = "*jit__compiled*.ptx") -> list[dict]:
     kernels = []
-    for ptx in sorted(dump.glob("*jit__compiled*.ptx")):
+    for ptx in sorted(dump.glob(pattern)):
         out = subprocess.run(
             [str(PTXAS), "-v", "--gpu-name", "sm_86", str(ptx), "-o", os.devnull],
             capture_output=True,

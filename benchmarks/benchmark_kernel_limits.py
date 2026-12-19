@@ -19,7 +19,9 @@ absorbing death, 360 monthly steps):
   components (``warps-components32``), through the private override in
   ``_physical``.
 * ``trees``: the fitted tree recovery model with 8, 32, 80 or 160 trees,
-  unprepared on both engines and with prepared trees on Pallas.
+  unprepared on both engines and with preparation on both. Use
+  ``--reassociate`` to permit regrouping and folding repeated routes.
+* ``trees-distinct``: synthetic trees with distinct routing predicates.
 * ``combo``: interacting pairs: wide grids with many states, many states
   with many components, and a wide predictor with a wide grid.
 
@@ -37,18 +39,23 @@ import argparse
 import hashlib
 import json
 import sys
+from functools import partial
 from pathlib import Path
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-from compare_solvers import compare, environment
 
 import jact
 from jact import _physical
 from jact import cashflows as cf
 from jact.experimental import Shared, pointwise, pointwise_solver
 from jact.queries import Occupancy, Payments
+
+if __package__:
+    from .compare_solvers import compare, environment
+else:
+    from compare_solvers import compare, environment
 
 
 def ring(states: int, components: int = 1):
@@ -166,35 +173,111 @@ def query(model, flows, initial, shared, steps, engine):
     return run, solver
 
 
-def trees(count, n, repeats):
-    from functools import partial
+def distinct_routes(trees):
+    """Keep the leaf counts, vary split values, missing directions and subtrees."""
 
-    from tests.tree_ensemble import leaf_values, portfolio, valuation
+    def vary(node, i):
+        if not isinstance(node, list):
+            return node
+        column, threshold, missing, left, right = node
+        if i % 3 == 0:
+            left, right = right, left
+        return [
+            column,
+            threshold + 0.003 * i,
+            missing ^ bool(i % 2),
+            vary(left, i),
+            vary(right, i),
+        ]
 
-    x, prior = portfolio(n)
-    leaves = leaf_values(count)
-    options = dict(count=count, grouped=False)
-    functions = {
-        "jax": partial(valuation, **options, engine="jax", prepared=False),
-        "pallas": partial(valuation, **options, engine="pallas", prepared=False),
-        "pallas-prepared": partial(
-            valuation, **options, engine="pallas", prepared=True
-        ),
-    }
-    record = dict(axis="trees", value=count, batch=n, steps=360, kernel={})
-    try:
-        record["forward"] = compare(functions, (x, prior, leaves), n, repeats)
-    except Exception as exc:
-        record["failure"] = f"{type(exc).__name__}: {str(exc)[:300]}"
-        record["forward"] = compare(
-            {"jax": functions["jax"]}, (x, prior, leaves), n, repeats
+    result = [vary(tree, i) for i, tree in enumerate(trees)]
+    assert len({(t[0], np.float32(t[1])) for t in result}) == len(result)
+    return result
+
+
+def tree_cases(count, n, dtype, *, distinct, reassociate):
+    from tests.tree_ensemble import FIXTURE, ensemble, leaf_values, portfolio, valuation
+
+    x, prior = portfolio(n, dtype)
+    leaves = leaf_values(count, dtype)
+    routes, _ = ensemble(count)
+    if distinct:
+        routes = distinct_routes(routes)
+    ordinary = partial(
+        valuation, count=count, grouped=False, trees=routes, group=reassociate
+    )
+    diagnostics = {"jax-prepared": [], "pallas-prepared": []}
+    functions = {}
+    for engine in ("jax", "pallas"):
+        functions[engine] = partial(ordinary, engine=engine, prepared=False)
+        name = f"{engine}-prepared"
+        functions[name] = partial(
+            ordinary, engine=engine, prepared=True, diagnostics=diagnostics[name]
         )
-    return record
+
+    base = len(FIXTURE["trees"])
+    # Copies come from the same fixture in the same order, including all
+    # missing branches. Never infer common routing from the leaf values.
+    if reassociate and count > base and routes == FIXTURE["trees"] * (count // base):
+
+        def folded(x, prior, leaves, *, engine):
+            weights = leaves.reshape(count // base, -1).sum(axis=0)
+            return valuation(
+                x,
+                prior,
+                weights,
+                count=base,
+                grouped=False,
+                engine=engine,
+                prepared=False,
+            )
+
+        for engine in ("jax", "pallas"):
+            functions[f"{engine}-folded"] = partial(folded, engine=engine)
+    noise = jax.random.normal(jax.random.key(42), leaves.shape, leaves.dtype)
+    return (
+        functions,
+        (x, prior, leaves),
+        (x, prior, leaves + 0.003 * noise),
+        diagnostics,
+    )
 
 
-def point(axis, value, n, repeats, dtype):
-    if axis == "trees":
-        return trees(value, n, repeats)
+def trees(count, n, repeats, dtype="float32", *, distinct=False, reassociate=False):
+    functions, args, refit, diagnostics = tree_cases(
+        count, n, dtype, distinct=distinct, reassociate=reassociate
+    )
+    failures = {}
+    result = compare(
+        functions, args, n, repeats, mass=1.0, failures=failures, updated_args=refit
+    )
+    for name, records in diagnostics.items():
+        if name in result["variants"]:
+            result["variants"][name]["prepared_bytes"] = sum(
+                r["bytes"] for r in records
+            )
+    return dict(
+        axis="trees-distinct" if distinct else "trees",
+        value=count,
+        batch=n,
+        steps=360,
+        kernel={},
+        reassociate=reassociate,
+        failures=failures,
+        forward=result,
+    )
+
+
+def point(axis, value, n, repeats, dtype, *, reassociate=False):
+    if axis in ("trees", "trees-distinct"):
+        return trees(
+            value,
+            n,
+            repeats,
+            dtype,
+            distinct=axis == "trees-distinct",
+            reassociate=reassociate,
+        )
     if axis.startswith("warps"):
         base = {
             "warps": ("states", 2),
@@ -265,13 +348,19 @@ def point(axis, value, n, repeats, dtype):
         )
     except Exception as exc:  # Rejections are evidence.
         record["kernel"] = dict(error=f"{type(exc).__name__}: {str(exc)[:300]}")
-    try:
-        record["forward"] = compare(
-            {"jax": reference, "pallas": pallas}, (age,), n, repeats, atol=1e-4
-        )
-    except Exception as exc:
-        record["failure"] = f"{type(exc).__name__}: {str(exc)[:300]}"
-        record["forward"] = compare({"jax": reference}, (age,), n, repeats)
+    record["failures"] = {}
+    record["forward"] = compare(
+        {"jax": reference, "pallas": pallas},
+        (age,),
+        n,
+        repeats,
+        atol=1e-4,
+        failures=record["failures"],
+    )
+    if record["failures"]:
+        record["failure"] = record["failures"][
+            "pallas"
+        ]  # Original single-axis reports.
     return record
 
 
@@ -286,6 +375,7 @@ AXES = {
     "warps16": (1, 2, 4),
     "warps-components32": (1, 2, 4),
     "trees": (8, 32, 80, 160),
+    "trees-distinct": (160,),
     "combo": (
         "states-steps-4-1440",
         "states-steps-8-720",
@@ -300,12 +390,34 @@ if __name__ == "__main__":
     parser.add_argument("--repeats", type=int, default=10)
     parser.add_argument("--axis", choices=tuple(AXES), action="append")
     parser.add_argument("--dtype", choices=("float32", "float64"), default="float32")
+    parser.add_argument("--reassociate", action="store_true")
+    parser.add_argument("--tree-count", type=int, choices=AXES["trees"])
     args = parser.parse_args()
+    if args.dtype == "float64" and not jax.config.x64_enabled:
+        parser.error("float64 requires JAX_ENABLE_X64=1")
     info = environment()
     info["experiment_sha256"] = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    info["compilation_cache"] = jax.config.jax_enable_compilation_cache
+    for name in (
+        "tests/tree_ensemble.py",
+        "tests/tree_workload.py",
+        "tests/data/trees.json",
+    ):
+        path = Path(__file__).resolve().parents[1] / name
+        info["source_sha256"][name] = hashlib.sha256(path.read_bytes()).hexdigest()
     info["argv"] = sys.argv[1:]
     print(json.dumps(info), flush=True)
     for axis in args.axis or tuple(AXES):
-        for value in AXES[axis]:
-            record = point(axis, value, args.batch, args.repeats, args.dtype)
+        values = AXES[axis]
+        if args.tree_count and axis.startswith("trees"):
+            values = (args.tree_count,)
+        for value in values:
+            record = point(
+                axis,
+                value,
+                args.batch,
+                args.repeats,
+                args.dtype,
+                reassociate=args.reassociate,
+            )
             print(json.dumps({**record, "dtype": args.dtype}), flush=True)

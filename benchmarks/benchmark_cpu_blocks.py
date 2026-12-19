@@ -40,20 +40,22 @@ def workload(name, n):
     """Return a solve, policy-major operands and shared runtime operands."""
     if name == "marginal":
         return marginal, (jnp.linspace(25.0, 60.0, n),), ()
-    if name == "care":
+    if name in ("care", "care-inline"):
         x = jnp.stack([jnp.linspace(-2.0, 2.0, n), jnp.linspace(30.0, 70.0, n)], axis=1)
-        return partial(project, engine="jax", shared=True, combined=True), (x,), ()
+        shared = name == "care"
+        return partial(project, engine="jax", shared=shared, combined=True), (x,), ()
     x, prior, tables = inputs(n)
-    if name == "disability":
-        solve = partial(value, "public-prepared", "jax", shared=True)
+    if name in ("disability", "disability-plain"):
+        mode = "public-prepared" if name == "disability" else "public"
+        solve = partial(value, mode, "jax", shared=True)
         return solve, (x, prior), (tables,)
-    if name == "trees":
+    if name in ("trees", "trees-plain"):
         solve = partial(
             valuation,
             count=8,
             combined=True,
             engine="jax",
-            prepared=True,
+            prepared=name == "trees",
             form="pointwise",
         )
         rows = jnp.asarray(np.random.default_rng(42).uniform(0, 3, (n, 2)), x.dtype)
@@ -84,7 +86,9 @@ def blocked(solve, width, policies, shared):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     names = ["marginal", "care", "trees", "disability"]
-    parser.add_argument("--workloads", nargs="+", choices=names, default=names)
+    # Unprepared and inline counterparts of the defaults, for the M5 core sweep.
+    others = ["care-inline", "trees-plain", "disability-plain"]
+    parser.add_argument("--workloads", nargs="+", choices=names + others, default=names)
     parser.add_argument("--batches", nargs="+", type=int, default=[1025, 8192])
     parser.add_argument("--blocks", nargs="+", type=int, default=[128, 512, 2048])
     parser.add_argument("--repeats", type=int, default=5)

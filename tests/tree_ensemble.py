@@ -90,6 +90,7 @@ def valuation(
     diagnostics=None,
     placement=None,
     group=True,
+    trees=None,
 ):
     """Occupancy for ``count`` trees.
 
@@ -97,7 +98,10 @@ def valuation(
     compiler do it, and ``placement`` selects the engine's placement rule
     (``None`` prepares as for Pallas).
     """
-    trees, _ = ensemble(count)
+    if trees is None:
+        trees, _ = ensemble(count)
+    elif len(trees) != count:
+        raise ValueError("Unexpected tree count")
     predict = predictor(trees, grouped)
     times, sampling = schedule(x.dtype, FULL)
 

@@ -1,5 +1,9 @@
 # Persistent kernel limits (M2, Experiment B)
 
+See the [19 December validation](validation.md) for per-stage schedules,
+independent preparation candidates, payment projection and cold plan
+reuse. The earlier measurements below use their original configurations.
+
 The [sweep](../../../benchmarks/benchmark_kernel_limits.py) compares forced
 Pallas with ordinary JAX on the same pointwise models. It varies one axis at
 a time around a recurrent disability baseline: two duration-resolved states
@@ -132,6 +136,305 @@ states (2), 16 states (4) and the baseline (1), and it permits 2 for 32
 components. A rule of this kind needs validation on more workloads before
 it replaces the width-based default.
 
+## Held-out warp validation
+
+On 18 December we tested the smallest of 1, 2 and 4 warps whose maximum
+stage spill stores were at most 400 bytes per thread. If none qualify,
+the rule makes no selection. We fixed the threshold from the earlier
+sweep and chose three new sizes on the same RTX A4000. Each configuration
+ran in a fresh process with 8,192 float32 policies and 360 monthly steps.
+The [driver](validate_warps.py) checked occupancy and terminal payments
+against JAX, interleaved ten warm samples per engine after three warmups,
+then ran `ptxas -v` on the dumped PTX. It checked the stage count against
+the number of Triton calls. The [raw records](warp-validation.jsonl)
+include compilation with dumping enabled, which adds overhead.
+
+Each cell gives maximum spill stores and Pallas median [minimum–maximum]
+in ms. The penalty compares the selected median with the fastest median
+in the row.
+
+| Case | 1 warp | 2 warps | 4 warps | Selected | Fastest | Penalty |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| states 6 | 332 B, 57.73 [55.21–60.90] | 0 B, 78.12 [77.40–78.46] | 0 B, 104.72 [102.73–106.74] | 1 | 1 | 0.0% |
+| components 20 | 800 B, 85.19 [83.87–87.46] | 0 B, 78.36 [76.30–79.71] | 0 B, 125.91 [124.02–129.52] | 2 | 2 | 0.0% |
+| width 40 | 684 B, 322.35 [316.85–327.32] | 328 B, 172.26 [168.66–176.01] | 0 B, 229.86 [226.37–234.30] | 2 | 2 | 0.0% |
+
+The rule picked the fastest measured count in all three cases. The
+warm ranges for the winner and runner-up were disjoint in each case.
+The largest absolute difference from JAX across all nine runs was
+1.15e-5 or less. At width 40 the rule cut the median by 46.6% from
+one warp. Eliminating spills entirely with four warps cost 33.4% over
+two warps on that workload.
+
+These results support testing the rule as a way to stop a warp search
+early on this GPU. They do not establish 400 as a unique cutoff.
+The compiler counts are available only after compilation, and the
+static estimates from `explain` cannot be substituted directly.
+The sweep does not test other GPU architectures or the cost of tuning
+relative to expected plan reuse.
+
+Reproduce from the root with the [pinned environment](../../design/roadmap.md#environment-and-verification).
+
+```bash
+d=notes/measurements/kernel_limits
+PYTHONPATH=src:benchmarks:. python "$d/validate_warps.py" > /tmp/warp-validation.jsonl
+python "$d/warp_report.py" < /tmp/warp-validation.jsonl
+```
+
+## Runtime stage traces
+
+On 18 December we traced the nine held-out configurations on the RTX
+A4000 using [JAX profiling](profile_stages.py). Each fresh process
+checked annual occupancy and terminal payments against JAX, warmed the
+compiled Pallas solve three times in total and traced five synchronized
+solves. The [records](stage-traces.jsonl) include each stage duration
+and the theoretical occupancy reported by the CUDA trace. The table
+gives medians [minimum–maximum] in ms. We sum the first three stage
+durations within each solve before taking statistics. These durations
+exclude other kernels and host work. Use the unprofiled measurements
+above for end-to-end comparisons.
+
+| Case | Warps | Widths 64–256 combined | Width 512 | Width 512 theoretical occupancy |
+| --- | ---: | ---: | ---: | ---: |
+| states 6 | 1 | 29.10 [27.94–29.60] | 27.96 [27.79–28.44] | 16.7% |
+| states 6 | 2 | 38.06 [36.64–38.25] | 37.23 [35.97–37.44] | 16.7% |
+| states 6 | 4 | 62.07 [60.62–62.09] | 39.61 [39.42–39.61] | 25.0% |
+| components 20 | 1 | 27.92 [26.66–28.20] | 56.31 [56.11–56.45] | 16.7% |
+| components 20 | 2 | 44.37 [42.54–44.51] | 31.96 [31.32–32.15] | 25.0% |
+| components 20 | 4 | 76.91 [76.59–77.24] | 45.23 [45.08–45.78] | 33.3% |
+| width 40 | 1 | 96.86 [96.08–98.22] | 214.06 [213.96–214.27] | 16.7% |
+| width 40 | 2 | 95.45 [94.41–95.98] | 70.57 [70.37–70.82] | 16.7% |
+| width 40 | 4 | 135.64 [133.47–136.98] | 86.34 [85.83–88.04] | 16.7% |
+
+All nine comparisons passed with a maximum absolute error of 1.15e-5
+or less. At predictor width 40, moving from one to two warps reduced
+the final stage from 214.06 to 70.57 ms while theoretical occupancy
+stayed at 16.7%. The earlier stages together changed by only 1.41 ms.
+
+With twenty components, two warps saved 24.35 ms in the final stage
+but cost 16.45 ms across the earlier stages at the median. Four warps
+raised theoretical occupancy again while slowing both parts. With six
+states, one warp won both parts despite the final stage's static spills.
+
+### Hardware counters deferred
+
+The driver restricted performance counters to administrators
+(`RmProfilingAdminOnly: 1`). Nsight Compute returned `ERR_NVGPUCTRPERM`.
+The trace cannot establish achieved occupancy, dynamic spill traffic
+or DRAM traffic. On a host with counter access and CUDA 12 compatible
+Nsight Compute, [the counter script](profile_counters.sh) targets one
+warm Pallas solve per configuration. It requests achieved occupancy,
+local load and store sectors, L2 bytes and DRAM reads and writes for
+each stage. Local memory traffic can include accesses from sources
+other than spills. Compare it with the per-kernel compiler records in
+[warp validation](warp-validation.jsonl) before attributing a change
+to spills. Counter collection remains unverified on this host.
+
+Run from the root with the pinned environment. The trace commands
+write one environment record and one result per file. The archived
+JSONL keeps the common environment once.
+
+```bash
+d=notes/measurements/kernel_limits
+export PYTHONPATH=src:benchmarks:.
+out=$(mktemp -d)
+for axis in states components width; do
+    for w in 1 2 4; do
+        python "$d/profile_stages.py" "$axis" "$w" > "$out/$axis-$w.jsonl"
+    done
+done
+bash "$d/profile_counters.sh" "$out/counters"
+```
+
+## Warp search and plan reuse
+
+On 18 December we repeated the three held-out shapes and added a
+72-component stress test. The [raw records](warp-reuse.jsonl) include
+the time to reassemble the dumped PTX with `ptxas -v`. The driver uses
+the same device, inputs, JAX checks and warm sampling as the held-out
+validation. All four shapes use one warp per stage by default.
+
+All twelve configurations passed the JAX comparison. The largest absolute
+error was 3.82e-5 rounded up. Cells show maximum stage spill stores in
+bytes per thread and warm median [minimum–maximum] in ms.
+
+| Case | 1 warp | 2 warps | 4 warps | Selected | Fastest | Penalty |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| states 6 | 332 B, 59.40 [57.05–62.11] | 0 B, 80.45 [79.41–81.25] | 0 B, 106.51 [105.29–107.87] | 1 | 1 | 0.0% |
+| components 20 | 800 B, 85.89 [84.73–87.70] | 0 B, 79.04 [76.71–80.58] | 0 B, 126.02 [124.13–128.77] | 2 | 2 | 0.0% |
+| width 40 | 684 B, 323.17 [316.92–329.32] | 328 B, 172.02 [168.31–176.23] | 0 B, 229.99 [226.69–233.75] | 2 | 2 | 0.0% |
+| components 72 | 4892 B, 1553.24 [1551.20–1556.35] | 2212 B, 1219.99 [1214.41–1223.02] | 1216 B, 1136.85 [1131.30–1144.26] | — | 4 | — |
+
+The [report](warp_report.py) models two searches relative to compiling
+one warp once. Each search keeps the executable it chooses.
+
+* **Stop at the first qualifying count.** Charge compilation for each
+  additional candidate through the first match and inspection for every
+  candidate tried, including one warp. If none qualify, retain one warp.
+  Add the difference in first-call times. The search makes no trial calls.
+* **Time all three.** Charge both extra compilations and one cold call,
+  three warmups and ten timed calls per candidate. Estimate each warmup
+  at its candidate's median. Serve the first request at the best warm
+  median and subtract the default's cold call. This search skips inspection.
+
+Break-even counts are additional calls **after the first request**.
+Divide the extra cost by the warm median saving per call and round up.
+The estimates exclude process startup, JAX reference checks and host
+transfers. Compilation includes tracing, lowering and XLA dumping for
+both strategies. Each compile was measured once in a fresh process.
+Actual reuse in one process may change the costs. The timed search uses
+the same samples to select and estimate savings, so small wins are uncertain.
+
+| Case | Extra compile (s) | Inspection (s) | Saved per call (ms) | Calls to recover | Timed search extra cost (s) | Timed search calls to recover |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| states 6 | 0.00 | 1.91 | 0.00 | never | 10.58 | never |
+| components 20 | 4.66 | 4.41 | 6.86 | 1322 | 12.80 | 1866 |
+| width 40 | 6.76 | 7.00 | 151.15 | 90 | 22.42 | 149 |
+| components 72 | 59.11 | 124.70 | 0.00 | never | 113.46 | 273 |
+
+For width 40 the spill rule recovered its cost after an estimated 90
+additional calls. With 20 components it took 1,322. Six states already
+used the fastest count, so inspection only added cost.
+
+With 72 components even four warps spilled 1,216 bytes per thread.
+The rule made no selection and spent an extra 184 seconds. Timing all
+three candidates would recover its cost against one warp after 273
+additional calls. Even then, JAX took 271.18 [270.15–272.47] ms in
+the four-warp comparison, over four times faster than the best Pallas
+median. Keep warp search experimental and separate from engine selection.
+
+Reproduce in the pinned environment from the repository root.
+
+```bash
+d=notes/measurements/kernel_limits
+PYTHONPATH=src:benchmarks:. python "$d/validate_warps.py" --reuse > /tmp/warp-reuse.jsonl
+python "$d/warp_report.py" < /tmp/warp-reuse.jsonl
+```
+
+## States and payment components together
+
+On 18 December we crossed three ring sizes with two payment counts
+at the default warp settings on the same RTX A4000. The [six runs](joint.jsonl)
+used 8,192 float32 policies, 360 monthly steps and ten warm samples per
+engine. All occupancy and payment leaves agreed within 7.63e-6 absolute
+error. Times show median [minimum–maximum] in ms. Calls divide extra
+Pallas compilation time by the warm median saving over JAX, rounded up.
+They exclude cold execution and assume the saving persists.
+
+| States | Components | JAX | Pallas | Speedup | Calls to recover compilation |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 8 | 243.56 [243.14–243.92] | 53.02 [51.37–56.56] | 4.59× | 19 |
+| 4 | 16 | 258.01 [257.54–258.40] | 155.93 [154.23–156.72] | 1.65× | 67 |
+| 6 | 8 | 360.40 [359.81–360.97] | 200.21 [197.51–203.85] | 1.80× | 37 |
+| 6 | 16 | 368.29 [367.27–369.00] | 365.39 [363.19–367.42] | 1.01× | 4547 |
+| 8 | 8 | 479.57 [478.81–480.26] | 322.43 [314.11–324.61] | 1.49× | 68 |
+| 8 | 16 | 479.98 [479.30–480.76] | 689.41 [687.55–690.96] | 0.70× | — |
+
+At six states and sixteen components the ranges overlap, so the implied
+4,547-call recovery is uncertain. At eight states and sixteen components
+Pallas lost by 44%. Each dimension individually fell inside the original
+single-axis range. This rules out using those ranges together as a
+dispatch criterion. The measurements cover separate component outputs,
+which already require explicit selection under the current dispatch rules.
+
+Reproduce with the pinned environment from the repository root.
+
+```bash
+PYTHONPATH=src:benchmarks:. python - <<'PY' > /tmp/joint.jsonl
+import json
+from benchmark_kernel_limits import environment, point
+
+print(json.dumps(environment()), flush=True)
+for states in (4, 6, 8):
+    for components in (8, 16):
+        row = point("combo", f"states-components-{states}-{components}", 8192, 10, "float32")
+        print(json.dumps(row), flush=True)
+PY
+```
+
+## Batch size and step count
+
+The [dispatch sweep](../../../benchmarks/benchmark_dispatch.py) uses the
+[original disability and asymmetric profiles](../../../benchmarks/benchmark_gpu.py).
+Both start with mass in two recurrent states and have one absorbing sink.
+For each profile we crossed 256, 1,025 and 8,192 policies with 120, 360
+and 720 monthly steps, including the uneven 1,025-policy batch.
+Each pair has three output layouts.
+
+* **Probability** records monthly state occupancy.
+* **Combined** records annual state occupancy and a discounted terminal
+  total for the disability benefit and both death transitions.
+* **Terminal** returns only that total.
+
+The [full comparison](dispatch.md) and [raw samples](dispatch.jsonl)
+cover one RTX A4000 with float32 and JAX 0.7.2. Automatic selection
+requires [JAX 0.4.38](../../../src/jact/_gpu_compat.py), so we forced
+Pallas and compared it with ordinary JAX. No preparation or warp search
+was used. The [comparison harness](../../../benchmarks/compare_solvers.py)
+checks each output against JAX and checks occupancy sums on both engines
+before timing. It alternates engine order for three warmups and ten
+synchronized rounds with resident inputs. Each executable was compiled
+once with the persistent compilation cache disabled. Recovery estimates
+divide extra compilation time by the warm median saving, rounded up.
+They exclude first execution. The raw file records cold execution and
+compiler scratch separately. Allocator peaks accumulate across the run.
+
+All 54 comparisons passed. Maximum absolute differences were 5.97e-8
+or less for monthly occupancy and 1.91e-6 or less across the payment
+layouts. In each comparison the slowest warm Pallas call was faster
+than the fastest JAX call. Each range below spans the six combinations
+of profile and output at a fixed batch and horizon.
+
+| Policies | Steps | JAX compile (ms) | Pallas compile (ms) | Warm speedup | Calls to recover compilation |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 256 | 120 | 601–874 | 657–968 | 8.59–12.13× | 8–57 |
+| 256 | 360 | 608–823 | 1,457–2,243 | 7.49–12.14× | 73–138 |
+| 256 | 720 | 663–990 | 1,925–3,021 | 3.85–7.92× | 65–140 |
+| 1,025 | 120 | 636–886 | 604–914 | 5.28–6.72× | 0–61 |
+| 1,025 | 360 | 650–911 | 1,399–2,255 | 4.08–7.16× | 55–113 |
+| 1,025 | 720 | 657–986 | 1,896–3,052 | 4.27–8.17× | 22–42 |
+| 8,192 | 120 | 634–799 | 609–955 | 4.08–5.95× | 0–18 |
+| 8,192 | 360 | 601–896 | 1,368–2,285 | 4.21–8.88× | 7–15 |
+| 8,192 | 720 | 623–881 | 1,934–3,119 | 3.95–8.49× | 3–7 |
+
+At 8,192 policies and 360 steps, JAX medians stayed within 1% of the
+[historical JAX 0.7.2 runs](../../reflections/gpu_stabilization.md).
+The six Pallas medians were 1–5% lower. Four warm ranges include the
+historical medians. Both asymmetric payment layouts ran slightly below
+their historical medians. These runs cannot establish the cause of the
+differences across revisions. The largest relative speedup in
+this sweep came at 256 policies and 360 steps, where disability
+probability saved only 11.68 ms per call. At 8,192 policies the same
+layout saved 127.48 ms, recovering compilation in seven calls versus 73.
+Reuse matters for dispatch, particularly at small batches. A zero in
+the table means Pallas compiled at least as quickly in that observation.
+Repeat compilation in fresh processes before relying on small differences.
+
+The [reuse estimates](dispatch.md#estimated-cost-with-repeated-calls)
+include one compilation, the measured first execution and the warm
+median for each subsequent call. We used the two portfolio sizes from
+the [streaming experiment](../streaming/README.md), rounding up to
+whole batches on one executable. These projections exclude transfers,
+padding work on the host and aggregation. Each comparison uses the same
+batch size on both engines.
+
+Forced Pallas won 4 of 54 single calls, all at 120 steps. We estimate
+48 wins at 100,000 policies and 54 at one million. At 8,192 policies
+and 360 steps, 13 calls would still leave the asymmetric combined and
+terminal layouts about 135 and 133 ms behind JAX respectively. All six
+layouts would recover compilation over 123 calls. Use expected reuse
+when choosing an explicit engine. Each compile was measured once, so
+close results are uncertain.
+
+Reproduce in the [pinned environment](../../design/roadmap.md#environment-and-verification)
+from the repository root.
+
+```bash
+export PYTHONPATH=src:benchmarks JAX_ENABLE_COMPILATION_CACHE=0
+python benchmarks/benchmark_dispatch.py > /tmp/dispatch.jsonl
+python notes/measurements/kernel_limits/dispatch_report.py < /tmp/dispatch.jsonl
+```
+
 ## Findings
 
 **Steps and batch size do not limit fusion.** Both engines grow roughly
@@ -174,10 +477,11 @@ these measured ranges. That covered up to eight duration-resolved states,
 up to sixteen separately returned components, any measured step count
 from 120 to 1,440, any measured batch size from 256 to 32,768, and joint
 predictors up to width 32. It lost at sixteen states and at thirty-two
-components, and in float64 it rarely helped. Automatic dispatch is
-unchanged. Whether to widen it to this region is a maintainer decision
-(B6).
+components, and in float64 it rarely helped. These are single-axis results.
+On 18 December the maintainer chose
+to keep the current automatic dispatch envelope pending further evidence
+on interacting workloads (B6).
 
-The runs did not record actual register allocation, spill traffic,
-occupancy or DRAM traffic. Those need a profiler run kept separate from
-timed samples; register and spill counts from `ptxas` are pending.
+The compiler reports register allocation and static spill instructions.
+Runtime spill traffic, achieved occupancy and DRAM traffic remain
+unmeasured because counter access is unavailable.

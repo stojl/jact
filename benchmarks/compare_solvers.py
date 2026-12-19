@@ -121,21 +121,28 @@ def compare(
     eager=(),
     transfers=False,
     atol=1e-6,
+    failures=None,
+    updated_args=None,
 ):
     """First callable is the oracle. Optionally time a separate host round trip.
 
     ``atol`` is the absolute tolerance of the correctness check, for leaves
     whose scale makes the default meaningless (such as monetary values).
+    Pass a dict as ``failures`` to keep benchmarking viable candidates after
+    a rejection. The oracle must always succeed. With ``updated_args``, also
+    check that the same executable responds to changed operands.
     """
     jax.block_until_ready(args)
     compiled, stats = {}, {}
-    expected = None
-    for name, fn in functions.items():
+    expected = updated = None
+
+    def prepare(name, fn):
+        nonlocal expected, updated
         # Automatic dispatch deliberately takes the JAX path inside a jit.
         # Measure the public eager call too, with compilation in first_ms.
         triton_calls = trace_ms = lower_ms = backend_ms = ir_bytes = None
         if name in eager:
-            run = compiled[name] = fn
+            run = fn
             cold = None
         else:
             start = time.perf_counter()
@@ -143,7 +150,7 @@ def compare(
             traced_at = time.perf_counter()
             lowered = traced.lower()
             lowered_at = time.perf_counter()
-            run = compiled[name] = lowered.compile()
+            run = lowered.compile()
             compiled_at = time.perf_counter()
             cold = (compiled_at - start) * 1000
             trace_ms = (traced_at - start) * 1000
@@ -152,7 +159,7 @@ def compare(
             ir = lowered.as_text()
             ir_bytes = len(ir.encode())
             triton_calls = ir.count("stablehlo.custom_call @__gpu$xla.gpu.triton")
-            if name == "pallas" and not triton_calls:
+            if "pallas" in name and not triton_calls:
                 raise AssertionError("Forced Pallas executable has no Triton calls")
         start = time.perf_counter()
         result = jax.block_until_ready(run(*args))
@@ -162,7 +169,7 @@ def compare(
             expected = actual
         errors = check(expected, actual, mass, atol)
         memory = run.memory_analysis() if name not in eager else None
-        stats[name] = dict(
+        metrics = dict(
             compile_ms=cold,
             trace_ms=trace_ms,
             lower_ms=lower_ms,
@@ -174,6 +181,30 @@ def compare(
             max_abs_errors=errors,
             samples_ms=[],
         )
+        if updated_args is not None:
+            after = jax.device_get(run(*updated_args))
+            if not stats:
+                updated = after
+            errors = check(updated, after, mass, atol)
+            delta = max(
+                float(np.max(np.abs(a - b), initial=0))
+                for a, b in zip(
+                    jax.tree.leaves(actual), jax.tree.leaves(after), strict=True
+                )
+            )
+            if not delta > 0:
+                raise AssertionError("Updated operands had no effect")
+            metrics["update"] = dict(change=delta, max_abs_errors=errors)
+        return run, metrics
+
+    for name, fn in functions.items():
+        try:
+            compiled[name], stats[name] = prepare(name, fn)
+        except Exception as exc:
+            if failures is None or not stats:
+                raise
+            failures[name] = f"{type(exc).__name__}: {str(exc)[:500]}"
+
     for round_trip in [False, True] if transfers else [False]:
         host_args = jax.device_get(args) if round_trip else None
         key = "round_trip_ms" if round_trip else "samples_ms"

@@ -1,8 +1,11 @@
 # Jact development roadmap
 
-**17 December 2026 · Reviewed through `79701f7` on `perf/gpu-solver-throughput`**
+**19 December 2026 · Working tree at `71dba0e` on `perf/gpu-solver-throughput`**
 
-**Phase 3 is active.** The runtime track (A1–A5) is complete. The
+**Phase 3 is active.** [Pallas GPU experiments](#pallas-gpu-optimization)
+found gains from mixed warp schedules in float32 and from projecting
+independent payment rates onto shared exposure.
+The runtime track (A1–A5) is complete. The
 [correctness checks](#compiler-correctness) passed. The first [combined placement comparison](#general-placement-and-optimization)
 passed on CUDA. Q4 and B2–B4 are implemented in the experimental interface. Q6 now
 chooses storage per state, with exact windows under minimum durations on JAX, and
@@ -22,14 +25,15 @@ from model families. [Next steps](#next-steps) fixes the combined order.
 | --- | --- |
 | 1. Complete the Triton implementation | Closed with limitations |
 | 2. Pointwise mathematical formulations | Implemented and validated in `jact.experimental`. Opt-in, with a residual ordinary-JAX interpolation slowdown (step 7). |
-| 3. Jact compiler | Runtime complete for A1–A5. B1–B5 closed. B6 evidence supports the current tuner; dispatch changes await a decision. Queries are stable (Q0–Q7). |
+| 3. Jact compiler | Runtime complete for A1–A5. B1–B5 closed. B6 evidence supports the current tuner; keep the current dispatch envelope pending further joint measurements. Queries are stable (Q0–Q7). |
 
 | Phase 3 milestone | Current scope | Remaining work |
 | --- | --- | --- |
 | C1–C6, M1 | Graph analysis separated from placement (B1). Opt-in preparation inside solves, floating-point policy, nested dependency analysis and duration regions (B2–B5). | Extend evaluation domains. |
+| M2, M3 | Persistent kernel sweep complete. Mixed warp schedules, preparation and payment grouping improved selected workloads on the RTX A4000. | [Pallas follow-up](#pallas-gpu-optimization) on generalizing exposure projection and validating schedules beyond the measured cases. |
 | C7, Q1–Q2, Q4 | Queries and built-in legacy outputs share one IR. Aligned arithmetic and policy reductions are available. | A supported route for custom reducers before retirement (Q7). |
 | C8 | Derived-field pruning, output byte checks, scratch bounds and storage chosen per state (Q6). | Window storage on Pallas, duplicate output streams and further query-driven optimization (Q6). |
-| C9, M3 | Duration region tables and optional tuning across three whole-plan candidates (B6). Heuristic placement within 0.6% of best on held-out batches. | Widening dispatch needs a maintainer decision. |
+| C9, M3 | Duration region tables and optional tuning across three whole-plan candidates (B6). Heuristic placement within 0.6% of best on held-out batches. | Revisit dispatch after further joint measurements. |
 | C10, M4, Q5 | Compiled queries, fixed-size batch reuse and bounded aggregate streaming. | Defer caching prepared values until a workload justifies it. |
 
 The Phase 1 results and early compiler evidence below are historical.
@@ -298,8 +302,9 @@ Replace the interpolation heuristic with measured costs for preparing,
 sharing or keeping each expression in the loop. The tree evidence shows
 the heuristic does not transfer.
 
-- Measure larger ensembles, leaf updates at fixed topology, and grouping
-  trees with identical dependencies against preparing each tree.
+- Keep the existing tree ensembles and fixed-topology leaf updates as
+  regression checks for general placement changes. See the
+  [GPU priorities](#pallas-gpu-optimization).
 - Rerun the [scale comparison](../../benchmarks/benchmark_query_scale.py)
   and [tree comparison](../measurements/queries/tree_cost.py) before
   reusing a placement rule. Compare preparation bytes, scratch and medians.
@@ -373,6 +378,64 @@ bind `compile_rates` by hand as comparators.
 | Validation | Workloads, [structure tests](../../tests/test_compiler_structure.py) and [single-cut comparisons](../measurements/compiler/README.md) | Multi-cut choices in the solve |
 
 ## Next steps
+
+### Pallas GPU optimization
+
+**19 December experiments.** The [validation report](../measurements/kernel_limits/validation.md)
+follows the [initial measurements](../measurements/kernel_limits/alternatives.md).
+Keep automatic dispatch and production tuning unchanged.
+
+1. [x] **Validate per-stage warp schedules.** [Sixteen comparisons](../measurements/kernel_limits/validation-tables.md#schedules)
+   on the RTX A4000. At six states and sixteen components, 1124 cut
+   float32 time from 363.03 to 111.64 ms against 366.02 ms on JAX.
+   The rule kept the default on both small controls, disability and
+   asymmetric. It saved 52–80% on five changed float32 schedules,
+   including 720 steps and uneven batches. The float64 rule regressed
+   by 40.4% on the joint case and lost to JAX.
+2. [x] **Evaluate preparation candidates independently.** The
+   [kernel sweep](../../benchmarks/benchmark_kernel_limits.py) now
+   records rejection reasons per candidate. Both 160-tree ensembles
+   exceeded the unchanged 4,096-operation guard without preparation.
+   At 8,192 policies [prepared Pallas](../measurements/kernel_limits/validation.md#preparation-and-routing)
+   took 41.09 ms for repeated routes and 57.43 ms for distinct ones.
+   Updated runtime leaves passed on each executable. Folding exact
+   fixture repetitions requires explicit reassociation permission.
+3. [x] **Reduce the cost of many payment outputs.** [At 72 components](../measurements/kernel_limits/validation.md#many-payment-components),
+   grouping improved full Pallas at both matched schedules but lost
+   to JAX. The specialized exposure prototype took 48.18 ms against
+   274.03 ms on JAX, with 69.04 MB scratch against 41.05 MB.
+   Every component and occupancy passed, including a nonzero initial
+   point duration and surviving half-step arrivals.
+4. [x] **Account for plan reuse.** [Six fresh processes](../measurements/kernel_limits/validation.md#reuse)
+   included compilation, first execution and candidate search. The
+   16-batch cost estimates were within 3.1% of measured totals. The
+   six-state schedule was estimated to beat JAX at batch 17 when
+   preselected and at batches 103–105 with search. Projection won at
+   batch one when preselected and needed 88–89 batches with search.
+
+**Next GPU work, in priority order**
+
+1. **Generalize exposure projection.** Test a benchmark adapter using
+   the solver's transition and sampling logic. Infer eligibility from
+   traced dependencies, common weights and reassociation permission.
+   Vary initial point durations per policy, component count and state
+   count. Measure execution time and additional scratch against JAX
+   and the existing Pallas solver.
+2. **Validate warp scheduling.** Check mixed schedules on more float32
+   models where the rule changes the default. Investigate the float64
+   regression separately.
+3. **Account for reuse when choosing a plan.** Compare total costs at
+   different batch counts, including compilation, candidate search,
+   first execution and warm calls.
+4. **Investigate duration tiling and kernel decomposition.** Test whether
+   splitting work across programs helps when the persistent kernel
+   reaches its limits. Preserve same-step arrivals and chained transfers.
+
+**Tree optimization is on the backlog.** Keep the existing ensembles
+as regression workloads. Revisit tree-specific optimization only when
+a concrete workload demonstrates a performance bottleneck.
+
+CPU policy blocking continues on its parallel track.
 
 ### General placement and optimization
 
@@ -547,7 +610,7 @@ measured, not built. A per-policy deferred period cost at most 0.6%, and
 evaluating a time threshold that depends on the policy cost at most 1.3%
 ([thresholds](../measurements/compiler/README.md#thresholds-that-depend-on-the-policy)).
 
-**Resume here.** The query migration is done for this release, and B1–B5
+**17 December checkpoint.** The query migration is done for this release, and B1–B5
 are closed. B6 has its evidence: within each plan, heuristic placement was
 within 0.6% of the best held-out candidate on all eight workload and engine
 combinations ([placement at 8,192 policies](../measurements/compiler/README.md#placement-at-8192-policies)).
@@ -566,10 +629,69 @@ at 8 and 4.3× at 80; 160 trees exceed the tracing budget. Eight states
 over 720 steps reached only 1.19×. Actual `ptxas` counts confirm spilling
 as the cause. The losing points spilled 1,252–5,900 bytes per thread with
 one warp, and the rescuing warp counts brought that down to 308–384
-([report](../measurements/kernel_limits/README.md)). **Next:** validate a
-warp rule based on spills (about 400 bytes) on more workloads, or add warps
-as a tuned candidate. Then take the dispatch decision. The deferred Q7 deprecation is open. Keep whole-plan tuning and automatic dispatch
-unchanged.
+([report](../measurements/kernel_limits/README.md)).
+
+**18 December — M2 [held-out validation](../measurements/kernel_limits/README.md#held-out-warp-validation).**
+On the RTX A4000 the first of 1, 2 and 4 warps with at most 400 bytes
+of spill stores per thread in every stage was fastest on all three new
+shapes. Six states selected one warp, twenty components and width 40
+selected two. At width 40 the median fell from 322.35 to 172.26 ms.
+All nine configurations passed the JAX comparison.
+
+**18 December — dispatch decision.** Keep the current automatic
+selection criteria in [`_pallas.py`](../../src/jact/_pallas.py), including
+the topology, callback and output checks. Revisit only with more evidence
+on interacting workloads. A speedup from changing one axis does not
+establish a safe range for combinations. Spill counts require compilation
+and stay separate from dispatch. Whole-plan tuning remains unchanged.
+Q7 deprecation remains deferred.
+
+**M2 follow-up.** In the [joint sweep](../measurements/kernel_limits/README.md#states-and-payment-components-together)
+six states with sixteen components tied within the observed ranges.
+Eight with sixteen took 689 ms on forced Pallas against 480 ms on JAX.
+The single-axis bounds cannot be combined. In the [warp search study](../measurements/kernel_limits/README.md#warp-search-and-plan-reuse)
+the estimated cost of compiling and inspecting candidates took 90
+additional calls to recover at predictor width 40 and 1,322 at twenty
+components. At 72 components all three counts exceeded the spill bound
+and JAX beat even the fastest Pallas candidate.
+
+**18 December — batch size and step count.** The [dispatch sweep](../measurements/kernel_limits/README.md#batch-size-and-step-count)
+crossed 256, 1,025 and 8,192 policies with 120, 360 and 720 monthly
+steps on both recurrent profiles and all three output layouts. All 54
+comparisons passed on the RTX A4000. Forced Pallas was 3.85–12.14×
+faster warm with no overlap in paired ranges. At 360 steps, recovering
+extra compilation took an estimated 73–138 calls at 256 policies,
+55–113 at 1,025 and 7–15 at 8,192.
+
+**18 December — compilation and reuse.** The [reuse estimates](../measurements/kernel_limits/dispatch.md#estimated-cost-with-repeated-calls)
+use the existing JAX 0.7.2 sweep. Including compilation and first execution,
+forced Pallas won 4 of 54 single calls. With one executable per workload
+it would win an estimated 48 of 54 comparisons at 100,000 policies and
+54 at one million. The JAX 0.4.38 comparison was dropped by request.
+
+**18 December — M2 [runtime stage traces](../measurements/kernel_limits/README.md#runtime-stage-traces).**
+All nine held-out configurations passed against JAX. At predictor width
+40, two warps reduced the final stage median from 214.06 to 70.57 ms
+with the same theoretical occupancy. Nsight Compute reported
+`ERR_NVGPUCTRPERM` on this host. The [counter run](../measurements/kernel_limits/profile_counters.sh)
+needs a CUDA 12 compatible profiler with access to hardware counters.
+
+**19 December — [Pallas follow-up](../measurements/kernel_limits/alternatives.md).**
+Choosing warps per stage brought the eight-state, sixteen-component case
+from 694 to 158 ms against 480 ms for JAX. Increasing warps slowed both
+small controls. Grouping 72 independent payment outputs into separate
+solves beat JAX warm but needed hundreds of calls to recover compilation.
+The 160-tree rejection applied to the unprepared candidate. Preparation
+passed within the existing tracing budget. The [validation](../measurements/kernel_limits/validation.md)
+covers the subsequent held-out comparisons.
+
+**Dispatch and profiling.** Keep the current dispatch envelope and leave warp
+search outside production tuning. Automatic selection still requires
+JAX 0.4.38. The 0.7.2 estimates inform explicit engine choices only.
+Any change to automatic selection requires a maintainer decision.
+The initial M2 sweep is complete. Defer runtime spill traffic, achieved
+occupancy and DRAM traffic until hardware counters are available.
+The [Pallas experiments](#pallas-gpu-optimization) use end-to-end times.
 
 **18 December — M5 [CPU policy blocks](../measurements/cpu_blocks/README.md).**
 At 8,192 float32 policies, solving blocks of 2,048 inside one JAX call
@@ -940,8 +1062,9 @@ duration-resolved states, sixteen separate components and width 32, at
 every measured step count (120–1,440) and batch size (256–32,768). It lost
 at sixteen states (0.89×) and thirty-two components (0.68×). In float64 on
 this GPU it was at most 3.1× faster and often slower. The static register
-estimate did not predict the crossover across axes. Still open: profiler
-counters, warps, tree ensembles and interacting combinations.
+estimate did not predict the crossover across axes. Warps, tree
+ensembles and interacting combinations are covered above. Hardware
+counter measurements are deferred.
 
 Deferred: native CPU code (M5), Mosaic and multi-GPU (M6),
 new query algorithms (M7); a prepared-value cache keyed on parameter
