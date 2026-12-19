@@ -175,7 +175,7 @@ def case(
         chosen = found[-1]
         result["projection"] = dict(
             tasks=len(chosen.tasks),
-            states=len(chosen.states),
+            states=len({s for s, _ in chosen.rows}),
             rejected=sorted(set(chosen.rejected.values())),
             rejected_count=len(chosen.rejected),
         )

@@ -59,6 +59,9 @@ CHUNKED_HAZARDS = 16
 # ... in stages holding at least this many cohort elements per thread. A
 # stage that fits in one chunk would only add memory traffic.
 CHUNKED_ELEMENTS = 2
+# Projected rates from which an exposure row pays in a sweep with the
+# cohorts in memory (see ``_projection``).
+PROJECTED_TASKS = 8
 
 
 def _where(condition, yes, no):
@@ -138,11 +141,13 @@ def solve(
 ) -> tuple[_SolverResult, Layout]:
     """Run the persistent kernel stages.
 
-    ``reassociate`` permits summing eligible grid payments over steps before
-    applying their rates (``_projection``). ``diagnostics`` receives the
-    chosen ``Projection``. ``chunk_payments`` evaluates grid payment rates
-    one chunk of lanes at a time inside each step; ``None`` chooses it from
-    the number of grid payment tasks. ``chunk_hazards`` keeps the cohorts
+    ``reassociate`` permits summing eligible state rates and transition
+    lumps over steps before applying their rates (``_projection``). With the
+    cohorts in memory only exposure rows serving ``PROJECTED_TASKS`` rates
+    are kept. ``diagnostics`` receives the chosen ``Projection``.
+    ``chunk_payments`` evaluates grid payment rates one chunk of lanes at a
+    time inside each step; ``None`` chooses it from the number of grid
+    payment tasks. ``chunk_hazards`` keeps the cohorts
     in memory and evaluates hazards, grid payments and event masses one
     chunk of lanes at a time; in those stages it replaces
     ``chunk_payments``. ``True`` applies it to every stage. ``None``
@@ -235,19 +240,17 @@ def solve(
             frozenset(event_kinds),
             labels,
         )
-        if diagnostics is not None:
-            diagnostics.append(projection)
-        if not projection.tasks:
-            projection = None
-    projected = projection.tasks if projection else frozenset()
-    exposure_states = projection.states if projection else ()
+
+    def grid_payments(projected):
+        return [
+            task
+            for task, (s, _, _) in tasks.items()
+            if s in moving and task not in event_kinds and task not in projected
+        ]
+
     # Grid payment weights staged per (state, edge), so that rates can be
     # evaluated over a few lanes at a time instead of the whole width.
-    grid_tasks = [
-        task
-        for task, (s, _, _) in tasks.items()
-        if s in moving and task not in event_kinds and task not in projected
-    ]
+    grid_tasks = grid_payments(projection.tasks if projection else frozenset())
     # ``True`` keeps every stage's cohorts in memory, ``None`` only stages
     # wider than one chunk (``stage_in_memory``) and ``False`` none.
     forced = chunk_hazards is True
@@ -262,6 +265,28 @@ def solve(
             or len(grid_tasks) >= CHUNKED_TASKS
         )
     chunk_hazards = bool(chunk_hazards) and bool(moving)
+    if projection is not None and chunk_hazards:
+        # With the cohorts in memory the sweep is bound by their traffic,
+        # and each exposure row adds one more load and store per cell and
+        # step. Measured on the RTX A4000 ring, a row pays only from
+        # ``PROJECTED_TASKS`` rates; fewer stay in the sweep.
+        projection = projection.prune(
+            lambda row, served: len(served) >= PROJECTED_TASKS,
+            "Too few rates share the exposure row to pay for its traffic.",
+        )
+        grid_tasks = grid_payments(projection.tasks)
+    if projection is not None:
+        if diagnostics is not None:
+            diagnostics.append(projection)
+        if not projection.tasks:
+            projection = None
+    projected = projection.tasks if projection else frozenset()
+    # Exposure rows per state or edge, indexed by duration cell (every cell
+    # and the tail if any).
+    exposure_rows = projection.rows if projection else ()
+    # The rows of states with an exact initial point, whose exposure is
+    # summed one chunk of steps at a time inside the loop.
+    series = tuple(r for r, (s, _) in enumerate(exposure_rows) if s in points)
 
     def stage_in_memory(width, warps):
         # Measured with every stage of 64-512 lanes at one warp: chunking
@@ -289,15 +314,7 @@ def solve(
         for task in grid_tasks
         if chunk_payments
     }
-    # Exposure rows: one per state indexed by duration cell (every cell and
-    # the tail if any), then one per exact initial point indexed by step.
     exposure_size = cells + int(compressed)
-    series_rows = {}
-    if projection is not None:
-        series_rows = {
-            s: len(exposure_states) + q
-            for q, s in enumerate(s for s in exposure_states if s in points)
-        }
     events = _event_operands(plan, inputs, points) if event_kinds else {}
     whole = shared_leaf_mask(inputs.covariates, plan.fields.shared)
     fields, constants, points, events = compat.forward(
@@ -488,6 +505,13 @@ def solve(
 
             return sample, at_grid, point_sample, point_values, left_cut
 
+        def exposed(row, weight, mass, h, total, factor):
+            """Exposure of ``mass`` in one step, with view weight ``weight``."""
+            if row[1] is None:
+                # A state rate earns the midpoint survivors over the step.
+                return (dt * weight) * (mass * jnp.exp(-0.5 * total))
+            return weight * (mass * (h[row[1]] * factor))
+
         def sweep(i, t, sample, at_grid, hazards, raw, first):
             """Advance every grid cohort in memory, one chunk of lanes at a time.
 
@@ -505,10 +529,7 @@ def solve(
                 else jnp.minimum(i // span + 1, width // span)
             )
             targets = sorted({target for s in moving for target, _ in rows[s]})
-            exposure_rows = (
-                {s: r for r, s in enumerate(exposure_states)} if projection else {}
-            )
-            scale = dt * first[len(first) - len(plan.views)] if projection else None
+            weight = first[len(first) - len(plan.views)] if projection else None
             scheduled = any(
                 event_kinds.get(task) == _KIND_SCHEDULED_EVENT for task in swept_tasks
             )
@@ -530,8 +551,15 @@ def solve(
                     else ()
                 )
                 flows = {}
+                # Issue every load before the first store. The exposure index
+                # is not affine in the lane, so the compiler cannot tell the
+                # rows apart and would order each load after earlier stores.
+                index = jnp.clip(ages, 0, exposure_size - 1)
+                masses = {s: cohort[p, r, j] for r, s in enumerate(moving)}
+                held = [exposure[p, r, index] for r in range(len(exposure_rows))]
+                stores = []
                 for r, s in enumerate(moving):
-                    mass = cohort[p, r, j]
+                    mass = masses[s]
                     h, total, factor = hazards(rows[s], values)
                     flows[s] = mass, h, total, factor
                     for (target, _), rate in zip(rows[s], h):
@@ -543,17 +571,16 @@ def solve(
                             ages == cells, alive, zero
                         )
                         alive = _where(ages < cells, alive, zero)
+                    stores.append((r, alive))
+                for r, alive in stores:
                     cohort[p, r, j] = alive
-                    if s in exposure_rows:
-                        r_e = exposure_rows[s]
-                        index = jnp.clip(ages, 0, exposure_size - 1)
-                        held = exposure[p, r_e, index]
-                        compat.masked_store(
-                            exposure,
-                            (p, r_e, index),
-                            held + scale * (mass * jnp.exp(-0.5 * total)),
-                            mask=(ages >= 0) & (ages < exposure_size),
-                        )
+                for r, row in enumerate(exposure_rows):
+                    compat.masked_store(
+                        exposure,
+                        (p, r, index),
+                        held[r] + exposed(row, weight, *flows[row[0]]),
+                        mask=(ages >= 0) & (ages < exposure_size),
+                    )
                 for task in swept_tasks:
                     s, edge, k = tasks[task]
                     mass, h, total, factor = flows[s]
@@ -598,10 +625,37 @@ def solve(
             # The next sweep and the outputs read slots from other lanes.
             compat.barrier()
 
+        def at_point(s, j):
+            # Every output at the exact point of state ``s`` in step ``j``.
+            t = clock(j)
+            d = seeds[s][1] + sampling.intensity.context.clock(t, dt)
+            return samplers(j, t)[3](s, d)
+
+        def contract_series(i, position, amounts, buffers):
+            """Contract the point exposure of the steps up to ``i``."""
+            lanes = jnp.arange(chunk, dtype=jnp.asarray(i).dtype)
+            j = jnp.minimum(i - position + lanes, i)
+            contributions = {}
+            for q, r in enumerate(series):
+                values = jax.vmap(partial(at_point, exposure_rows[r][0]))(j)
+                for task in projected:
+                    if projection.row(task) == r:
+                        k = tasks[task][2]
+                        contributions[task] = jnp.sum(buffers[q] * values[k])
+            # Component weights read neither the clock nor the step.
+            first = samplers(i, clock(i))[1](0)
+            amounts = jax.tree.map(
+                jnp.add,
+                amounts,
+                aggregate(False, first, contributions, scaled=False),
+            )
+            return amounts, tuple(jnp.zeros(chunk, inputs.dtype) for _ in buffers)
+
         def step(local, carry):
             i = local + start
-            cohorts, totals, logs, amounts, entries = carry
+            cohorts, totals, logs, amounts, entries, *buffers = carry
             entries = dict(entries)
+            position = jax.lax.rem(local, chunk)
             t = clock(i)
             tm = sampling.intensity.context.clock(t, dt)
             # Gather the reference linspace midpoints, including at jumps.
@@ -694,30 +748,44 @@ def solve(
                 )
                 exit_values = sample(tm, grid[grid.shape[0] - 1], fixed=1)
                 if projection is not None:
-                    # One exposure row per state, indexed by duration cell.
-                    # The previous step wrote these slots from other lanes.
-                    scale = dt * first[len(first) - len(plan.views)]
+                    # One exposure row per state or edge, indexed by duration
+                    # cell. The previous step wrote these slots from other lanes.
+                    weight = first[len(first) - len(plan.views)]
                     index = jnp.clip(age, 0, exposure_size - 1)
                     valid = (age >= 0) & (age < exposure_size)
                     if not in_memory:
                         compat.barrier()
-                    for r, s in enumerate(exposure_states):
+                    for r, row in enumerate(exposure_rows):
+                        s, edge = row
                         if not in_memory:
                             # The hazard sweep adds grid exposure itself.
-                            mass, _, _, total, _ = density_flows[s]
-                            row = exposure[p, r, index]
+                            mass, _, h, total, factor = density_flows[s]
+                            held = exposure[p, r, index]
                             compat.masked_store(
                                 exposure,
                                 (p, r, index),
-                                row + scale * (mass * jnp.exp(-0.5 * total)),
+                                held + exposed(row, weight, mass, h, total, factor),
                                 mask=valid,
                             )
-                        # Surviving arrivals earn half a step at entry.
-                        entries[s] += 0.5 * scale * arrivals[s]
-                    for s, r in series_rows.items():
-                        total = point_flows[s][3]
-                        mid = seeds[s][0] * jnp.exp(logs[s] - 0.5 * total)
-                        exposure[p, r, i] = scale * mid
+                        if edge is None:
+                            # Surviving arrivals earn half a step at entry.
+                            entries[r] += 0.5 * (dt * weight) * arrivals[s]
+                        else:
+                            # Chained exits pay at duration zero.
+                            h, factor = inflow_flows[s]
+                            entries[r] += weight * (raw[s] * (0.5 * h[edge]) * factor)
+                    chunk_lanes = jnp.arange(chunk, dtype=jnp.asarray(local).dtype)
+                    for q, r in enumerate(series):
+                        s, edge = exposure_rows[r]
+                        point, _, h, total, factor = point_flows[s]
+                        if edge is None:
+                            mid = seeds[s][0] * jnp.exp(logs[s] - 0.5 * total)
+                            value = (dt * weight) * mid
+                        else:
+                            value = exposed(
+                                exposure_rows[r], weight, point, h, total, factor
+                            )
+                        buffers[q] = _where(chunk_lanes == position, value, buffers[q])
                 chunk_values = {}
                 if chunked and not in_memory:
                     # Each lane writes its own weight, then reads other lanes'.
@@ -976,15 +1044,32 @@ def solve(
                                 else zero
                             )
 
-            return survivors, remaining, next_logs, amounts, entries
+            if series:
+                # Every chunk of steps and at the end of the stage, evaluate
+                # the rates at those steps' exact durations, one step per lane.
+                # A branch keeps the step loop flat; nesting it in a loop over
+                # chunks slowed kernels that keep the cohorts in registers.
+                amounts, buffers = jax.lax.cond(
+                    (position == chunk - 1) | (i == end - 1),
+                    partial(contract_series, i, position),
+                    lambda amounts, buffers: (amounts, buffers),
+                    amounts,
+                    tuple(buffers),
+                )
+            return survivors, remaining, next_logs, amounts, entries, *buffers
 
-        final = jax.lax.fori_loop(0, end - start, step, init)
+        final = jax.lax.fori_loop(
+            0,
+            end - start,
+            step,
+            (*init, *(jnp.zeros(chunk, inputs.dtype) for _ in series)),
+        )[:5]
         amounts = final[3]
         if projection is not None and end == steps:
             compat.barrier()
             # Rates and component weights read neither the clock nor the
-            # step. Exact points read their own clock. Emit each program
-            # once and contract one chunk of lanes at a time.
+            # step. Emit each program once and contract one chunk of lanes
+            # at a time.
             sample, at_grid, *_ = samplers(0, zero)
             first = at_grid(0)
             entry = (
@@ -992,49 +1077,39 @@ def solve(
                 if sampling.arrival_uses_grid
                 else sample(zero, grid[grid.shape[0] - 2], fixed=0)
             )
+            exit_values = sample(zero, grid[grid.shape[0] - 1], fixed=1)
             entries = final[4]
-            size = max(exposure_size, steps if series_rows else 0)
-
-            def at_point(s, j):
-                t = clock(j)
-                d = seeds[s][1] + sampling.intensity.context.clock(t, dt)
-                return samplers(j, t)[3](s, d)
 
             def contract(c, totals):
                 # Match the loop counter, which is int64 with JAX_ENABLE_X64.
                 j = c * chunk + jnp.arange(chunk, dtype=c.dtype)
                 index = jnp.minimum(j, exposure_size - 1)
                 values = jax.vmap(at_grid)(index)
-                by_duration = {
-                    s: _where(j < exposure_size, exposure[p, r, index], zero)
-                    for r, s in enumerate(exposure_states)
-                }
-                index = jnp.minimum(j, steps - 1)
-                held = {
-                    s: (
-                        _where(j < steps, exposure[p, r, index], zero),
-                        jax.vmap(partial(at_point, s))(index),
-                    )
-                    for s, r in series_rows.items()
-                }
+                by_duration = [
+                    _where(j < exposure_size, exposure[p, r, index], zero)
+                    for r in range(len(exposure_rows))
+                ]
                 totals = dict(totals)
                 for task in projected:
-                    s, _, k = tasks[task]
-                    totals[task] = totals[task] + by_duration[s] * values[k]
-                    if s in held:
-                        totals[task] = totals[task] + held[s][0] * held[s][1][k]
+                    k = tasks[task][2]
+                    totals[task] = (
+                        totals[task] + by_duration[projection.row(task)] * values[k]
+                    )
                 return totals
 
             totals = jax.lax.fori_loop(
                 0,
-                -(-size // chunk),
+                -(-exposure_size // chunk),
                 contract,
                 {task: jnp.zeros(chunk, inputs.dtype) for task in projected},
             )
             contributions = {}
             for task in projected:
-                s, _, k = tasks[task]
-                contributions[task] = jnp.sum(totals[task]) + entries[s] * entry[k]
+                _, edge, k = tasks[task]
+                at_entry = entry if edge is None else exit_values
+                contributions[task] = (
+                    jnp.sum(totals[task]) + entries[projection.row(task)] * at_entry[k]
+                )
             # The exposure rows already carry the common view weight.
             amounts = jax.tree.map(
                 jnp.add,
@@ -1113,9 +1188,7 @@ def solve(
     previous = None
     exposure = None
     if projection is not None:
-        rows_count = len(exposure_states) + len(series_rows)
-        length = max(exposure_size, steps if series_rows else 0)
-        exposure = jnp.zeros((n, rows_count, length), inputs.dtype)
+        exposure = jnp.zeros((n, len(exposure_rows), exposure_size), inputs.dtype)
     pv = {}
     streamed = {i: [] for i, stream in enumerate(interval) if stream}
     accumulators = tuple((scalar,) * len(v.sources) for v in plan.views)
@@ -1135,7 +1208,7 @@ def solve(
             {s: (scalar, scalar) for s in marginal},
             {s: scalar for s in points},
             accumulators,
-            {s: scalar for s in exposure_states},
+            {r: scalar for r in range(len(exposure_rows))},
         )
         stream_shape = {
             i: (jax.ShapeDtypeStruct((num_intervals, n), inputs.dtype),)

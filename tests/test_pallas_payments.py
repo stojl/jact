@@ -94,20 +94,25 @@ def model():
     return model, initial, payments
 
 
-PROJECTED = {"benefit", "policy"}
+# Disabled starts at exact initial points and receives arrivals, so the
+# projected rate and lump also sum point and entry exposure.
+PROJECTED = {"benefit", "policy", "death"}
 REJECTED = {
     "indexed": "The rate reads the clock.",
     "income": "A component weight reads the clock.",
     "premium": "The state has no duration grid.",
-    "death": "Transition payments are not projected.",
     "bonus": "Event payments are sampled once, not on the grid.",
     "wait": "Event payments are sampled once, not on the grid.",
 }
 # The unreachable state's payment is pruned before tracing.
 
 
-def run(payments, reassociate, chunk=None, hazards=None, **options):
-    """Query on forced Pallas or JAX. Return the result and the projection."""
+def run(payments, reassociate, chunk=None, hazards=None, rows=1, **options):
+    """Query on forced Pallas or JAX. Return the result and the projection.
+
+    ``rows`` is the number of projected rates from which an exposure row
+    pays in a sweep with the cohorts in memory.
+    """
     model_, initial, flows = model()
     engine = "jax" if reassociate is None else "pallas"
     solver = pointwise_solver(model_, engine=engine)
@@ -134,7 +139,10 @@ def run(payments, reassociate, chunk=None, hazards=None, **options):
         chunk_payments=chunk,
         chunk_hazards=hazards,
     )
-    with patch.object(_pallas, "solve", hook):
+    with (
+        patch.object(_pallas, "solve", hook),
+        patch.object(_pallas, "PROJECTED_TASKS", rows),
+    ):
         result = jax.device_get(jax.jit(solve)(DATES))
     return result, (found[-1] if found else None)
 
@@ -255,8 +263,28 @@ def test_chunked_hazards_match_reference(limits, reassociate):
         BY_COMPONENT, kinds=Payments(weight=discount, terminal=True, group_by="kind")
     )
     expected, _ = run(payments, None, **limits)
-    actual, _ = run(payments, reassociate, hazards=True, **limits)
+    actual, projection = run(payments, reassociate, hazards=True, **limits)
     check(expected, actual)
+    if reassociate:
+        assert projection is not None
+        assert {by_label(projection)[task] for task in projection.tasks} == PROJECTED
+
+
+@cuda
+@pytest.mark.native_pallas
+def test_sweep_keeps_rates_of_rows_that_do_not_pay():
+    # Each disabled row serves at most two rates, below the default.
+    expected, _ = run(BY_COMPONENT, None)
+    actual, projection = run(
+        BY_COMPONENT, True, hazards=True, rows=_pallas.PROJECTED_TASKS
+    )
+    check(expected, actual)
+    assert projection is not None and not projection.tasks
+    reason = "Too few rates share the exposure row to pay for its traffic."
+    names = by_label(projection)
+    assert {names[t] for t, r in projection.rejected.items() if r == reason} == (
+        PROJECTED
+    )
 
 
 @cuda
