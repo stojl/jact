@@ -4,7 +4,9 @@ The private ``reassociate`` hook of ``_pallas.solve`` sums eligible grid,
 initial point and arrival terms over steps before applying their rates.
 Eligibility is read from the traced program, so the same model mixes
 projected tasks with tasks that must stay in the step loop. The private
-``chunk_payments`` hook evaluates grid payment rates a few lanes at a time.
+``chunk_payments`` hook evaluates grid payment rates a few lanes at a time;
+``chunk_hazards`` keeps the cohorts in memory and evaluates every grid output
+that way.
 """
 
 from functools import partial
@@ -104,7 +106,7 @@ REJECTED = {
 # The unreachable state's payment is pruned before tracing.
 
 
-def run(payments, reassociate, chunk=None, **options):
+def run(payments, reassociate, chunk=None, hazards=None, **options):
     """Query on forced Pallas or JAX. Return the result and the projection."""
     model_, initial, flows = model()
     engine = "jax" if reassociate is None else "pallas"
@@ -130,6 +132,7 @@ def run(payments, reassociate, chunk=None, **options):
         reassociate=bool(reassociate),
         diagnostics=found,
         chunk_payments=chunk,
+        chunk_hazards=hazards,
     )
     with patch.object(_pallas, "solve", hook):
         result = jax.device_get(jax.jit(solve)(DATES))
@@ -230,6 +233,29 @@ def test_chunked_payments_match_reference(limits, reassociate):
     )
     expected, _ = run(payments, None, **limits)
     actual, _ = run(payments, reassociate, chunk=True, **limits)
+    check(expected, actual)
+
+
+@cuda
+@pytest.mark.native_pallas
+@pytest.mark.parametrize("reassociate", [False, True], ids=["strict", "projected"])
+@pytest.mark.parametrize(
+    "limits",
+    [
+        {},
+        {"probability_duration_limit": 0.5},
+        {"payment_duration_limit": 1.0},
+        {"intensity_duration_limit": 2.0, "probability_duration_limit": 0.5},
+    ],
+    ids=["full", "compressed", "payment-limit", "both-limits"],
+)
+def test_chunked_hazards_match_reference(limits, reassociate):
+    # Cohorts in memory: grid rates, lumps, both events and projected exposure.
+    payments = dict(
+        BY_COMPONENT, kinds=Payments(weight=discount, terminal=True, group_by="kind")
+    )
+    expected, _ = run(payments, None, **limits)
+    actual, _ = run(payments, reassociate, hazards=True, **limits)
     check(expected, actual)
 
 

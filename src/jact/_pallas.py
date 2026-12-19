@@ -53,6 +53,12 @@ from .solver import (
 
 # Grid payment tasks from which each step evaluates their rates by chunks.
 CHUNKED_TASKS = 16
+# Hazards on duration grids from which the cohorts are kept in memory and
+# each step evaluates every grid output by chunks of lanes ...
+CHUNKED_HAZARDS = 16
+# ... in stages holding at least this many cohort elements per thread. A
+# stage that fits in one chunk would only add memory traffic.
+CHUNKED_ELEMENTS = 2
 
 
 def _where(condition, yes, no):
@@ -128,6 +134,7 @@ def solve(
     reassociate=False,
     diagnostics=None,
     chunk_payments=None,
+    chunk_hazards=None,
 ) -> tuple[_SolverResult, Layout]:
     """Run the persistent kernel stages.
 
@@ -135,7 +142,14 @@ def solve(
     applying their rates (``_projection``). ``diagnostics`` receives the
     chosen ``Projection``. ``chunk_payments`` evaluates grid payment rates
     one chunk of lanes at a time inside each step; ``None`` chooses it from
-    the number of grid payment tasks. All three are private benchmark hooks.
+    the number of grid payment tasks. ``chunk_hazards`` keeps the cohorts
+    in memory and evaluates hazards, grid payments and event masses one
+    chunk of lanes at a time; in those stages it replaces
+    ``chunk_payments``. ``True`` applies it to every stage. ``None``
+    chooses it from the number of grid hazards and grid payment tasks,
+    unless ``chunk_payments`` is given, and then only in stages holding
+    ``CHUNKED_ELEMENTS`` cohort elements per thread. All four are private
+    benchmark hooks.
     """
     sampling = SamplingPlan.build(
         inputs.duration_mid,
@@ -234,10 +248,38 @@ def solve(
         for task, (s, _, _) in tasks.items()
         if s in moving and task not in event_kinds and task not in projected
     ]
+    # ``True`` keeps every stage's cohorts in memory, ``None`` only stages
+    # wider than one chunk (``stage_in_memory``) and ``False`` none.
+    forced = chunk_hazards is True
+    if chunk_hazards is None:
+        # Measured on the RTX A4000 ring: from 16 grid hazards chunking saved
+        # 16-83%. With four or eight it saved 6-8% but doubled scratch, since
+        # the cohorts otherwise stay in registers. From 16 grid payment tasks
+        # the cohort rows replace the staging rows at the same scratch and
+        # saved 6-41%. An explicit ``chunk_payments`` keeps the registers.
+        chunk_hazards = chunk_payments is None and (
+            sum(len(rows[s]) for s in moving) >= CHUNKED_HAZARDS
+            or len(grid_tasks) >= CHUNKED_TASKS
+        )
+    chunk_hazards = bool(chunk_hazards) and bool(moving)
+
+    def stage_in_memory(width, warps):
+        # Measured with every stage of 64-512 lanes at one warp: chunking
+        # narrow stages too was fastest without a ring and within 5% on rings.
+        return chunk_hazards and (
+            forced or width // (32 * warps) >= CHUNKED_ELEMENTS
+        )
+
     if chunk_payments is None:
         # Measured on the RTX A4000: from 16 tasks the full-width rates
         # dominate compilation and spill; below 8 staging costs more.
         chunk_payments = len(grid_tasks) >= CHUNKED_TASKS
+    # Tasks on duration grids whose cohort sums the hazard sweep accumulates.
+    swept_tasks = (
+        [task for task in tasks if tasks[task][0] in moving and task not in projected]
+        if chunk_hazards
+        else []
+    )
     staged = {}
     for task in grid_tasks if chunk_payments else ():
         s, edge, _ = tasks[task]
@@ -280,6 +322,7 @@ def solve(
         previous,
         exposure,
         staging,
+        cohort,
         out,
         streams,
         checkpoint,
@@ -289,6 +332,7 @@ def solve(
         end,
         width,
         chunk,
+        in_memory,
     ):
         p = pl.program_id(0)
         evaluate = callbacks.bind(program, p, fields, constants, whole)
@@ -313,6 +357,13 @@ def solve(
             if start
             else jax.tree.map(initialize, layout)
         )
+        # With chunked hazards the cohorts live in memory, one row per state.
+        row_of = {s: r for r, s in enumerate(moving)} if in_memory else {}
+        if in_memory:
+            for s, r in row_of.items():
+                cohort[p, r, slot] = init[0][s]
+            init = ({}, *init[1:])
+            compat.barrier()
 
         def aggregate(event, values, contributions, scaled=True):
             weights = values[weight_start:]
@@ -437,6 +488,116 @@ def solve(
 
             return sample, at_grid, point_sample, point_values, left_cut
 
+        def sweep(i, t, sample, at_grid, hazards, raw, first):
+            """Advance every grid cohort in memory, one chunk of lanes at a time.
+
+            Each lane loads its cohorts, evaluates every callback output once
+            for all states and stores its survivors. Raw arrivals are added
+            to ``raw``. Return the cohort sums of the swept tasks and, on a
+            ring, the survivors leaving the tail cell.
+            """
+            span = min(chunk, width)
+            lanes = jnp.arange(span, dtype=jnp.asarray(i).dtype)
+            # Without a ring, slots above the step hold no mass yet.
+            count = (
+                width // span
+                if compressed
+                else jnp.minimum(i // span + 1, width // span)
+            )
+            targets = sorted({target for s in moving for target, _ in rows[s]})
+            exposure_rows = (
+                {s: r for r, s in enumerate(exposure_states)} if projection else {}
+            )
+            scale = dt * first[len(first) - len(plan.views)] if projection else None
+            scheduled = any(
+                event_kinds.get(task) == _KIND_SCHEDULED_EVENT for task in swept_tasks
+            )
+            keys = (
+                [("raw", target) for target in targets]
+                + [("task", task) for task in swept_tasks]
+                + [("tail", s) for s in moving if compressed]
+            )
+
+            def body(c, acc):
+                acc = dict(acc)
+                j = c * span + lanes
+                ages = ((i - j) & (width - 1)) if compressed else i - j
+                cell = jnp.minimum(ages, cells) if compressed else jnp.maximum(ages, 0)
+                values = jax.vmap(at_grid)(cell)
+                lefts = (
+                    jax.vmap(lambda q: sample(t, left_grid[q], q))(cell)
+                    if scheduled
+                    else ()
+                )
+                flows = {}
+                for r, s in enumerate(moving):
+                    mass = cohort[p, r, j]
+                    h, total, factor = hazards(rows[s], values)
+                    flows[s] = mass, h, total, factor
+                    for (target, _), rate in zip(rows[s], h):
+                        acc["raw", target] = acc["raw", target] + mass * (rate * factor)
+                    alive = _survive_density(mass, total)
+                    if compressed:
+                        # Survivors at age K join the next oldest cohort.
+                        acc["tail", s] = acc["tail", s] + _where(
+                            ages == cells, alive, zero
+                        )
+                        alive = _where(ages < cells, alive, zero)
+                    cohort[p, r, j] = alive
+                    if s in exposure_rows:
+                        r_e = exposure_rows[s]
+                        index = jnp.clip(ages, 0, exposure_size - 1)
+                        held = exposure[p, r_e, index]
+                        compat.masked_store(
+                            exposure,
+                            (p, r_e, index),
+                            held + scale * (mass * jnp.exp(-0.5 * total)),
+                            mask=(ages >= 0) & (ages < exposure_size),
+                        )
+                for task in swept_tasks:
+                    s, edge, k = tasks[task]
+                    mass, h, total, factor = flows[s]
+                    kind = event_kinds.get(task)
+                    if kind == _KIND_SCHEDULED_EVENT:
+                        term = mass * lefts[k]
+                    elif kind == _KIND_DURATION_EVENT:
+                        at = timings[task][0]
+                        term = _where((at >= 0) & (ages == at), mass, zero)
+                    elif edge is None:
+                        term = dt * (mass * jnp.exp(-0.5 * total)) * values[k]
+                    else:
+                        term = mass * (h[edge] * factor) * values[k]
+                    acc["task", task] = acc["task", task] + term
+                return acc
+
+            acc = jax.lax.fori_loop(
+                0, count, body, {key: jnp.zeros(span, inputs.dtype) for key in keys}
+            )
+            for target in targets:
+                raw[target] += jnp.sum(acc["raw", target])
+            swept = {task: jnp.sum(acc["task", task]) for task in swept_tasks}
+            tails = {s: jnp.sum(acc["tail", s]) for s in moving if compressed}
+            return swept, tails
+
+        def settle(i, arrivals, chained, tails):
+            """Add arrivals and the tail to the cohorts the sweep stored."""
+            # Other lanes wrote these slots during the sweep.
+            compat.barrier()
+            current = i & (width - 1)
+            for s, r in row_of.items():
+                left, right = _split_midpoint_inflow(arrivals[s])
+                young = right
+                if compressed:
+                    oldest = (i - (cells - 1)) & (width - 1)
+                    if cells == 1:
+                        young = tails[s] + right
+                    else:
+                        cohort[p, r, oldest] = cohort[p, r, oldest] + tails[s]
+                cohort[p, r, current] = cohort[p, r, current] + young
+                cohort[p, r, (i + 1) & (width - 1)] = left + chained[s]
+            # The next sweep and the outputs read slots from other lanes.
+            compat.barrier()
+
         def step(local, carry):
             i = local + start
             cohorts, totals, logs, amounts, entries = carry
@@ -450,7 +611,9 @@ def solve(
 
             sample, at_grid, point_sample, point_values, left_cut = samplers(i, t)
 
-            grid_values = jax.vmap(at_grid)(grid_index) if moving else ()
+            grid_values = (
+                jax.vmap(at_grid)(grid_index) if moving and not in_memory else ()
+            )
             first = at_grid(0)
             raw = [zero] * len(rows)
             chained = [zero] * len(rows)
@@ -466,9 +629,13 @@ def solve(
                 total = sum(h, zero)
                 return h, total, _transfer_factor(total)
 
+            swept, tails = {}, {}
+            if in_memory:
+                swept, tails = sweep(i, t, sample, at_grid, hazards, raw, first)
+
             # Accumulate all raw arrivals before computing any chained exit.
             for s, row in enumerate(rows):
-                if s not in empty:
+                if s not in empty and s not in row_of:
                     compact = s in marginal
                     values = first if compact else grid_values
                     h, total, factor = hazards(row, values)
@@ -512,7 +679,9 @@ def solve(
                 left_values = sample(t, left_grid[0], left=True)
                 left_cells = (
                     jax.vmap(lambda j: sample(t, left_grid[j], j))(grid_index)
-                    if moving and _KIND_SCHEDULED_EVENT in event_kinds.values()
+                    if moving
+                    and not in_memory
+                    and _KIND_SCHEDULED_EVENT in event_kinds.values()
                     else ()
                 )
             if tasks:
@@ -530,16 +699,19 @@ def solve(
                     scale = dt * first[len(first) - len(plan.views)]
                     index = jnp.clip(age, 0, exposure_size - 1)
                     valid = (age >= 0) & (age < exposure_size)
-                    compat.barrier()
+                    if not in_memory:
+                        compat.barrier()
                     for r, s in enumerate(exposure_states):
-                        mass, _, _, total, _ = density_flows[s]
-                        row = exposure[p, r, index]
-                        compat.masked_store(
-                            exposure,
-                            (p, r, index),
-                            row + scale * (mass * jnp.exp(-0.5 * total)),
-                            mask=valid,
-                        )
+                        if not in_memory:
+                            # The hazard sweep adds grid exposure itself.
+                            mass, _, _, total, _ = density_flows[s]
+                            row = exposure[p, r, index]
+                            compat.masked_store(
+                                exposure,
+                                (p, r, index),
+                                row + scale * (mass * jnp.exp(-0.5 * total)),
+                                mask=valid,
+                            )
                         # Surviving arrivals earn half a step at entry.
                         entries[s] += 0.5 * scale * arrivals[s]
                     for s, r in series_rows.items():
@@ -547,7 +719,7 @@ def solve(
                         mid = seeds[s][0] * jnp.exp(logs[s] - 0.5 * total)
                         exposure[p, r, i] = scale * mid
                 chunk_values = {}
-                if chunked:
+                if chunked and not in_memory:
                     # Each lane writes its own weight, then reads other lanes'.
                     compat.barrier()
                     for (s, edge), r in staged.items():
@@ -592,7 +764,9 @@ def solve(
                 for task, (s, edge, k) in tasks.items():
                     value = zero
                     if event_kinds.get(task) == _KIND_SCHEDULED_EVENT:
-                        if s in density_flows:
+                        if task in swept:
+                            value = swept[task]
+                        elif s in density_flows:
                             values = left_values if s in marginal else left_cells
                             value = jnp.sum(density_flows[s][0] * values[k])
                         if s in point_flows:
@@ -609,7 +783,9 @@ def solve(
                         continue
                     if event_kinds.get(task) == _KIND_DURATION_EVENT:
                         cell, target, trigger = timings[task]
-                        if s in moving:
+                        if task in swept:
+                            value = swept[task]
+                        elif s in moving:
                             value = jnp.sum(
                                 _where((cell >= 0) & (age == cell), cohorts[s], zero)
                             )
@@ -620,7 +796,9 @@ def solve(
                             value * sample(t, context.clamp(target))[k]
                         )
                         continue
-                    if task in chunk_values:
+                    if task in swept:
+                        value = swept[task]
+                    elif task in chunk_values:
                         value = chunk_values[task]
                     elif s in density_flows and task not in projected:
                         mass, values, rates, total, factor = density_flows[s]
@@ -656,7 +834,9 @@ def solve(
                     )
                 amounts = jax.tree.map(jnp.add, amounts, step_values)
 
-            for s in moving:
+            if in_memory:
+                settle(i, arrivals, chained, tails)
+            for s in moving if not in_memory else ():
                 left, right = _split_midpoint_inflow(arrivals[s])
                 alive = survivors[s]
                 if compressed:
@@ -674,6 +854,10 @@ def solve(
                 remaining[s] = _add_inflow(
                     remaining[s][0], remaining[s][1], arrivals[s] + chained[s]
                 )
+
+            def density(s):
+                # Survivors of a grid state after this step's arrivals.
+                return cohort[p, row_of[s], slot] if in_memory else survivors[s]
 
             emit = jax.lax.rem(i + 1, record) == 0
             if streams:
@@ -723,7 +907,7 @@ def solve(
                             if s in marginal:
                                 mass += remaining[s][0] + remaining[s][1]
                             elif s in moving:
-                                values = survivors[s]
+                                values = density(s)
                                 if weighted:
                                     values *= held.astype(inputs.dtype) / per_unit
                                 if minimum:
@@ -751,7 +935,7 @@ def solve(
                                 if record_logs:
                                     out[("logs", states[s])][k, p] = next_logs[s]
                         if write_grid:
-                            values = survivors[s]
+                            values = density(s)
                             if not compressed:
                                 # The last step can leave an extra cohort at
                                 # age n_steps. Merge it into the final cell.
@@ -770,7 +954,7 @@ def solve(
                             if s in marginal:
                                 mass = remaining[s][0] + remaining[s][1]
                             elif s in moving:
-                                values = survivors[s]
+                                values = density(s)
                                 if restriction is not None:
                                     # Fold overflow into the last full-history cell.
                                     age = (
@@ -787,7 +971,7 @@ def solve(
                             )
                         if write_tail:
                             out[tail_key][k, p, s] = (
-                                jnp.sum(_where(duration == cells, survivors[s], zero))
+                                jnp.sum(_where(duration == cells, density(s), zero))
                                 if compressed
                                 else zero
                             )
@@ -861,6 +1045,8 @@ def solve(
             for ref, amount in zip(refs, amounts[idx]):
                 ref[p] = amount
         if checkpoint is not None:
+            if in_memory:
+                final = ({s: cohort[p, r, slot] for s, r in row_of.items()}, *final[1:])
 
             def store(ref, value):
                 if ref.ndim == 1:
@@ -934,6 +1120,7 @@ def solve(
     streamed = {i: [] for i, stream in enumerate(interval) if stream}
     accumulators = tuple((scalar,) * len(v.sources) for v in plan.views)
     for start, end, width, count, warps in physical.stages:
+        memory = stage_in_memory(width, warps)
         output = {
             leaf.path: jax.ShapeDtypeStruct((count, n, *leaf.dimensions), inputs.dtype)
             for leaf in leaves
@@ -961,9 +1148,14 @@ def solve(
             for i, stream in enumerate(interval)
             if not stream and end == steps
         }
-        exposure, _, prob, streams, previous, pv = pl.pallas_call(
+        exposure, _, _, prob, streams, previous, pv = pl.pallas_call(
             partial(
-                kernel, start=start, end=end, width=width, chunk=32 * warps
+                kernel,
+                start=start,
+                end=end,
+                width=width,
+                chunk=32 * warps,
+                in_memory=memory,
             ),
             grid=(n,),
             out_shape=(
@@ -971,7 +1163,10 @@ def solve(
                 if exposure is not None
                 else None,
                 jax.ShapeDtypeStruct((n, len(staged), width), inputs.dtype)
-                if staged
+                if staged and not memory
+                else None,
+                jax.ShapeDtypeStruct((n, len(moving), width), inputs.dtype)
+                if memory
                 else None,
                 output,
                 stream_shape,

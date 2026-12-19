@@ -1,12 +1,13 @@
 # Jact development roadmap
 
-**19 December 2026 · Working tree at `71dba0e` on `perf/gpu-solver-throughput`**
+**19 December 2026 · Working tree at `1be12c5` on `perf/gpu-solver-throughput`**
 
 **Phase 3 is active.** [Pallas GPU experiments](#pallas-gpu-optimization)
 found gains from mixed warp schedules in float32 and from projecting
-independent payment rates onto shared exposure. Forced Pallas now evaluates
-many payment rates by chunks of lanes, which cut compilation from minutes
-to seconds.
+independent payment rates onto shared exposure. Forced Pallas now keeps
+cohorts in memory and evaluates hazards and payment rates by chunks of
+lanes from 16 grid hazards or payment tasks. This cut compilation from
+minutes to seconds and made sixteen states 6× as fast.
 The runtime track (A1–A5) is complete. The
 [correctness checks](#compiler-correctness) passed. The first [combined placement comparison](#general-placement-and-optimization)
 passed on CUDA. Q4 and B2–B4 are implemented in the experimental interface. Q6 now
@@ -32,7 +33,7 @@ from model families. [Next steps](#next-steps) fixes the combined order.
 | Phase 3 milestone | Current scope | Remaining work |
 | --- | --- | --- |
 | C1–C6, M1 | Graph analysis separated from placement (B1). Opt-in preparation inside solves, floating-point policy, nested dependency analysis and duration regions (B2–B5). | Extend evaluation domains. |
-| M2, M3 | Persistent kernel sweep complete. Mixed warp schedules, preparation, chunked payments and exposure projection improved selected workloads on the RTX A4000. | [Pallas follow-up](#pallas-gpu-optimization) on hazard-bound kernels, a warp rule after projection and reuse-aware plan choice. |
+| M2, M3 | Persistent kernel sweep complete. Mixed warp schedules, preparation, chunked payments and hazards and exposure projection improved selected workloads on the RTX A4000. | [Pallas follow-up](#pallas-gpu-optimization): a warp rule after chunking and projection, and reuse-aware plan choice. |
 | C7, Q1–Q2, Q4 | Queries and built-in legacy outputs share one IR. Aligned arithmetic and policy reductions are available. | A supported route for custom reducers before retirement (Q7). |
 | C8 | Derived-field pruning, output byte checks, scratch bounds and storage chosen per state (Q6). | Window storage on Pallas, duplicate output streams and further query-driven optimization (Q6). |
 | C9, M3 | Duration region tables and optional tuning across three whole-plan candidates (B6). Heuristic placement within 0.6% of best on held-out batches. | Revisit dispatch after further joint measurements. |
@@ -386,7 +387,8 @@ bind `compile_rates` by hand as comparators.
 **19 December experiments.** The [validation report](../measurements/kernel_limits/validation.md)
 follows the [initial measurements](../measurements/kernel_limits/alternatives.md).
 The [projection report](../measurements/kernel_limits/projection.md) covers
-items 5 and 6.
+items 5 and 6, the [hazard report](../measurements/kernel_limits/hazards.md)
+item 7.
 Keep automatic dispatch and production tuning unchanged.
 
 1. [x] **Validate per-stage warp schedules.** [Sixteen comparisons](../measurements/kernel_limits/validation-tables.md#schedules)
@@ -434,21 +436,32 @@ Keep automatic dispatch and production tuning unchanged.
    warm median from 1,743 to 156 ms. All measured default compilations
    now take at most 39 s. The staging buffer costs 24–103 MB at 8,192
    policies. Dispatch is unchanged.
+7. [x] **Chunk hazard evaluation.** From 16 grid hazards or 16 grid
+   payment tasks, forced Pallas keeps one cohort row per grid state in
+   memory. Each step loops over chunks of `32 × warps` lanes to evaluate
+   hazards, payment rates and event masses and store survivors, then
+   adds arrivals and the ring tail between two barriers. At 8,192 float32
+   policies sixteen states with sixteen components took 268.67 ms against
+   1,603.49 ms before and 1,039.50 ms on JAX; eight states took 109.01
+   against 345.26 ms. Spills at sixteen states fell from 6,348 to at most
+   28 bytes per thread and compilation from 30.5 to 20.3 s. Rings of
+   64–128 lanes at eight states were about 5% slower. Without payment
+   staging to replace, the rows double scratch. Dispatch is unchanged.
 
 **Next GPU work, in priority order**
 
-1. **Chunk hazard evaluation.** With six to sixteen states the hazards
-   dominate time, spills and compilation. This needs cohorts in memory.
-2. **Validate warp scheduling.** Check mixed schedules on more float32
+1. **Validate warp scheduling.** Check mixed schedules on more float32
    models where the rule changes the default, and derive a rule that
    holds after chunking and projection. Investigate the float64
    regression separately.
-3. **Account for reuse when choosing a plan.** Compare total costs at
+2. **Account for reuse when choosing a plan.** Compare total costs at
    different batch counts, including compilation, candidate search,
    first execution and warm calls.
-4. **Reduce projection scratch.** Contract the initial point series
-   every chunk of steps and project transition lumps per edge.
-5. **Investigate duration tiling and kernel decomposition.** Test whether
+3. **Reduce projection cost.** With chunked hazards, projection made
+   eight states with sixteen components 2.2× slower. Add exposure in the
+   sweep only where it pays, contract the initial point series every chunk
+   of steps and project transition lumps per edge.
+4. **Investigate duration tiling and kernel decomposition.** Test whether
    splitting work across programs helps when the persistent kernel
    reaches its limits. Preserve same-step arrivals and chained transfers.
 

@@ -6,7 +6,9 @@ reuse. The earlier measurements below use their original configurations.
 
 The [projection report](projection.md) adds chunked payment rates, which
 cut compilation at many components from minutes to seconds, and a generic
-exposure projection.
+exposure projection. The [hazard report](hazards.md) keeps the cohorts in
+memory and chunks every grid output, which removes the spills from eight
+states and beats JAX by about 4× at twelve and sixteen.
 
 The [sweep](../../../benchmarks/benchmark_kernel_limits.py) compares forced
 Pallas with ordinary JAX on the same pointwise models. It varies one axis at

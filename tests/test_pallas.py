@@ -678,6 +678,83 @@ def test_native_probability_grids(steps, cutoff):
 @cuda
 @pytest.mark.native_pallas
 @pytest.mark.parametrize(
+    "output,limits",
+    [
+        (jact.probability.Full(), {}),
+        (jact.probability.Full(), {"probability_duration_limit": 0.35}),
+        (jact.probability.Full(), {"probability_duration_limit": 0.0}),
+        (jact.probability.StateProbability(), {}),
+        (jact.probability.StateProbability(), {"probability_duration_limit": 0.35}),
+        (
+            jact.probability.Tail(),
+            {
+                "intensity_duration_limit": 0.1,
+                "payment_duration_limit": 0.2,
+                "probability_duration_limit": 0.15,
+            },
+        ),
+        (None, {}),
+    ],
+    ids=["full", "ring", "one-cell", "state", "state-ring", "limits", "payments"],
+)
+def test_chunked_hazards(monkeypatch, output, limits):
+    """Cohorts in memory across stages, events on grids and ring tails."""
+    from jact import _pallas
+
+    model, args = _events()
+    args.update(probability=output, **limits)
+    solver = pointwise_solver(model, engine="pallas")
+    calls = []
+
+    def chunked(*args, **kwargs):
+        calls.append(kwargs.setdefault("chunk_hazards", True))
+        return original(*args, **kwargs)
+
+    original = _pallas.solve
+    monkeypatch.setattr(_pallas, "solve", chunked)
+    # Trace under jit, so the patched solve is not hidden by a cached executable.
+    actual = jax.jit(lambda: solver.solve(**args))()
+    assert calls and all(calls)
+    _check(actual, model.solve(**args), None)
+
+
+@cuda
+@pytest.mark.native_pallas
+@pytest.mark.parametrize(
+    "output",
+    [jact.probability.StateProbability(), None],
+    ids=["state", "payments"],
+)
+def test_chunked_hazards_by_stage(monkeypatch, output):
+    """The first stage keeps its cohorts in registers, the later in memory.
+
+    Density output runs in one stage and is covered by forced chunking.
+    """
+    from functools import partial
+
+    from jact import _pallas
+
+    model, args = _events()
+    args["probability"] = output
+    solver = pointwise_solver(model, engine="pallas")
+    stages = []
+
+    def kernel(fn, *args, **kwargs):
+        if "in_memory" in kwargs:
+            stages.append((kwargs["width"], kwargs["in_memory"]))
+        return partial(fn, *args, **kwargs)
+
+    monkeypatch.setattr(_pallas, "partial", kernel)
+    monkeypatch.setattr(_pallas, "CHUNKED_HAZARDS", 1)
+    monkeypatch.setattr(_pallas, "CHUNKED_ELEMENTS", 4)
+    actual = jax.jit(lambda: solver.solve(**args))()
+    assert stages[-3:] == [(64, False), (128, True), (256, True)]
+    _check(actual, model.solve(**args), None)
+
+
+@cuda
+@pytest.mark.native_pallas
+@pytest.mark.parametrize(
     "output",
     [
         jact.probability.Density(),

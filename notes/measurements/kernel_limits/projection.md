@@ -111,7 +111,7 @@ and after 62 at eight states.
 - The point series could be contracted every chunk of steps to remove its
   policies × points × steps scratch. This is not built.
 - With eight states hazards dominate and projection alone gains about 5%.
-  Chunking the hazard evaluation needs cohorts in memory, not registers.
+  [Chunked hazards](hazards.md) keep the cohorts in memory instead.
 
 ## Reproduction
 
