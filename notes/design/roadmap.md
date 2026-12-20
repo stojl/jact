@@ -396,9 +396,17 @@ bind `compile_rates` by hand as comparators.
 
 ## Next steps
 
-**Open work, 20 December.** No step can proceed without a decision or
-hardware. The GPU track has no open step (items 13–16 below). The
-[placement track](#general-placement-and-optimization) waits on
+**Direction from 20 December: compute less.** Further performance work
+comes from the mathematical compiler reducing the work a solve needs, with
+the persistent Pallas kernel as the mature baseline. The [compute-less
+roadmap](compute_less_roadmap.md) inventories the compiler's capabilities
+and orders the work. It starts with exact minimal duration domains: in a
+first [controlled experiment](../measurements/compute_less/README.md) an
+exact 10-year domain, set by hand, saved 20% on Pallas and 46% on JAX on
+income protection.
+
+**Other open work, 20 December.** The GPU track has no open step (items
+13–16 below). The [placement track](#general-placement-and-optimization) waits on
 maintainer decisions: widening automatic dispatch, replacing whole-plan
 tuning and deprecating legacy outputs. Its runtime counters need a
 profiler with counter access. The next CPU experiment is on hold by

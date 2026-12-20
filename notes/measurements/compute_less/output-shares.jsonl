@@ -1,0 +1,7 @@
+{"engine": "pallas", "case": "occupancy+payments", "ms": 16.92, "scratch_mb": 38.8}
+{"engine": "pallas", "case": "occupancy", "ms": 14.44, "scratch_mb": 38.6}
+{"engine": "pallas", "case": "payments", "ms": 16.08, "scratch_mb": 36.8}
+{"engine": "pallas", "case": "occupancy+payments, projected", "ms": 16.86, "scratch_mb": 38.8}
+{"engine": "jax", "case": "occupancy+payments", "ms": 85.65, "scratch_mb": 50.6}
+{"engine": "jax", "case": "occupancy", "ms": 73.42, "scratch_mb": 50.6}
+{"engine": "jax", "case": "payments", "ms": 81.0, "scratch_mb": 47.6}
