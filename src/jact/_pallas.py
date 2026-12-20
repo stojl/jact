@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from functools import partial
 from typing import cast
 
@@ -139,7 +138,6 @@ def solve(
     diagnostics=None,
     chunk_payments=None,
     chunk_hazards=None,
-    steps_per_pass=None,
 ) -> tuple[_SolverResult, Layout]:
     """Run the persistent kernel stages.
 
@@ -155,11 +153,7 @@ def solve(
     ``chunk_payments``. ``True`` applies it to every stage. ``None``
     chooses it from the number of grid hazards and grid payment tasks,
     unless ``chunk_payments`` is given, and then only in stages holding
-    ``CHUNKED_ELEMENTS`` cohort elements per thread. ``steps_per_pass``
-    advances the cohorts in memory that many steps between one load and one
-    store; it is reduced to divide every recording interval, and applies
-    only without events or projection and, on a ring, below its cells. One
-    step per pass measures the overhead of that path. All five are private
+    ``CHUNKED_ELEMENTS`` cohort elements per thread. All four are private
     benchmark hooks.
     """
     sampling = SamplingPlan.build(
@@ -323,18 +317,6 @@ def solve(
         if chunk_payments
     }
     exposure_size = cells + int(compressed)
-    block_steps = 0
-    if steps_per_pass and chunk_hazards and projection is None and not event_kinds:
-        # Records and interval cashflows are written only at block ends.
-        block_steps = math.gcd(
-            steps_per_pass,
-            record,
-            *periods,
-            *(period for _, _, period, _ in schedules or ()),
-        )
-        if compressed and block_steps >= cells:
-            # Cohorts born in a block must not reach the tail cell.
-            block_steps = 0
     events = _event_operands(plan, inputs, points) if event_kinds else {}
     whole = shared_leaf_mask(inputs.covariates, plan.fields.shared)
     fields, constants, points, events = compat.forward(
@@ -370,7 +352,6 @@ def solve(
         width,
         chunk,
         in_memory,
-        block,
     ):
         p = pl.program_id(0)
         evaluate = callbacks.bind(program, p, fields, constants, whole)
@@ -402,11 +383,6 @@ def solve(
                 cohort[p, r, slot] = init[0][s]
             init = ({}, *init[1:])
             compat.barrier()
-
-        def hazards(row, values):
-            h = tuple(jnp.maximum(dt * values[k], 0.0) for _, k in row)
-            total = sum(h, zero)
-            return h, total, _transfer_factor(total)
 
         def aggregate(event, values, contributions, scaled=True):
             weights = values[weight_start:]
@@ -677,131 +653,6 @@ def solve(
             )
             return amounts, tuple(jnp.zeros(chunk, inputs.dtype) for _ in buffers)
 
-        def record_outputs(i, amounts, next_logs, remaining, survivors):
-            """Write the records and interval cashflows due after step ``i``."""
-
-            def density(s):
-                # Survivors of a grid state after this step's arrivals.
-                return cohort[p, row_of[s], slot] if in_memory else survivors[s]
-
-            emit = jax.lax.rem(i + 1, record) == 0
-            if streams:
-
-                def save_interval(idx, refs):
-                    period = periods[idx]
-                    due = emit if period == record else jax.lax.rem(i + 1, period) == 0
-
-                    @pl.when(due)
-                    def save_cashflows():
-                        k = jax.lax.div(i, period) - start // period
-                        for ref, amount in zip(refs, amounts[idx]):
-                            ref[k, p] = amount
-
-                    return tuple(_where(due, zero, amount) for amount in amounts[idx])
-
-                amounts = tuple(
-                    save_interval(idx, streams[idx]) if idx in streams else leaves
-                    for idx, leaves in enumerate(amounts)
-                )
-            if out and schedules is not None:
-                # Each request writes only its own boundaries. A request
-                # without a boundary in this stage has no output buffer.
-                held = (i + 1 - slot) & (width - 1)
-                held = held if compressed else jnp.minimum(held, cells - 1)
-                for path, minimum, period, weighted in schedules:
-                    if path not in out:
-                        continue
-
-                    @pl.when(jax.lax.rem(i + 1, period) == 0)
-                    def save_occupancy(
-                        path=path, minimum=minimum, period=period, weighted=weighted
-                    ):
-                        k = jax.lax.div(i, period) - start // period
-                        threshold = (minimum - (i + 1)).astype(inputs.dtype) / per_unit
-                        for s in range(len(rows)):
-                            mass = zero
-                            if s in seeds:
-                                mass = seeds[s][0] * jnp.exp(next_logs[s])
-                                if weighted:
-                                    mass *= (
-                                        seeds[s][1]
-                                        + (i + 1).astype(inputs.dtype) / per_unit
-                                    )
-                                if minimum:
-                                    mass = _where(seeds[s][1] >= threshold, mass, zero)
-                            if s in marginal:
-                                mass += remaining[s][0] + remaining[s][1]
-                            elif s in moving:
-                                values = density(s)
-                                if weighted:
-                                    values *= held.astype(inputs.dtype) / per_unit
-                                if minimum:
-                                    values = _where(held >= minimum, values, zero)
-                                mass += jnp.sum(values)
-                            out[path][k, p, s] = mass
-
-            elif out:
-
-                @pl.when(emit)
-                def save():
-                    k = jax.lax.div(i, record) - start // record
-                    duration = (i + 1 - slot) & (width - 1)
-                    for s in range(len(rows)):
-                        point = zero
-                        if s in seeds:
-                            point = seeds[s][0] * jnp.exp(next_logs[s])
-                            if restriction is not None:
-                                threshold = (restriction.minimum - (i + 1)).astype(
-                                    inputs.dtype
-                                ) / restriction.steps_per_unit
-                                point = _where(seeds[s][1] >= threshold, point, zero)
-                            if s in point_keys:
-                                out[point_keys[s]][k, p] = point
-                                if record_logs:
-                                    out[("logs", states[s])][k, p] = next_logs[s]
-                        if write_grid:
-                            values = density(s)
-                            if not compressed:
-                                # The last step can leave an extra cohort at
-                                # age n_steps. Merge it into the final cell.
-                                overflow = jnp.sum(
-                                    _where(duration == cells, values, zero)
-                                )
-                                values += _where(duration == cells - 1, overflow, zero)
-                            compat.masked_store(
-                                out[density_key],
-                                (k, p, s, duration),
-                                values,
-                                mask=duration < cells,
-                            )
-                        elif plan.snapshots or continuous:
-                            mass = zero
-                            if s in marginal:
-                                mass = remaining[s][0] + remaining[s][1]
-                            elif s in moving:
-                                values = density(s)
-                                if restriction is not None:
-                                    # Fold overflow into the last full-history cell.
-                                    age = (
-                                        duration
-                                        if compressed
-                                        else jnp.minimum(duration, cells - 1)
-                                    )
-                                    values = _where(
-                                        age >= restriction.minimum, values, zero
-                                    )
-                                mass = jnp.sum(values)
-                            out[density_key][k, p, s] = (
-                                mass + point if plan.snapshots else mass
-                            )
-                        if write_tail:
-                            out[tail_key][k, p, s] = (
-                                jnp.sum(_where(duration == cells, density(s), zero))
-                                if compressed
-                                else zero
-                            )
-            return amounts
-
         def step(local, carry):
             i = local + start
             cohorts, totals, logs, amounts, entries, *buffers = carry
@@ -828,6 +679,11 @@ def solve(
             density_flows = {}
             point_flows = {}
             inflow_flows = {}
+
+            def hazards(row, values):
+                h = tuple(jnp.maximum(dt * values[k], 0.0) for _, k in row)
+                total = sum(h, zero)
+                return h, total, _transfer_factor(total)
 
             swept, tails = {}, {}
             if in_memory:
@@ -1069,7 +925,127 @@ def solve(
                     remaining[s][0], remaining[s][1], arrivals[s] + chained[s]
                 )
 
-            amounts = record_outputs(i, amounts, next_logs, remaining, survivors)
+            def density(s):
+                # Survivors of a grid state after this step's arrivals.
+                return cohort[p, row_of[s], slot] if in_memory else survivors[s]
+
+            emit = jax.lax.rem(i + 1, record) == 0
+            if streams:
+
+                def save_interval(idx, refs):
+                    period = periods[idx]
+                    due = emit if period == record else jax.lax.rem(i + 1, period) == 0
+
+                    @pl.when(due)
+                    def save_cashflows():
+                        k = jax.lax.div(i, period) - start // period
+                        for ref, amount in zip(refs, amounts[idx]):
+                            ref[k, p] = amount
+
+                    return tuple(_where(due, zero, amount) for amount in amounts[idx])
+
+                amounts = tuple(
+                    save_interval(idx, streams[idx]) if idx in streams else leaves
+                    for idx, leaves in enumerate(amounts)
+                )
+            if out and schedules is not None:
+                # Each request writes only its own boundaries. A request
+                # without a boundary in this stage has no output buffer.
+                held = (i + 1 - slot) & (width - 1)
+                held = held if compressed else jnp.minimum(held, cells - 1)
+                for path, minimum, period, weighted in schedules:
+                    if path not in out:
+                        continue
+
+                    @pl.when(jax.lax.rem(i + 1, period) == 0)
+                    def save_occupancy(
+                        path=path, minimum=minimum, period=period, weighted=weighted
+                    ):
+                        k = jax.lax.div(i, period) - start // period
+                        threshold = (minimum - (i + 1)).astype(inputs.dtype) / per_unit
+                        for s in range(len(rows)):
+                            mass = zero
+                            if s in seeds:
+                                mass = seeds[s][0] * jnp.exp(next_logs[s])
+                                if weighted:
+                                    mass *= (
+                                        seeds[s][1]
+                                        + (i + 1).astype(inputs.dtype) / per_unit
+                                    )
+                                if minimum:
+                                    mass = _where(seeds[s][1] >= threshold, mass, zero)
+                            if s in marginal:
+                                mass += remaining[s][0] + remaining[s][1]
+                            elif s in moving:
+                                values = density(s)
+                                if weighted:
+                                    values *= held.astype(inputs.dtype) / per_unit
+                                if minimum:
+                                    values = _where(held >= minimum, values, zero)
+                                mass += jnp.sum(values)
+                            out[path][k, p, s] = mass
+
+            elif out:
+
+                @pl.when(emit)
+                def save():
+                    k = jax.lax.div(i, record) - start // record
+                    duration = (i + 1 - slot) & (width - 1)
+                    for s in range(len(rows)):
+                        point = zero
+                        if s in seeds:
+                            point = seeds[s][0] * jnp.exp(next_logs[s])
+                            if restriction is not None:
+                                threshold = (restriction.minimum - (i + 1)).astype(
+                                    inputs.dtype
+                                ) / restriction.steps_per_unit
+                                point = _where(seeds[s][1] >= threshold, point, zero)
+                            if s in point_keys:
+                                out[point_keys[s]][k, p] = point
+                                if record_logs:
+                                    out[("logs", states[s])][k, p] = next_logs[s]
+                        if write_grid:
+                            values = density(s)
+                            if not compressed:
+                                # The last step can leave an extra cohort at
+                                # age n_steps. Merge it into the final cell.
+                                overflow = jnp.sum(
+                                    _where(duration == cells, values, zero)
+                                )
+                                values += _where(duration == cells - 1, overflow, zero)
+                            compat.masked_store(
+                                out[density_key],
+                                (k, p, s, duration),
+                                values,
+                                mask=duration < cells,
+                            )
+                        elif plan.snapshots or continuous:
+                            mass = zero
+                            if s in marginal:
+                                mass = remaining[s][0] + remaining[s][1]
+                            elif s in moving:
+                                values = density(s)
+                                if restriction is not None:
+                                    # Fold overflow into the last full-history cell.
+                                    age = (
+                                        duration
+                                        if compressed
+                                        else jnp.minimum(duration, cells - 1)
+                                    )
+                                    values = _where(
+                                        age >= restriction.minimum, values, zero
+                                    )
+                                mass = jnp.sum(values)
+                            out[density_key][k, p, s] = (
+                                mass + point if plan.snapshots else mass
+                            )
+                        if write_tail:
+                            out[tail_key][k, p, s] = (
+                                jnp.sum(_where(duration == cells, density(s), zero))
+                                if compressed
+                                else zero
+                            )
+
             if series:
                 # Every chunk of steps and at the end of the stage, evaluate
                 # the rates at those steps' exact durations, one step per lane.
@@ -1084,276 +1060,12 @@ def solve(
                 )
             return survivors, remaining, next_logs, amounts, entries, *buffers
 
-        # Several steps per pass over the cohorts in memory (``block`` > 0).
-        # Within a block a stored cohort changes only through its own
-        # hazards, so each chunk advances it ``block`` steps between one
-        # load and one store. The few cohorts born in the block, and on a
-        # ring the survivors moved into the tail, are advanced one step at
-        # a time afterwards in a short vector of lanes.
-        young_lanes = 1 << block.bit_length()
-        targets = sorted({target for s in moving for target, _ in rows[s]} - empty)
-        tasks_of = {
-            s: [task for task in swept_tasks if tasks[task][0] == s] for s in moving
-        }
-
-        def cohort_flows(s, mass, values, raw, paid, reduce, keep=None):
-            """Add the step's transfers and payments of ``mass``; return survivors.
-
-            ``reduce`` sums transfers over lanes and ``keep`` payments
-            (by default the same).
-            """
-            keep = keep or reduce
-            h, total, factor = hazards(rows[s], values)
-            for (target, _), rate in zip(rows[s], h):
-                if target in raw:
-                    raw[target] = raw[target] + reduce(mass * (rate * factor))
-            for task in tasks_of[s]:
-                _, edge, k = tasks[task]
-                if edge is None:
-                    term = dt * (mass * jnp.exp(-0.5 * total)) * values[k]
-                else:
-                    term = mass * (h[edge] * factor) * values[k]
-                paid[task] = paid[task] + keep(term)
-            return _survive_density(mass, total)
-
-        def sweep_block(i0, size):
-            """Advance the stored cohorts ``size`` steps from step ``i0``.
-
-            Return each target's raw arrivals and each state's survivors
-            leaving the ring's tail cell by step of the block, and the
-            aggregated payments of the whole block.
-            """
-            span = min(chunk, width)
-            lanes = jnp.arange(span, dtype=jnp.asarray(i0).dtype)
-            within = jnp.arange(young_lanes, dtype=lanes.dtype)
-            # Without a ring, slots above the first step hold no mass yet.
-            count = (
-                width // span
-                if compressed
-                else jnp.minimum(i0 // span + 1, width // span)
-            )
-            by_step = jnp.zeros(young_lanes, inputs.dtype)
-
-            def body(c, acc):
-                j = c * span + lanes
-                masses = tuple(cohort[p, r, j] for r in range(len(moving)))
-
-                def advance_chunk(m, inner):
-                    masses, raw_steps, tail_steps, amounts = inner
-                    i = i0 + m
-                    sample, at_grid, *_ = samplers(i, clock(i))
-                    ages = ((i - j) & (width - 1)) if compressed else i - j
-                    cell = (
-                        jnp.minimum(ages, cells) if compressed else jnp.maximum(ages, 0)
-                    )
-                    values = jax.vmap(at_grid)(cell)
-                    raw = {target: zero for target in targets}
-                    paid = {task: jnp.zeros(span, inputs.dtype) for task in swept_tasks}
-                    tail_steps = dict(tail_steps)
-                    alive = []
-                    for r, s in enumerate(moving):
-                        mass = cohort_flows(
-                            s, masses[r], values, raw, paid, jnp.sum, lambda x: x
-                        )
-                        if compressed:
-                            # Survivors at age K leave for the next oldest cohort.
-                            tail = jnp.sum(_where(ages == cells, mass, zero))
-                            tail_steps[s] = _where(
-                                within == m, tail_steps[s] + tail, tail_steps[s]
-                            )
-                            mass = _where(ages < cells, mass, zero)
-                        alive.append(mass)
-                    raw_steps = {
-                        target: _where(within == m, raw_steps[target] + v, before)
-                        for target, before in raw_steps.items()
-                        for v in (raw[target],)
-                    }
-                    if paid:
-                        amounts = jax.tree.map(
-                            jnp.add, amounts, aggregate(False, at_grid(0), paid)
-                        )
-                    return tuple(alive), raw_steps, tail_steps, amounts
-
-                masses, *acc = jax.lax.fori_loop(0, size, advance_chunk, (masses, *acc))
-                for r, mass in enumerate(masses):
-                    cohort[p, r, j] = mass
-                return tuple(acc)
-
-            amounts = tuple(
-                tuple(jnp.zeros(span, inputs.dtype) for _ in view.sources)
-                for view in plan.views
-            )
-            raw_steps, tail_steps, amounts = jax.lax.fori_loop(
-                0,
-                count,
-                body,
-                (
-                    {target: by_step for target in targets},
-                    {s: by_step for s in moving if compressed},
-                    amounts,
-                ),
-            )
-            return raw_steps, tail_steps, jax.tree.map(jnp.sum, amounts)
-
-        def advance(first_block, b, carry):
-            """Advance one block of steps and write the records due at its end."""
-            _, totals, logs, amounts, entries = carry
-            i0 = jnp.maximum((first_block + b) * block, start)
-            size = jnp.minimum((first_block + b + 1) * block, end) - i0
-            raw_steps, tail_steps, paid = sweep_block(i0, size)
-            amounts = jax.tree.map(jnp.add, amounts, paid)
-            q = jnp.arange(young_lanes, dtype=jnp.asarray(i0).dtype)
-
-            def substep(m, inner):
-                totals, logs, amounts, young, extra = inner
-                i = i0 + m
-                t = clock(i)
-                tm = sampling.intensity.context.clock(t, dt)
-                sample, at_grid, _, point_values, _ = samplers(i, t)
-                first = at_grid(0)
-                due = q == m
-                raw = [zero] * len(rows)
-                for target, values in raw_steps.items():
-                    raw[target] = jnp.sum(_where(due, values, zero))
-                chained = [zero] * len(rows)
-                swept = {task: zero for task in swept_tasks}
-                gathered = dict(enumerate(raw))
-                # Cohorts born in this block, at age m - q.
-                values = jax.vmap(at_grid)(jnp.maximum(m - q, 0))
-                young = {
-                    s: cohort_flows(s, young[s], values, gathered, swept, jnp.sum)
-                    for s in moving
-                }
-                if compressed:
-                    # Tail survivors moved during this block, at age K.
-                    values = at_grid(cells)
-                    extra = {
-                        s: cohort_flows(
-                            s, extra[s], values, gathered, swept, lambda x: x
-                        )
-                        + jnp.sum(_where(due, tail_steps[s], zero))
-                        for s in moving
-                    }
-                raw = [gathered[s] for s in range(len(rows))]
-                remaining = {}
-                next_logs = {}
-                density_flows = {}
-                point_flows = {}
-                for s, row in enumerate(rows):
-                    if s in marginal:
-                        h, total, factor = hazards(row, first)
-                        mass = totals[s][0] + totals[s][1]
-                        density_flows[s] = mass, first, h, total, factor
-                        for (target, _), rate in zip(row, h):
-                            raw[target] += mass * (rate * factor)
-                        remaining[s] = (
-                            _survive_marginal(totals[s][0], totals[s][1], total)
-                            if row
-                            else totals[s]
-                        )
-                    if s in seeds:
-                        initial_mass, duration = seeds[s]
-                        values = point_values(s, duration + tm)
-                        h, total, factor = hazards(row, values)
-                        point = initial_mass * jnp.exp(logs[s])
-                        for (target, _), rate in zip(row, h):
-                            raw[target] += point * rate * factor
-                        next_logs[s] = logs[s] - total
-                        point_flows[s] = point, values, h, total, factor
-                arrivals = {}
-                inflow_flows = {}
-                for s, row in enumerate(rows):
-                    if s in empty:
-                        continue
-                    h, total, _ = hazards(row, first)
-                    half = 0.5 * total
-                    factor = _transfer_factor(half)
-                    inflow_flows[s] = h, factor
-                    arrivals[s] = raw[s] * jnp.exp(-half)
-                    for (target, _), rate in zip(row, h):
-                        chained[target] += raw[s] * (0.5 * rate) * factor
-                if tasks:
-                    entry = (
-                        first
-                        if sampling.arrival_uses_grid
-                        else sample(tm, grid[grid.shape[0] - 2], fixed=0)
-                    )
-                    exit_values = sample(tm, grid[grid.shape[0] - 1], fixed=1)
-                    contributions = {}
-                    for task, (s, edge, k) in tasks.items():
-                        value = swept.get(task, zero)
-                        if s in density_flows:
-                            mass, values, rates, total, factor = density_flows[s]
-                            if edge is None:
-                                value = dt * (mass * jnp.exp(-0.5 * total) * values[k])
-                            else:
-                                value = mass * rates[edge] * factor * values[k]
-                        if s in point_flows:
-                            point, values, rates, total, factor = point_flows[s]
-                            if edge is None:
-                                mid = seeds[s][0] * jnp.exp(logs[s] - 0.5 * total)
-                                value += dt * mid * values[k]
-                            else:
-                                value += point * rates[edge] * factor * values[k]
-                        if s in inflow_flows:
-                            rates, factor = inflow_flows[s]
-                            if edge is None:
-                                value += 0.5 * dt * arrivals[s] * entry[k]
-                            else:
-                                value += (
-                                    raw[s] * (0.5 * rates[edge]) * factor
-                                ) * exit_values[k]
-                        contributions[task] = value
-                    amounts = jax.tree.map(
-                        jnp.add, amounts, aggregate(False, first, contributions)
-                    )
-                for s in moving:
-                    left, right = _split_midpoint_inflow(arrivals[s])
-                    young[s] = (
-                        young[s]
-                        + _where(due, right, zero)
-                        + _where(q == m + 1, left + chained[s], zero)
-                    )
-                for s in marginal:
-                    remaining[s] = _add_inflow(
-                        remaining[s][0], remaining[s][1], arrivals[s] + chained[s]
-                    )
-                return remaining, next_logs, amounts, young, extra
-
-            young = {s: jnp.zeros(young_lanes, inputs.dtype) for s in moving}
-            extra = {s: zero for s in moving} if compressed else {}
-            totals, logs, amounts, young, extra = jax.lax.fori_loop(
-                0, size, substep, (totals, logs, amounts, young, extra)
-            )
-            # Other lanes stored these slots during the sweep.
-            compat.barrier()
-            slots = (i0 + q) & (width - 1)
-            oldest = (i0 + size - cells) & (width - 1)
-            for s, r in row_of.items():
-                held = cohort[p, r, slots]
-                tail = cohort[p, r, oldest] if compressed else zero
-                compat.masked_store(
-                    cohort, (p, r, slots), held + young[s], mask=q <= size
-                )
-                if compressed:
-                    cohort[p, r, oldest] = tail + extra[s]
-            # The next sweep and the outputs read slots from other lanes.
-            compat.barrier()
-            amounts = record_outputs(i0 + size - 1, amounts, logs, totals, {})
-            return {}, totals, logs, amounts, entries
-
-        if block:
-            first_block = start // block
-            final = jax.lax.fori_loop(
-                0, -(-end // block) - first_block, partial(advance, first_block), init
-            )
-        else:
-            final = jax.lax.fori_loop(
-                0,
-                end - start,
-                step,
-                (*init, *(jnp.zeros(chunk, inputs.dtype) for _ in series)),
-            )[:5]
+        final = jax.lax.fori_loop(
+            0,
+            end - start,
+            step,
+            (*init, *(jnp.zeros(chunk, inputs.dtype) for _ in series)),
+        )[:5]
         amounts = final[3]
         if projection is not None and end == steps:
             compat.barrier()
@@ -1519,7 +1231,6 @@ def solve(
                 width=width,
                 chunk=32 * warps,
                 in_memory=memory,
-                block=block_steps if memory else 0,
             ),
             grid=(n,),
             out_shape=(
