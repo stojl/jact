@@ -1,6 +1,6 @@
 # Jact development roadmap
 
-**20 December 2026 · Working tree at `d24d437` on `perf/gpu-solver-throughput`**
+**20 December 2026 · Working tree at `ecfa6bb` on `perf/gpu-solver-throughput`**
 
 **Phase 3 is active.** [Pallas GPU experiments](#pallas-gpu-optimization)
 found gains from mixed warp schedules in float32 and from projecting
@@ -11,7 +11,8 @@ minutes to seconds and made sixteen states 6× as fast. Projection now
 keeps an exposure row only where it pays and projects transition lumps per
 edge, so it no longer slows chunked solves. Once the cohorts are in
 memory the default single warp per stage is fastest, so the mixed warp
-schedules no longer apply to the workloads they helped.
+schedules no longer apply to the workloads they helped. Whole-plan
+tuning pays only through preparation, which can be chosen ahead.
 The runtime track (A1–A5) is complete. The
 [correctness checks](#compiler-correctness) passed. The first [combined placement comparison](#general-placement-and-optimization)
 passed on CUDA. Q4 and B2–B4 are implemented in the experimental interface. Q6 now
@@ -37,7 +38,7 @@ from model families. [Next steps](#next-steps) fixes the combined order.
 | Phase 3 milestone | Current scope | Remaining work |
 | --- | --- | --- |
 | C1–C6, M1 | Graph analysis separated from placement (B1). Opt-in preparation inside solves, floating-point policy, nested dependency analysis and duration regions (B2–B5). | Extend evaluation domains. |
-| M2, M3 | Persistent kernel sweep complete. Mixed warp schedules, preparation, chunked payments and hazards and exposure projection improved selected workloads on the RTX A4000. | [Pallas follow-up](#pallas-gpu-optimization): reuse-aware plan choice and an explanation of the projected warp gains. |
+| M2, M3 | Persistent kernel sweep complete. Mixed warp schedules, preparation, chunked payments and hazards and exposure projection improved selected workloads on the RTX A4000. | [Pallas follow-up](#pallas-gpu-optimization): an explanation of the projected warp gains, then duration tiling. |
 | C7, Q1–Q2, Q4 | Queries and built-in legacy outputs share one IR. Aligned arithmetic and policy reductions are available. | A supported route for custom reducers before retirement (Q7). |
 | C8 | Derived-field pruning, output byte checks, scratch bounds and storage chosen per state (Q6). | Window storage on Pallas, duplicate output streams and further query-driven optimization (Q6). |
 | C9, M3 | Duration region tables and optional tuning across three whole-plan candidates (B6). Heuristic placement within 0.6% of best on held-out batches. | Revisit dispatch after further joint measurements. |
@@ -393,7 +394,8 @@ follows the [initial measurements](../measurements/kernel_limits/alternatives.md
 The [projection report](../measurements/kernel_limits/projection.md) covers
 items 5 and 6, the [hazard report](../measurements/kernel_limits/hazards.md)
 item 7, the [projection cost report](../measurements/kernel_limits/projection-cost.md)
-item 8 and the [warp rule report](../measurements/kernel_limits/warp-rule.md) item 9. Keep automatic dispatch and production tuning unchanged.
+item 8, the [warp rule report](../measurements/kernel_limits/warp-rule.md) item 9 and the
+[tuning reuse section](../measurements/tuning/README.md#cost-of-tuning-over-many-batches) item 10. Keep automatic dispatch and production tuning unchanged.
 
 1. [x] **Validate per-stage warp schedules.** [Sixteen comparisons](../measurements/kernel_limits/validation-tables.md#schedules)
    on the RTX A4000. At six states and sixteen components, 1124 cut
@@ -473,16 +475,21 @@ item 8 and the [warp rule report](../measurements/kernel_limits/warp-rule.md) it
    warps in the widest stages saved 21–24% at eight states but lost
    13–24% at sixteen, so no projected rule was adopted. The default
    schedule is unchanged.
+10. [x] **Account for reuse in whole-plan tuning.** In fresh processes
+   `tune=True` cost 1.8–8.3 s more than compiling one candidate. On JAX
+   either prepared candidate beat ordinary execution from 1–10 batches of
+   8,192 policies; tuning needed 128–195. The two placement rules differed
+   by at most 5% within a pass, less than one candidate varied between
+   passes (12%), so tuning needed 2,669 batches or more, or never paid,
+   against preselecting the faster one. Reuse matters for whether to
+   prepare, not for the rule. Selection and defaults are unchanged.
 
 **Next GPU work, in priority order**
 
-1. **Account for reuse when choosing a plan.** Compare total costs at
-   different batch counts, including compilation, candidate search,
-   first execution and warm calls.
-2. **Explain the projected warp gains.** Compare ptxas resources and
+1. **Explain the projected warp gains.** Compare ptxas resources and
    occupancy for projected sweeps at eight and sixteen states before
    proposing a warp rule for projection.
-3. **Investigate duration tiling and kernel decomposition.** Test whether
+2. **Investigate duration tiling and kernel decomposition.** Test whether
    splitting work across programs helps when the persistent kernel
    reaches its limits. Preserve same-step arrivals and chained transfers.
 

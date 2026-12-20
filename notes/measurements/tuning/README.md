@@ -69,3 +69,46 @@ The largest selection penalty was 0.55% rounded up. Both preparations
 of the tree model agreed with ordinary execution to within 2e-7 scaled
 error. The earlier substantial JAX penalty for prepared trees did not
 recur. These measurements do not establish a general winner.
+
+## Cost of tuning over many batches
+
+20 December 2026 · RTX A4000 · JAX 0.7.2 on CUDA 12 · `ecfa6bb`
+
+[`reuse.py`](reuse.py) prices tuning against choosing a candidate ahead.
+Each fresh process builds one plan for a workload and engine from
+`tune.py`, with the persistent compilation cache disabled. It either
+tunes, or compiles only one candidate. It times construction (tracing and
+cold compilation), the first batch (which includes selection when tuning)
+and ten held-out batches through `plan.run`. The total for N batches is
+estimated as setup + (N − 1) × warm median. Two passes ran in sequence.
+[Setups, medians and crossovers](reuse-tables.md) come from the [raw
+records](reuse.jsonl).
+
+**Tuning cost 1.8–8.3 s more than one candidate.** Its setup took
+3.6–12.4 s against 1.7–4.4 s. It selected a prepared candidate in all
+twelve runs, using the JAX rule in nine.
+
+**Preparation is the choice that pays; the rule is not.** On JAX either
+prepared candidate saved 23–29 ms per batch over ordinary execution for
+income protection and disability. It beat ordinary from 1–10 batches;
+tuning needed 128–195, since it pays for three compilations. The two
+rules differed by at most 2.3 ms (5%) within a pass. The same preselected
+candidate varied by up to 5.3 ms (12%) between passes: the JAX-rule
+disability plan took 42.92 and 48.20 ms, and 45.22 ms when tuning chose it. Against the faster
+preselected prepared candidate of each pass, tuning needed 2,669–20,164
+batches or never paid. At 8,192 policies 2,669 batches are about 22
+million policies.
+
+**Trees gain nothing from either choice.** Ordinary and prepared plans
+were within 3% of each other on both engines. The faster prepared
+candidate beat ordinary from 1–202 batches or never, depending on the pass.
+
+A reuse-aware choice therefore needs the expected batch count only to
+decide whether to prepare, not which rule to prepare under. On JAX,
+preselecting preparation recovered its setup within ten batches on the
+two interpolation workloads; on Pallas their ordinary plans do not lower. Automatic selection and the `tune` default are
+unchanged.
+
+Limitations: three workloads at 8,192 policies; two passes; warm times
+include input transfer through `plan.run`; the `prepared` candidate that
+`prepare=True` selects without tuning was not timed.
