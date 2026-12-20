@@ -9,6 +9,9 @@ cut compilation at many components from minutes to seconds, and a generic
 exposure projection. The [hazard report](hazards.md) keeps the cohorts in
 memory and chunks every grid output, which removes the spills from eight
 states and beats JAX by about 4× at twelve and sixteen.
+The [steps-per-pass report](steps-per-pass.md) shows that cohort traffic
+costs only 10–20% of a chunked solve, so advancing the cohorts several
+steps per pass did not pay.
 
 The [sweep](../../../benchmarks/benchmark_kernel_limits.py) compares forced
 Pallas with ordinary JAX on the same pointwise models. It varies one axis at
