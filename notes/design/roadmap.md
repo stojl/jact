@@ -1,6 +1,6 @@
 # Jact development roadmap
 
-**20 December 2026 · Working tree at `02d790b` on `perf/gpu-solver-throughput`**
+**20 December 2026 · Working tree at `384d0b4` on `perf/gpu-solver-throughput`**
 
 **Phase 3 is active.** [Pallas GPU experiments](#pallas-gpu-optimization)
 found gains from mixed warp schedules in float32 and from projecting
@@ -17,8 +17,11 @@ persistent kernel is full from one wave of about 384 policies, so duration
 tiling would only help smaller batches. Cohort traffic costs only 10–20% of
 a chunked solve, so several steps per pass did not pay. With the cohorts
 in memory one kernel now runs every step, which cut compilation 4–7× and
-brought every measured plan within the 20–30 s target. The [next GPU step](#pallas-gpu-optimization)
-lowers register pressure.
+brought every measured plan within the 20–30 s target. More resident
+warps were worth about 2% and ptxas already balances registers against
+them, so register pressure is not pursued. The proposed [next GPU step](#pallas-gpu-optimization)
+measures preparation in chunked sweeps, which are bound by evaluating
+callbacks.
 The runtime track (A1–A5) is complete. The
 [correctness checks](#compiler-correctness) passed. The first [combined placement comparison](#general-placement-and-optimization)
 passed on CUDA. Q4 and B2–B4 are implemented in the experimental interface. Q6 now
@@ -44,7 +47,7 @@ from model families. [Next steps](#next-steps) fixes the combined order.
 | Phase 3 milestone | Current scope | Remaining work |
 | --- | --- | --- |
 | C1–C6, M1 | Graph analysis separated from placement (B1). Opt-in preparation inside solves, floating-point policy, nested dependency analysis and duration regions (B2–B5). | Extend evaluation domains. |
-| M2, M3 | Persistent kernel sweep complete. Mixed warp schedules, preparation, chunked payments and hazards and exposure projection improved selected workloads on the RTX A4000. | [Next GPU step](#pallas-gpu-optimization): lower register pressure; compile within 20–30 s. |
+| M2, M3 | Persistent kernel sweep complete. Mixed warp schedules, preparation, chunked payments and hazards and exposure projection improved selected workloads on the RTX A4000. | [Proposed GPU step](#pallas-gpu-optimization): preparation in chunked sweeps; compile within 20–30 s. |
 | C7, Q1–Q2, Q4 | Queries and built-in legacy outputs share one IR. Aligned arithmetic and policy reductions are available. | A supported route for custom reducers before retirement (Q7). |
 | C8 | Derived-field pruning, output byte checks, scratch bounds and storage chosen per state (Q6). | Window storage on Pallas, duplicate output streams and further query-driven optimization (Q6). |
 | C9, M3 | Duration region tables and optional tuning across three whole-plan candidates (B6). Heuristic placement within 0.6% of best on held-out batches. | Revisit dispatch after further joint measurements. |
@@ -403,8 +406,9 @@ item 7, the [projection cost report](../measurements/kernel_limits/projection-co
 item 8, the [warp rule report](../measurements/kernel_limits/warp-rule.md) items 9 and 11, the
 [tuning reuse section](../measurements/tuning/README.md#cost-of-tuning-over-many-batches) item 10,
 the [batch limits report](../measurements/kernel_limits/batch-limits.md) item 12,
-the [steps-per-pass report](../measurements/kernel_limits/steps-per-pass.md) item 13
-and the [one-stage report](../measurements/kernel_limits/one-stage.md) item 14. Keep automatic dispatch and production tuning unchanged.
+the [steps-per-pass report](../measurements/kernel_limits/steps-per-pass.md) item 13,
+the [one-stage report](../measurements/kernel_limits/one-stage.md) item 14
+and the [occupancy report](../measurements/kernel_limits/occupancy.md) item 15. Keep automatic dispatch and production tuning unchanged.
 
 1. [x] **Validate per-stage warp schedules.** [Sixteen comparisons](../measurements/kernel_limits/validation-tables.md#schedules)
    on the RTX A4000. At six states and sixteen components, 1124 cut
@@ -525,22 +529,32 @@ and the [one-stage report](../measurements/kernel_limits/one-stage.md) item 14. 
    target, and scratch fell by 30%. Warm time changed by −2.5% to +4.7%
    in one process and was 1.3–2.4% faster in alternating processes. Plans
    with any stage in registers are unchanged.
+15. [x] **Lower register pressure for many components.** Edited PTX
+   capped registers or padded shared memory with nothing else changed.
+   ptxas gives the eight-state rings with up to sixteen components 128
+   registers, the most that keeps 16 one-warp programs resident, and
+   uses up to 255 only where 128 would spill. Every cap that forced more
+   resident warps was slower, by 5–53%. Halving the resident warps of
+   the eight-state ring with sixteen components cost only 2.0%. More
+   warps do not hide the evaluation the sweep is bound by, so grouping
+   payment rates to bound live registers is not pursued. Spills reach
+   1,388 bytes per thread only at sixteen states with 128 components,
+   where projection already applies.
 
-**Next GPU work**
+**Next GPU work (proposed, not yet agreed)**
 
 Chunked solves are bound by evaluating every hazard and payment rate once
-per lane and step, not by cohort traffic (item 13).
+per lane and step (items 13 and 15), not by cohort traffic or resident
+warps. Every measured chunked plan compiles in 2–15 s (item 14); further
+steps must stay within 20–30 s.
 
-**Compilation target.** Every plan should compile in 20–30 s at most;
-anything longer is too much. Since item 14 the measured chunked plans
-take 2–15 s. Each step below must keep within the target.
-
-1. **Lower register pressure for many components.** From 64 components
-   every stage kernel used 249–255 registers, so only eight warps fit on
-   each multiprocessor; sixteen components used 128. Evaluate payment
-   rates in groups of components inside each chunk to bound live
-   registers, and measure whether the extra resident warps hide the
-   latency of evaluating the callbacks.
+1. **Measure preparation in chunked sweeps.** Preparation already
+   replaces duration-only and policy-only subexpressions with table loads
+   by cell. On the eight- and sixteen-state rings with 16–128 components,
+   compare chunked sweeps with and without `prepare=True`, paired in one
+   process, with compilation and scratch. If preparation removes most of
+   the per-lane evaluation, decide whether chunked plans should prepare by
+   default.
 
 **Duration tiling is on the backlog.** Pursue it only for latency-bound
 batches below one wave, such as single-policy pricing, or for a program

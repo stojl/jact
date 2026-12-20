@@ -79,7 +79,10 @@ def kernels(dump: Path) -> list[dict]:
             spill = re.search(
                 r"(\d+) bytes spill stores, (\d+) bytes spill loads", block
             )
-            used = re.search(r"Used (\d+) registers(?:, (\d+) bytes smem)?", block)
+            used = re.search(
+                r"Used (\d+) registers(?:, used \d+ barriers)?(?:, (\d+) bytes smem)?",
+                block,
+            )
             assert spill is not None and used is not None, block
             found.append(
                 dict(

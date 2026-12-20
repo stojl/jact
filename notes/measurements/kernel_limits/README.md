@@ -14,6 +14,9 @@ costs only 10–20% of a chunked solve, so advancing the cohorts several
 steps per pass did not pay.
 The [one-stage report](one-stage.md) runs every step in one kernel when
 the cohorts are in memory, which cut compilation 4–7×.
+The [occupancy report](occupancy.md) shows that more resident warps are
+worth about 2% to a chunked sweep, and that ptxas already picks the best
+register budget.
 
 The [sweep](../../../benchmarks/benchmark_kernel_limits.py) compares forced
 Pallas with ordinary JAX on the same pointwise models. It varies one axis at
