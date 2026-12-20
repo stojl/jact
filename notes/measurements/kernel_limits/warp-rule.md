@@ -72,6 +72,31 @@ rate cases and the lumps, but predicted 1112 for sixteen states, where it
 was 12.6% slower than the default. No rule is adopted for projected plans.
 Projection stays a private hook with the default schedule.
 
+## Registers and occupancy
+
+[`warp_ptxas.py`](warp_ptxas.py) compiles each plan in a fresh process
+and reads every stage kernel with `ptxas -v` for sm_86 ([records](warp-ptxas.jsonl)).
+Every kernel used 249–255 registers per thread and no shared memory. That
+limits each multiprocessor to eight resident warps whatever the warps per
+program, so more warps trade concurrent programs for threads per program
+without changing occupancy.
+
+| Widest stage (512 lanes) | Spill bytes, default | Spill bytes, faster or tested schedule | Time change |
+| --- | ---: | ---: | ---: |
+| 8 states, 64 rates, projected | 0 | 0 (1112) | −21.6% |
+| 8 states, 128 lumps, projected | 360 | 948 (1124) | −24.1% |
+| 16 states, 128 rates, projected | 576 | 1,192 (1112) | +12.6% |
+| 8 states, 64 rates | 24 | 0 (1112) | +26.9% |
+
+Narrower stages kept their spills (0–120 bytes) except the 256-lane lump
+stage at two warps (48 to 56). Spills grow with warps at sixteen states,
+which fits its loss, but the lump plan gained while its spills grew 2.6×
+and the unprojected plan lost while they vanished. Neither occupancy nor
+spills predict the direction. Only projected plans contract exposure and
+exact point series per program; whether that serial work is what more
+warps amortize is untested, because Nsight Compute cannot attach to this
+runtime.
+
 ## Accuracy
 
 Every leaf of every variant passed against JAX with absolute tolerance
@@ -84,9 +109,8 @@ were 1.7e-4 in float32 and 1.4e-14 in float64.
 - One synthetic ring family, all at 360 steps except one held-out case.
 - The rule's scalar-operation branch and stages in registers were not
   re-measured.
-- The projected sweep gains at eight states are unexplained. A ptxas or
-  occupancy comparison between eight and sixteen states would be the next
-  check before any projected rule.
+- The projected sweep gains at eight states are unexplained by registers,
+  spills or occupancy.
 - Every schedule ran in one process per group; separate traces of the
   same schedule varied by up to 4.4% in the [earlier
   validation](validation.md#stage-schedules).
@@ -104,5 +128,6 @@ for group in chunked projected heldout rows; do
   JAX_ENABLE_X64=0 python $d/warp_rule.py --group $group > $d/warp-rule-$group.jsonl
 done
 JAX_ENABLE_X64=1 python $d/warp_rule.py --group float64 > $d/warp-rule-float64.jsonl
+JAX_ENABLE_X64=0 python $d/warp_ptxas.py > $d/warp-ptxas.jsonl
 (cd $d && python warp_rule_report.py > warp-rule-tables.md)
 ```

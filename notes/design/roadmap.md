@@ -38,7 +38,7 @@ from model families. [Next steps](#next-steps) fixes the combined order.
 | Phase 3 milestone | Current scope | Remaining work |
 | --- | --- | --- |
 | C1–C6, M1 | Graph analysis separated from placement (B1). Opt-in preparation inside solves, floating-point policy, nested dependency analysis and duration regions (B2–B5). | Extend evaluation domains. |
-| M2, M3 | Persistent kernel sweep complete. Mixed warp schedules, preparation, chunked payments and hazards and exposure projection improved selected workloads on the RTX A4000. | [Pallas follow-up](#pallas-gpu-optimization): an explanation of the projected warp gains, then duration tiling. |
+| M2, M3 | Persistent kernel sweep complete. Mixed warp schedules, preparation, chunked payments and hazards and exposure projection improved selected workloads on the RTX A4000. | [Pallas follow-up](#pallas-gpu-optimization): duration tiling and kernel decomposition. |
 | C7, Q1–Q2, Q4 | Queries and built-in legacy outputs share one IR. Aligned arithmetic and policy reductions are available. | A supported route for custom reducers before retirement (Q7). |
 | C8 | Derived-field pruning, output byte checks, scratch bounds and storage chosen per state (Q6). | Window storage on Pallas, duplicate output streams and further query-driven optimization (Q6). |
 | C9, M3 | Duration region tables and optional tuning across three whole-plan candidates (B6). Heuristic placement within 0.6% of best on held-out batches. | Revisit dispatch after further joint measurements. |
@@ -483,15 +483,23 @@ item 8, the [warp rule report](../measurements/kernel_limits/warp-rule.md) item 
    passes (12%), so tuning needed 2,669 batches or more, or never paid,
    against preselecting the faster one. Reuse matters for whether to
    prepare, not for the rule. Selection and defaults are unchanged.
+11. [x] **Check registers and occupancy of projected sweeps.** Every
+   stage kernel used 249–255 registers, so occupancy stayed at eight
+   warps per multiprocessor whatever the schedule. Spills grew with warps
+   at sixteen states, which fits its loss, but the lump plan gained while
+   its spills grew 2.6×. The [warp rule report](../measurements/kernel_limits/warp-rule.md#registers-and-occupancy)
+   leaves the projected gains unexplained; projection keeps the default.
 
 **Next GPU work, in priority order**
 
-1. **Explain the projected warp gains.** Compare ptxas resources and
-   occupancy for projected sweeps at eight and sixteen states before
-   proposing a warp rule for projection.
-2. **Investigate duration tiling and kernel decomposition.** Test whether
+1. **Investigate duration tiling and kernel decomposition.** Test whether
    splitting work across programs helps when the persistent kernel
    reaches its limits. Preserve same-step arrivals and chained transfers.
+
+**Projected warp schedules are on the backlog.** Eight-state projected
+sweeps gained 21–24% from more warps in their widest stage for reasons
+registers and occupancy do not show. Revisit with a profiler that attaches
+to the CUDA 12 runtime, or if projection becomes a default.
 
 **Tree optimization is on the backlog.** Keep the existing ensembles
 as regression workloads. Revisit tree-specific optimization only when
