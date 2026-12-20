@@ -1,6 +1,6 @@
 # Jact development roadmap
 
-**20 December 2026 · Working tree at `384d0b4` on `perf/gpu-solver-throughput`**
+**20 December 2026 · Working tree at `f1d05ee` on `perf/gpu-solver-throughput`**
 
 **Phase 3 is active.** [Pallas GPU experiments](#pallas-gpu-optimization)
 found gains from mixed warp schedules in float32 and from projecting
@@ -19,9 +19,9 @@ a chunked solve, so several steps per pass did not pay. With the cohorts
 in memory one kernel now runs every step, which cut compilation 4–7× and
 brought every measured plan within the 20–30 s target. More resident
 warps were worth about 2% and ptxas already balances registers against
-them, so register pressure is not pursued. The proposed [next GPU step](#pallas-gpu-optimization)
-measures preparation in chunked sweeps, which are bound by evaluating
-callbacks.
+them, so register pressure is not pursued. Preparation leaves chunked
+sweeps unchanged, and tabulating duration factors could gain at most
+2–28%. The [GPU track](#pallas-gpu-optimization) has no open step.
 The runtime track (A1–A5) is complete. The
 [correctness checks](#compiler-correctness) passed. The first [combined placement comparison](#general-placement-and-optimization)
 passed on CUDA. Q4 and B2–B4 are implemented in the experimental interface. Q6 now
@@ -47,7 +47,7 @@ from model families. [Next steps](#next-steps) fixes the combined order.
 | Phase 3 milestone | Current scope | Remaining work |
 | --- | --- | --- |
 | C1–C6, M1 | Graph analysis separated from placement (B1). Opt-in preparation inside solves, floating-point policy, nested dependency analysis and duration regions (B2–B5). | Extend evaluation domains. |
-| M2, M3 | Persistent kernel sweep complete. Mixed warp schedules, preparation, chunked payments and hazards and exposure projection improved selected workloads on the RTX A4000. | [Proposed GPU step](#pallas-gpu-optimization): preparation in chunked sweeps; compile within 20–30 s. |
+| M2, M3 | Persistent kernel sweep complete. Mixed warp schedules, preparation, chunked payments and hazards and exposure projection improved selected workloads on the RTX A4000. | No open [GPU step](#pallas-gpu-optimization); keep compilation within 20–30 s. |
 | C7, Q1–Q2, Q4 | Queries and built-in legacy outputs share one IR. Aligned arithmetic and policy reductions are available. | A supported route for custom reducers before retirement (Q7). |
 | C8 | Derived-field pruning, output byte checks, scratch bounds and storage chosen per state (Q6). | Window storage on Pallas, duplicate output streams and further query-driven optimization (Q6). |
 | C9, M3 | Duration region tables and optional tuning across three whole-plan candidates (B6). Heuristic placement within 0.6% of best on held-out batches. | Revisit dispatch after further joint measurements. |
@@ -407,8 +407,9 @@ item 8, the [warp rule report](../measurements/kernel_limits/warp-rule.md) items
 [tuning reuse section](../measurements/tuning/README.md#cost-of-tuning-over-many-batches) item 10,
 the [batch limits report](../measurements/kernel_limits/batch-limits.md) item 12,
 the [steps-per-pass report](../measurements/kernel_limits/steps-per-pass.md) item 13,
-the [one-stage report](../measurements/kernel_limits/one-stage.md) item 14
-and the [occupancy report](../measurements/kernel_limits/occupancy.md) item 15. Keep automatic dispatch and production tuning unchanged.
+the [one-stage report](../measurements/kernel_limits/one-stage.md) item 14,
+the [occupancy report](../measurements/kernel_limits/occupancy.md) item 15
+and the [prepared-sweeps report](../measurements/kernel_limits/prepared-sweeps.md) item 16. Keep automatic dispatch and production tuning unchanged.
 
 1. [x] **Validate per-stage warp schedules.** [Sixteen comparisons](../measurements/kernel_limits/validation-tables.md#schedules)
    on the RTX A4000. At six states and sixteen components, 1124 cut
@@ -540,21 +541,27 @@ and the [occupancy report](../measurements/kernel_limits/occupancy.md) item 15. 
    payment rates to bound live registers is not pursued. Spills reach
    1,388 bytes per thread only at sixteen states with 128 components,
    where projection already applies.
+16. [x] **Measure preparation in chunked sweeps.** On the eight- and
+   sixteen-state rings with 16–64 components, `prepare=True` kept every
+   payment rate and weight in the loop ("cheap or inseparable"). The
+   kernel was unchanged and timings stayed within their sample ranges.
+   As a ceiling, replacing every duration-only `exp` by one fused
+   multiply-add saved 1.8% at one component, 5.3–12.6% at two rates per
+   state and 28.2% at eight. That overlaps with exposure projection
+   (18% at eight states with 64 rates), so no GPU-specific placement
+   change is proposed.
 
-**Next GPU work (proposed, not yet agreed)**
+**No open GPU step.** Chunked solves are bound by the work each lane
+does per step (items 13, 15 and 16), not by cohort traffic or resident
+warps. Every measured chunked plan compiles in 2–15 s (item 14); any
+further change must stay within 20–30 s. The measured levers that remain
+are small or already covered: tabulating duration factors of many
+payment rates (at most 28%, overlapping with exposure projection) and the
+spills of sixteen states with 128 components (projection applies).
 
-Chunked solves are bound by evaluating every hazard and payment rate once
-per lane and step (items 13 and 15), not by cohort traffic or resident
-warps. Every measured chunked plan compiles in 2–15 s (item 14); further
-steps must stay within 20–30 s.
-
-1. **Measure preparation in chunked sweeps.** Preparation already
-   replaces duration-only and policy-only subexpressions with table loads
-   by cell. On the eight- and sixteen-state rings with 16–128 components,
-   compare chunked sweeps with and without `prepare=True`, paired in one
-   process, with compilation and scratch. If preparation removes most of
-   the per-lane evaluation, decide whether chunked plans should prepare by
-   default.
+**Duration tables for payment rates are on the backlog.** Revisit with the
+compiler's cost-based placement (C9) if a workload with many payment
+rates per state cannot use exposure projection.
 
 **Duration tiling is on the backlog.** Pursue it only for latency-bound
 batches below one wave, such as single-policy pricing, or for a program

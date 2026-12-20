@@ -17,6 +17,8 @@ the cohorts are in memory, which cut compilation 4–7×.
 The [occupancy report](occupancy.md) shows that more resident warps are
 worth about 2% to a chunked sweep, and that ptxas already picks the best
 register budget.
+The [prepared-sweeps report](prepared-sweeps.md) finds that preparation
+leaves chunked sweeps unchanged and bounds what duration tables could gain.
 
 The [sweep](../../../benchmarks/benchmark_kernel_limits.py) compares forced
 Pallas with ordinary JAX on the same pointwise models. It varies one axis at
