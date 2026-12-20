@@ -1,6 +1,6 @@
 # Jact development roadmap
 
-**20 December 2026 · Working tree at `c33688c` on `perf/gpu-solver-throughput`**
+**20 December 2026 · Working tree at `f470c31` on `perf/gpu-solver-throughput`**
 
 **Phase 3 is active.** [Pallas GPU experiments](#pallas-gpu-optimization)
 found gains from mixed warp schedules in float32 and from projecting
@@ -14,7 +14,9 @@ memory the default single warp per stage is fastest, so the mixed warp
 schedules no longer apply to the workloads they helped. Whole-plan
 tuning pays only through preparation, which can be chosen ahead. The
 persistent kernel is full from one wave of about 384 policies, so duration
-tiling would only help smaller batches; the GPU list is complete.
+tiling would only help smaller batches. The [next GPU steps](#pallas-gpu-optimization)
+cut cohort traffic, compilation and register pressure; every plan should
+compile in 20–30 s at most.
 The runtime track (A1–A5) is complete. The
 [correctness checks](#compiler-correctness) passed. The first [combined placement comparison](#general-placement-and-optimization)
 passed on CUDA. Q4 and B2–B4 are implemented in the experimental interface. Q6 now
@@ -40,7 +42,7 @@ from model families. [Next steps](#next-steps) fixes the combined order.
 | Phase 3 milestone | Current scope | Remaining work |
 | --- | --- | --- |
 | C1–C6, M1 | Graph analysis separated from placement (B1). Opt-in preparation inside solves, floating-point policy, nested dependency analysis and duration regions (B2–B5). | Extend evaluation domains. |
-| M2, M3 | Persistent kernel sweep complete. Mixed warp schedules, preparation, chunked payments and hazards and exposure projection improved selected workloads on the RTX A4000. | None scheduled; [backlog](#pallas-gpu-optimization): projected warp schedules, duration tiling for small batches. |
+| M2, M3 | Persistent kernel sweep complete. Mixed warp schedules, preparation, chunked payments and hazards and exposure projection improved selected workloads on the RTX A4000. | [Next GPU steps](#pallas-gpu-optimization): several steps per cohort pass, one kernel for all stages, lower register pressure; compile within 20–30 s. |
 | C7, Q1–Q2, Q4 | Queries and built-in legacy outputs share one IR. Aligned arithmetic and policy reductions are available. | A supported route for custom reducers before retirement (Q7). |
 | C8 | Derived-field pruning, output byte checks, scratch bounds and storage chosen per state (Q6). | Window storage on Pallas, duplicate output streams and further query-driven optimization (Q6). |
 | C9, M3 | Duration region tables and optional tuning across three whole-plan candidates (B6). Heuristic placement within 0.6% of best on held-out batches. | Revisit dispatch after further joint measurements. |
@@ -501,8 +503,39 @@ and the [batch limits report](../measurements/kernel_limits/batch-limits.md) ite
    across programs could therefore only help batches under one wave, and
    would add a cross-program sum of arrivals at every step.
 
-**No GPU work is scheduled.** Revisit the backlog below when a workload
-needs it.
+**Next GPU work, in this order**
+
+Chunked solves are bound by memory traffic: at eight states with sixteen
+components on 8,192 policies the cohorts move about 34 GB in 95 ms, 80% of
+the device's 448 GB/s. Faster schedules cannot remove those bytes.
+
+**Compilation target.** Every plan should compile in 20–30 s at most;
+anything longer is too much. Measured chunked plans took 26 s at eight
+states with 64 components, 37–41 s with 96, 47 s at sixteen states with
+64, 58–65 s with 128 lumps and 86–109 s at sixteen states with 128. Each
+step below must keep within the target, and step 2 should bring these
+cases under it.
+
+1. **Advance each cohort several steps per memory pass.** Within a few
+   steps a cohort changes only through its own hazards; other states only
+   add new cohorts at duration zero. Load each chunk once, advance it k
+   steps while accumulating every step's outflows, payments and records,
+   and store it once. Then advance the at most k cohorts that arrived
+   during the block. Indexing cohorts by entry step instead of duration
+   removes the shift. This cuts cohort traffic by about k. Prototype it as
+   a private hook on the eight- and sixteen-state rings with k of 2, 4 and
+   8, and adopt it only at 1.5× or more. Preserve same-step arrivals,
+   chained transfers and record steps exactly.
+2. **Compile one kernel for all stages.** With the cohorts in memory a
+   stage's width only sets how many chunks each step visits. One kernel
+   with a dynamic trip count would compile once instead of once per stage,
+   which helps every reuse crossover, including single valuations.
+3. **Lower register pressure for many components.** From 64 components
+   every stage kernel used 249–255 registers, so only eight warps fit on
+   each multiprocessor; sixteen components used 128. Evaluate payment
+   rates in groups of components inside each chunk to bound live
+   registers, and measure whether the extra resident warps raise the
+   bandwidth a chunked sweep achieves.
 
 **Duration tiling is on the backlog.** Pursue it only for latency-bound
 batches below one wave, such as single-policy pricing, or for a program
