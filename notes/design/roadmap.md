@@ -1,6 +1,6 @@
 # Jact development roadmap
 
-**20 December 2026 · Working tree at `89e1d00` on `perf/gpu-solver-throughput`**
+**20 December 2026 · Working tree at `d24d437` on `perf/gpu-solver-throughput`**
 
 **Phase 3 is active.** [Pallas GPU experiments](#pallas-gpu-optimization)
 found gains from mixed warp schedules in float32 and from projecting
@@ -9,7 +9,9 @@ cohorts in memory and evaluates hazards and payment rates by chunks of
 lanes from 16 grid hazards or payment tasks. This cut compilation from
 minutes to seconds and made sixteen states 6× as fast. Projection now
 keeps an exposure row only where it pays and projects transition lumps per
-edge, so it no longer slows chunked solves.
+edge, so it no longer slows chunked solves. Once the cohorts are in
+memory the default single warp per stage is fastest, so the mixed warp
+schedules no longer apply to the workloads they helped.
 The runtime track (A1–A5) is complete. The
 [correctness checks](#compiler-correctness) passed. The first [combined placement comparison](#general-placement-and-optimization)
 passed on CUDA. Q4 and B2–B4 are implemented in the experimental interface. Q6 now
@@ -35,7 +37,7 @@ from model families. [Next steps](#next-steps) fixes the combined order.
 | Phase 3 milestone | Current scope | Remaining work |
 | --- | --- | --- |
 | C1–C6, M1 | Graph analysis separated from placement (B1). Opt-in preparation inside solves, floating-point policy, nested dependency analysis and duration regions (B2–B5). | Extend evaluation domains. |
-| M2, M3 | Persistent kernel sweep complete. Mixed warp schedules, preparation, chunked payments and hazards and exposure projection improved selected workloads on the RTX A4000. | [Pallas follow-up](#pallas-gpu-optimization): a warp rule after chunking and projection, and reuse-aware plan choice. |
+| M2, M3 | Persistent kernel sweep complete. Mixed warp schedules, preparation, chunked payments and hazards and exposure projection improved selected workloads on the RTX A4000. | [Pallas follow-up](#pallas-gpu-optimization): reuse-aware plan choice and an explanation of the projected warp gains. |
 | C7, Q1–Q2, Q4 | Queries and built-in legacy outputs share one IR. Aligned arithmetic and policy reductions are available. | A supported route for custom reducers before retirement (Q7). |
 | C8 | Derived-field pruning, output byte checks, scratch bounds and storage chosen per state (Q6). | Window storage on Pallas, duplicate output streams and further query-driven optimization (Q6). |
 | C9, M3 | Duration region tables and optional tuning across three whole-plan candidates (B6). Heuristic placement within 0.6% of best on held-out batches. | Revisit dispatch after further joint measurements. |
@@ -390,8 +392,8 @@ bind `compile_rates` by hand as comparators.
 follows the [initial measurements](../measurements/kernel_limits/alternatives.md).
 The [projection report](../measurements/kernel_limits/projection.md) covers
 items 5 and 6, the [hazard report](../measurements/kernel_limits/hazards.md)
-item 7 and the [projection cost report](../measurements/kernel_limits/projection-cost.md)
-item 8. Keep automatic dispatch and production tuning unchanged.
+item 7, the [projection cost report](../measurements/kernel_limits/projection-cost.md)
+item 8 and the [warp rule report](../measurements/kernel_limits/warp-rule.md) item 9. Keep automatic dispatch and production tuning unchanged.
 
 1. [x] **Validate per-stage warp schedules.** [Sixteen comparisons](../measurements/kernel_limits/validation-tables.md#schedules)
    on the RTX A4000. At six states and sixteen components, 1124 cut
@@ -460,16 +462,26 @@ item 8. Keep automatic dispatch and production tuning unchanged.
    per edge. At 8,192 policies four states with 72 lumps took 80.35
    against 141.19 ms, and eight states with 128 chunked lumps 274.98
    against 576.40 ms. Dispatch is unchanged.
+9. [x] **Validate warp scheduling after chunking.** With the cohorts in
+   memory the default single warp per stage was fastest in all eight
+   cases without projection, in float32 and float64. The stage rule cost
+   25–108%: at six states and sixteen components 1124 took 124.54
+   against 72.42 ms, and the held-out 720-step case 74.56 against
+   35.88 ms. Its float64 choice of 1248 cost 86–90%, which explains the
+   earlier float64 regression. The chunked float64 default now beats JAX
+   (529 against 562 ms at six states). With projection, two or four
+   warps in the widest stages saved 21–24% at eight states but lost
+   13–24% at sixteen, so no projected rule was adopted. The default
+   schedule is unchanged.
 
 **Next GPU work, in priority order**
 
-1. **Validate warp scheduling.** Check mixed schedules on more float32
-   models where the rule changes the default, and derive a rule that
-   holds after chunking and projection. Investigate the float64
-   regression separately.
-2. **Account for reuse when choosing a plan.** Compare total costs at
+1. **Account for reuse when choosing a plan.** Compare total costs at
    different batch counts, including compilation, candidate search,
    first execution and warm calls.
+2. **Explain the projected warp gains.** Compare ptxas resources and
+   occupancy for projected sweeps at eight and sixteen states before
+   proposing a warp rule for projection.
 3. **Investigate duration tiling and kernel decomposition.** Test whether
    splitting work across programs helps when the persistent kernel
    reaches its limits. Preserve same-step arrivals and chained transfers.
