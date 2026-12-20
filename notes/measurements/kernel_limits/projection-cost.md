@@ -95,20 +95,22 @@ chained exits contribute at the fixed chained duration.
 [`_projection.plan`](../../../src/jact/_projection.py) no longer rejects
 lumps, and each row is a state with an edge or `None`.
 
-| 8,192 policies, lumps per edge | JAX | Pallas | Projected |
-| --- | ---: | ---: | ---: |
-| 2 states, 16 lumps | 224.00 | 40.44 | 26.98 |
-| 2 states, 72 lumps | 346.72 | 141.54 | 30.60 |
+| 8,192 policies, lumps per edge | Rates per row | JAX | Pallas | Projected | All rows projected |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2 states, 16 lumps | 4 | 224.00 | 40.44 | 26.98 | 28.10 |
+| 2 states, 72 lumps | 18 | 346.72 | 141.54 | 30.60 | 31.75 |
+| 4 states, 72 lumps | 9 | 502.45 | 141.19 | 80.35 | 79.72 |
+| 8 states, 32 lumps, chunked | 2 | 843.08 | 116.52 | 115.43 | 292.68 |
+| 8 states, 128 lumps, chunked | 8 | 926.92 | 576.40 | 274.98 | 274.38 |
 
-Medians are in ms, on the final code with the cohorts in registers. At 72
-lumps projection was 4.6× as fast as the plan without it. Four states
-with 72 lumps and the chunked eight-state cases ran only on an
-intermediate revision that nested the step loop
-([raw records](projection-cost-lumps-intermediate.jsonl)). There, two
-lumps per row were correctly left in the sweep (115 against 293 ms
-projected), eight per row took 264 against 570 ms, and four states with
-72 lumps lost (162 against 140 ms). **Pending:** rerun four states with 72
-lumps on the final code.
+Medians are in ms. The first three keep the cohorts in registers, where
+every row is projected whatever its count. At 72 lumps on two states
+projection was 4.6× as fast as the plan without it, and 1.76× on four
+states. With the cohorts in memory, two lumps per row were left in the
+sweep, which avoided a 2.5× slowdown. Eight per row were projected and
+took 275 against 576 ms. On an intermediate revision that nested the step
+loop, four states with 72 lumps had lost (162 against 140 ms); the flat
+loop with `lax.cond` removed that loss.
 
 ## Accuracy
 

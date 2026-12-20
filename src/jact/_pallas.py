@@ -284,6 +284,8 @@ def solve(
     # Exposure rows per state or edge, indexed by duration cell (every cell
     # and the tail if any).
     exposure_rows = projection.rows if projection else ()
+    # The exposure row of each projected task.
+    task_rows = {task: projection.row(task) for task in projected} if projection else {}
     # The rows of states with an exact initial point, whose exposure is
     # summed one chunk of steps at a time inside the loop.
     series = tuple(r for r, (s, _) in enumerate(exposure_rows) if s in points)
@@ -639,7 +641,7 @@ def solve(
             for q, r in enumerate(series):
                 values = jax.vmap(partial(at_point, exposure_rows[r][0]))(j)
                 for task in projected:
-                    if projection.row(task) == r:
+                    if task_rows[task] == r:
                         k = tasks[task][2]
                         contributions[task] = jnp.sum(buffers[q] * values[k])
             # Component weights read neither the clock nor the step.
@@ -1093,7 +1095,7 @@ def solve(
                 for task in projected:
                     k = tasks[task][2]
                     totals[task] = (
-                        totals[task] + by_duration[projection.row(task)] * values[k]
+                        totals[task] + by_duration[task_rows[task]] * values[k]
                     )
                 return totals
 
@@ -1108,7 +1110,7 @@ def solve(
                 _, edge, k = tasks[task]
                 at_entry = entry if edge is None else exit_values
                 contributions[task] = (
-                    jnp.sum(totals[task]) + entries[projection.row(task)] * at_entry[k]
+                    jnp.sum(totals[task]) + entries[task_rows[task]] * at_entry[k]
                 )
             # The exposure rows already carry the common view weight.
             amounts = jax.tree.map(

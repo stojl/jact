@@ -1,13 +1,15 @@
 # Jact development roadmap
 
-**19 December 2026 · Working tree at `1be12c5` on `perf/gpu-solver-throughput`**
+**20 December 2026 · Working tree at `89e1d00` on `perf/gpu-solver-throughput`**
 
 **Phase 3 is active.** [Pallas GPU experiments](#pallas-gpu-optimization)
 found gains from mixed warp schedules in float32 and from projecting
 independent payment rates onto shared exposure. Forced Pallas now keeps
 cohorts in memory and evaluates hazards and payment rates by chunks of
 lanes from 16 grid hazards or payment tasks. This cut compilation from
-minutes to seconds and made sixteen states 6× as fast.
+minutes to seconds and made sixteen states 6× as fast. Projection now
+keeps an exposure row only where it pays and projects transition lumps per
+edge, so it no longer slows chunked solves.
 The runtime track (A1–A5) is complete. The
 [correctness checks](#compiler-correctness) passed. The first [combined placement comparison](#general-placement-and-optimization)
 passed on CUDA. Q4 and B2–B4 are implemented in the experimental interface. Q6 now
@@ -388,8 +390,8 @@ bind `compile_rates` by hand as comparators.
 follows the [initial measurements](../measurements/kernel_limits/alternatives.md).
 The [projection report](../measurements/kernel_limits/projection.md) covers
 items 5 and 6, the [hazard report](../measurements/kernel_limits/hazards.md)
-item 7.
-Keep automatic dispatch and production tuning unchanged.
+item 7 and the [projection cost report](../measurements/kernel_limits/projection-cost.md)
+item 8. Keep automatic dispatch and production tuning unchanged.
 
 1. [x] **Validate per-stage warp schedules.** [Sixteen comparisons](../measurements/kernel_limits/validation-tables.md#schedules)
    on the RTX A4000. At six states and sixteen components, 1124 cut
@@ -447,6 +449,17 @@ Keep automatic dispatch and production tuning unchanged.
    28 bytes per thread and compilation from 30.5 to 20.3 s. Rings of
    64–128 lanes at eight states were about 5% slower. Without payment
    staging to replace, the rows double scratch. Dispatch is unchanged.
+8. [x] **Reduce projection cost.** With chunked hazards the exposure
+   store accounted for the whole 2.2× loss. The sweep now issues every
+   load of a chunk before its first store, and with the cohorts in memory
+   keeps an exposure row only from `PROJECTED_TASKS = 8` rates. Across
+   eight threshold cases the default was within 0.9% of the faster plan.
+   At sixteen states and 128 components it took 434 against 962 ms.
+   Exact initial points are contracted every `32 × warps` steps inside the
+   flat step loop, which saved 12–24 MB of scratch. Lumps are projected
+   per edge. At 8,192 policies four states with 72 lumps took 80.35
+   against 141.19 ms, and eight states with 128 chunked lumps 274.98
+   against 576.40 ms. Dispatch is unchanged.
 
 **Next GPU work, in priority order**
 
@@ -457,11 +470,7 @@ Keep automatic dispatch and production tuning unchanged.
 2. **Account for reuse when choosing a plan.** Compare total costs at
    different batch counts, including compilation, candidate search,
    first execution and warm calls.
-3. **Reduce projection cost.** With chunked hazards, projection made
-   eight states with sixteen components 2.2× slower. Add exposure in the
-   sweep only where it pays, contract the initial point series every chunk
-   of steps and project transition lumps per edge.
-4. **Investigate duration tiling and kernel decomposition.** Test whether
+3. **Investigate duration tiling and kernel decomposition.** Test whether
    splitting work across programs helps when the persistent kernel
    reaches its limits. Preserve same-step arrivals and chained transfers.
 
