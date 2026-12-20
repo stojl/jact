@@ -1,6 +1,6 @@
 # Jact development roadmap
 
-**20 December 2026 · Working tree at `ecfa6bb` on `perf/gpu-solver-throughput`**
+**20 December 2026 · Working tree at `c33688c` on `perf/gpu-solver-throughput`**
 
 **Phase 3 is active.** [Pallas GPU experiments](#pallas-gpu-optimization)
 found gains from mixed warp schedules in float32 and from projecting
@@ -12,7 +12,9 @@ keeps an exposure row only where it pays and projects transition lumps per
 edge, so it no longer slows chunked solves. Once the cohorts are in
 memory the default single warp per stage is fastest, so the mixed warp
 schedules no longer apply to the workloads they helped. Whole-plan
-tuning pays only through preparation, which can be chosen ahead.
+tuning pays only through preparation, which can be chosen ahead. The
+persistent kernel is full from one wave of about 384 policies, so duration
+tiling would only help smaller batches; the GPU list is complete.
 The runtime track (A1–A5) is complete. The
 [correctness checks](#compiler-correctness) passed. The first [combined placement comparison](#general-placement-and-optimization)
 passed on CUDA. Q4 and B2–B4 are implemented in the experimental interface. Q6 now
@@ -38,7 +40,7 @@ from model families. [Next steps](#next-steps) fixes the combined order.
 | Phase 3 milestone | Current scope | Remaining work |
 | --- | --- | --- |
 | C1–C6, M1 | Graph analysis separated from placement (B1). Opt-in preparation inside solves, floating-point policy, nested dependency analysis and duration regions (B2–B5). | Extend evaluation domains. |
-| M2, M3 | Persistent kernel sweep complete. Mixed warp schedules, preparation, chunked payments and hazards and exposure projection improved selected workloads on the RTX A4000. | [Pallas follow-up](#pallas-gpu-optimization): duration tiling and kernel decomposition. |
+| M2, M3 | Persistent kernel sweep complete. Mixed warp schedules, preparation, chunked payments and hazards and exposure projection improved selected workloads on the RTX A4000. | None scheduled; [backlog](#pallas-gpu-optimization): projected warp schedules, duration tiling for small batches. |
 | C7, Q1–Q2, Q4 | Queries and built-in legacy outputs share one IR. Aligned arithmetic and policy reductions are available. | A supported route for custom reducers before retirement (Q7). |
 | C8 | Derived-field pruning, output byte checks, scratch bounds and storage chosen per state (Q6). | Window storage on Pallas, duplicate output streams and further query-driven optimization (Q6). |
 | C9, M3 | Duration region tables and optional tuning across three whole-plan candidates (B6). Heuristic placement within 0.6% of best on held-out batches. | Revisit dispatch after further joint measurements. |
@@ -394,8 +396,9 @@ follows the [initial measurements](../measurements/kernel_limits/alternatives.md
 The [projection report](../measurements/kernel_limits/projection.md) covers
 items 5 and 6, the [hazard report](../measurements/kernel_limits/hazards.md)
 item 7, the [projection cost report](../measurements/kernel_limits/projection-cost.md)
-item 8, the [warp rule report](../measurements/kernel_limits/warp-rule.md) item 9 and the
-[tuning reuse section](../measurements/tuning/README.md#cost-of-tuning-over-many-batches) item 10. Keep automatic dispatch and production tuning unchanged.
+item 8, the [warp rule report](../measurements/kernel_limits/warp-rule.md) items 9 and 11, the
+[tuning reuse section](../measurements/tuning/README.md#cost-of-tuning-over-many-batches) item 10
+and the [batch limits report](../measurements/kernel_limits/batch-limits.md) item 12. Keep automatic dispatch and production tuning unchanged.
 
 1. [x] **Validate per-stage warp schedules.** [Sixteen comparisons](../measurements/kernel_limits/validation-tables.md#schedules)
    on the RTX A4000. At six states and sixteen components, 1124 cut
@@ -489,12 +492,22 @@ item 8, the [warp rule report](../measurements/kernel_limits/warp-rule.md) item 
    at sixteen states, which fits its loss, but the lump plan gained while
    its spills grew 2.6×. The [warp rule report](../measurements/kernel_limits/warp-rule.md#registers-and-occupancy)
    leaves the projected gains unexplained; projection keeps the default.
+12. [x] **Find where the persistent kernel stops filling the device.**
+   With one program per policy and eight resident per multiprocessor, one
+   wave is 384 policies. Below it the solve time was flat: 0.94–0.99 ms
+   at two states and 3.49–3.53 ms at eight states with sixteen components
+   from 48 to 192 policies, 8–12× as fast as JAX. From 384 policies the
+   cost per policy was constant at 2.3 and 11.6 µs. Splitting durations
+   across programs could therefore only help batches under one wave, and
+   would add a cross-program sum of arrivals at every step.
 
-**Next GPU work, in priority order**
+**No GPU work is scheduled.** Revisit the backlog below when a workload
+needs it.
 
-1. **Investigate duration tiling and kernel decomposition.** Test whether
-   splitting work across programs helps when the persistent kernel
-   reaches its limits. Preserve same-step arrivals and chained transfers.
+**Duration tiling is on the backlog.** Pursue it only for latency-bound
+batches below one wave, such as single-policy pricing, or for a program
+that exceeds the register file. Preserve same-step arrivals and chained
+transfers.
 
 **Projected warp schedules are on the backlog.** Eight-state projected
 sweeps gained 21–24% from more warps in their widest stage for reasons
