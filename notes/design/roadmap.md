@@ -49,7 +49,7 @@ from model families. [Next steps](#next-steps) fixes the combined order.
 | C1–C6, M1 | Graph analysis separated from placement (B1). Opt-in preparation inside solves, floating-point policy, nested dependency analysis and duration regions (B2–B5). | Extend evaluation domains. |
 | M2, M3 | Persistent kernel sweep complete. Mixed warp schedules, preparation, chunked payments and hazards and exposure projection improved selected workloads on the RTX A4000. | No open [GPU step](#pallas-gpu-optimization); keep compilation within 20–30 s. |
 | C7, Q1–Q2, Q4 | Queries and built-in legacy outputs share one IR. Aligned arithmetic and policy reductions are available. | A supported route for custom reducers before retirement (Q7). |
-| C8 | Derived-field pruning, output byte checks, scratch bounds and storage chosen per state (Q6). | Window storage on Pallas, duplicate output streams and further query-driven optimization (Q6). |
+| C8 | Derived-field pruning, output byte checks, scratch bounds and storage chosen per state (Q6). | Further query-driven optimization when a workload needs it. A Pallas window was measured below its 10% threshold, and equal requests share one accumulator. |
 | C9, M3 | Duration region tables and optional tuning across three whole-plan candidates (B6). Heuristic placement within 0.6% of best on held-out batches. | Revisit dispatch after further joint measurements. |
 | C10, M4, Q5 | Compiled queries, fixed-size batch reuse and bounded aggregate streaming. | Defer caching prepared values until a workload justifies it. |
 
@@ -395,6 +395,14 @@ bind `compile_rates` by hand as comparators.
 | Validation | Workloads, [structure tests](../../tests/test_compiler_structure.py) and [single-cut comparisons](../measurements/compiler/README.md) | Multi-cut choices in the solve |
 
 ## Next steps
+
+**Open work, 20 December.** No step can proceed without a decision or
+hardware. The GPU track has no open step (items 13–16 below). The
+[placement track](#general-placement-and-optimization) waits on
+maintainer decisions: widening automatic dispatch, replacing whole-plan
+tuning and deprecating legacy outputs. Its runtime counters need a
+profiler with counter access. The next CPU experiment is on hold by
+request. Multi-GPU needs a host with at least two GPUs.
 
 ### Pallas GPU optimization
 
