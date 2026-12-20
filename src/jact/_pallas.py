@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from functools import partial
 from typing import cast
 
@@ -19,6 +20,7 @@ from ._cashflow_ir import (
 )
 from ._gpu_resources import Layout, plan_resources
 from ._local import shared_leaf_mask
+from ._physical import Stage
 from ._planning import (
     DurationOccupancy,
     OccupancySet,
@@ -62,6 +64,8 @@ CHUNKED_ELEMENTS = 2
 # Projected rates from which an exposure row pays in a sweep with the
 # cohorts in memory (see ``_projection``).
 PROJECTED_TASKS = 8
+# Run every step in one kernel when all stages keep the cohorts in memory.
+ONE_KERNEL = True
 
 
 def _where(condition, yes, no):
@@ -296,6 +300,20 @@ def solve(
         return chunk_hazards and (
             forced or width // (32 * warps) >= CHUNKED_ELEMENTS
         )
+
+    stages = physical.stages
+    if (
+        ONE_KERNEL
+        and len(stages) > 1
+        and all(stage_in_memory(s.width, s.warps) for s in stages)
+    ):
+        # With the cohorts in memory a stage's width only bounds the chunks
+        # each step visits, and each step already visits only the occupied
+        # ones. One kernel at the widest stage compiles once and needs no
+        # checkpoint between stages.
+        widest = stages[-1]
+        stages = (Stage(0, steps, widest.width, plan.records, widest.warps),)
+        physical = dataclasses.replace(physical, stages=stages, checkpoint_bytes=0)
 
     if chunk_payments is None:
         # Measured on the RTX A4000: from 16 tasks the full-width rates
@@ -1194,7 +1212,7 @@ def solve(
     pv = {}
     streamed = {i: [] for i, stream in enumerate(interval) if stream}
     accumulators = tuple((scalar,) * len(v.sources) for v in plan.views)
-    for start, end, width, count, warps in physical.stages:
+    for start, end, width, count, warps in stages:
         memory = stage_in_memory(width, warps)
         output = {
             leaf.path: jax.ShapeDtypeStruct((count, n, *leaf.dimensions), inputs.dtype)

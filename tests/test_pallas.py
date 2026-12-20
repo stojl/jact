@@ -754,6 +754,35 @@ def test_chunked_hazards_by_stage(monkeypatch, output):
 
 @cuda
 @pytest.mark.native_pallas
+def test_chunked_hazards_share_one_kernel(monkeypatch):
+    """With every stage's cohorts in memory, one kernel runs all steps."""
+    from functools import partial
+
+    from jact import _pallas
+
+    model, args = _events()
+    solver = pointwise_solver(model, engine="pallas")
+    monkeypatch.setattr(_pallas, "CHUNKED_HAZARDS", 1)
+    decision = solver.explain(**args)
+    assert decision.stage_widths == (256,)
+    assert decision.checkpoint_bytes == 0
+    stages = []
+
+    def kernel(fn, *args, **kwargs):
+        if "in_memory" in kwargs:
+            stages.append(
+                (kwargs["start"], kwargs["end"], kwargs["width"], kwargs["in_memory"])
+            )
+        return partial(fn, *args, **kwargs)
+
+    monkeypatch.setattr(_pallas, "partial", kernel)
+    actual = jax.jit(lambda: solver.solve(**args))()
+    assert set(stages) == {(0, 128, 256, True)}
+    _check(actual, model.solve(**args), None)
+
+
+@cuda
+@pytest.mark.native_pallas
 @pytest.mark.parametrize(
     "output",
     [

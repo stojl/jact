@@ -12,6 +12,8 @@ states and beats JAX by about 4× at twelve and sixteen.
 The [steps-per-pass report](steps-per-pass.md) shows that cohort traffic
 costs only 10–20% of a chunked solve, so advancing the cohorts several
 steps per pass did not pay.
+The [one-stage report](one-stage.md) runs every step in one kernel when
+the cohorts are in memory, which cut compilation 4–7×.
 
 The [sweep](../../../benchmarks/benchmark_kernel_limits.py) compares forced
 Pallas with ordinary JAX on the same pointwise models. It varies one axis at

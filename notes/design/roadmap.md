@@ -1,6 +1,6 @@
 # Jact development roadmap
 
-**20 December 2026 · Working tree at `f470c31` on `perf/gpu-solver-throughput`**
+**20 December 2026 · Working tree at `02d790b` on `perf/gpu-solver-throughput`**
 
 **Phase 3 is active.** [Pallas GPU experiments](#pallas-gpu-optimization)
 found gains from mixed warp schedules in float32 and from projecting
@@ -15,9 +15,10 @@ schedules no longer apply to the workloads they helped. Whole-plan
 tuning pays only through preparation, which can be chosen ahead. The
 persistent kernel is full from one wave of about 384 policies, so duration
 tiling would only help smaller batches. Cohort traffic costs only 10–20% of
-a chunked solve, so several steps per pass did not pay. The [next GPU steps](#pallas-gpu-optimization)
-cut compilation and register pressure; every plan should compile in
-20–30 s at most.
+a chunked solve, so several steps per pass did not pay. With the cohorts
+in memory one kernel now runs every step, which cut compilation 4–7× and
+brought every measured plan within the 20–30 s target. The [next GPU step](#pallas-gpu-optimization)
+lowers register pressure.
 The runtime track (A1–A5) is complete. The
 [correctness checks](#compiler-correctness) passed. The first [combined placement comparison](#general-placement-and-optimization)
 passed on CUDA. Q4 and B2–B4 are implemented in the experimental interface. Q6 now
@@ -43,7 +44,7 @@ from model families. [Next steps](#next-steps) fixes the combined order.
 | Phase 3 milestone | Current scope | Remaining work |
 | --- | --- | --- |
 | C1–C6, M1 | Graph analysis separated from placement (B1). Opt-in preparation inside solves, floating-point policy, nested dependency analysis and duration regions (B2–B5). | Extend evaluation domains. |
-| M2, M3 | Persistent kernel sweep complete. Mixed warp schedules, preparation, chunked payments and hazards and exposure projection improved selected workloads on the RTX A4000. | [Next GPU steps](#pallas-gpu-optimization): one kernel for all stages, lower register pressure; compile within 20–30 s. |
+| M2, M3 | Persistent kernel sweep complete. Mixed warp schedules, preparation, chunked payments and hazards and exposure projection improved selected workloads on the RTX A4000. | [Next GPU step](#pallas-gpu-optimization): lower register pressure; compile within 20–30 s. |
 | C7, Q1–Q2, Q4 | Queries and built-in legacy outputs share one IR. Aligned arithmetic and policy reductions are available. | A supported route for custom reducers before retirement (Q7). |
 | C8 | Derived-field pruning, output byte checks, scratch bounds and storage chosen per state (Q6). | Window storage on Pallas, duplicate output streams and further query-driven optimization (Q6). |
 | C9, M3 | Duration region tables and optional tuning across three whole-plan candidates (B6). Heuristic placement within 0.6% of best on held-out batches. | Revisit dispatch after further joint measurements. |
@@ -401,8 +402,9 @@ items 5 and 6, the [hazard report](../measurements/kernel_limits/hazards.md)
 item 7, the [projection cost report](../measurements/kernel_limits/projection-cost.md)
 item 8, the [warp rule report](../measurements/kernel_limits/warp-rule.md) items 9 and 11, the
 [tuning reuse section](../measurements/tuning/README.md#cost-of-tuning-over-many-batches) item 10,
-the [batch limits report](../measurements/kernel_limits/batch-limits.md) item 12
-and the [steps-per-pass report](../measurements/kernel_limits/steps-per-pass.md) item 13. Keep automatic dispatch and production tuning unchanged.
+the [batch limits report](../measurements/kernel_limits/batch-limits.md) item 12,
+the [steps-per-pass report](../measurements/kernel_limits/steps-per-pass.md) item 13
+and the [one-stage report](../measurements/kernel_limits/one-stage.md) item 14. Keep automatic dispatch and production tuning unchanged.
 
 1. [x] **Validate per-stage warp schedules.** [Sixteen comparisons](../measurements/kernel_limits/validation-tables.md#schedules)
    on the RTX A4000. At six states and sixteen components, 1124 cut
@@ -514,24 +516,26 @@ and the [steps-per-pass report](../measurements/kernel_limits/steps-per-pass.md)
    of 97–125 ms and nothing on the ring. Cohort traffic is therefore
    10–20% of a chunked solve, mostly in the L2 cache. Compilation
    doubled, to 49 s at sixteen states. The hook was removed.
+14. [x] **Compile one kernel for all stages.** When every stage keeps
+   its cohorts in memory, `_pallas.solve` now runs all steps in one
+   kernel at the widest stage's width; each step still visits only the
+   occupied chunks. Across eleven rings at 8,192 policies compilation fell
+   4–7×: sixteen states with 128 components from 105.7 to 14.6 s, eight
+   states with 96 from 40.6 to 7.9 s. Every case now compiles within the
+   target, and scratch fell by 30%. Warm time changed by −2.5% to +4.7%
+   in one process and was 1.3–2.4% faster in alternating processes. Plans
+   with any stage in registers are unchanged.
 
-**Next GPU work, in this order**
+**Next GPU work**
 
 Chunked solves are bound by evaluating every hazard and payment rate once
 per lane and step, not by cohort traffic (item 13).
 
 **Compilation target.** Every plan should compile in 20–30 s at most;
-anything longer is too much. Measured chunked plans took 26 s at eight
-states with 64 components, 37–41 s with 96, 47 s at sixteen states with
-64, 58–65 s with 128 lumps and 86–109 s at sixteen states with 128. Each
-step below must keep within the target, and step 1 should bring these
-cases under it.
+anything longer is too much. Since item 14 the measured chunked plans
+take 2–15 s. Each step below must keep within the target.
 
-1. **Compile one kernel for all stages.** With the cohorts in memory a
-   stage's width only sets how many chunks each step visits. One kernel
-   with a dynamic trip count would compile once instead of once per stage,
-   which helps every reuse crossover, including single valuations.
-2. **Lower register pressure for many components.** From 64 components
+1. **Lower register pressure for many components.** From 64 components
    every stage kernel used 249–255 registers, so only eight warps fit on
    each multiprocessor; sixteen components used 128. Evaluate payment
    rates in groups of components inside each chunk to bound live
