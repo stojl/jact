@@ -437,6 +437,34 @@ def test_stream_aggregates_without_policy_results():
         whole.stream(iter(()), age=inputs["age"])
 
 
+def test_stream_fetches_results_one_batch_behind(monkeypatch):
+    model, _, inputs, request = _setup()
+    rows = (model, np.linspace(0.0, 0.2, N), np.linspace(0.0, 2.0, N))
+    plan = compile_plan(model, _schema(inputs), batch_size=4, **request)
+    expected = plan.run(
+        next(_chunks(*rows, inputs, (N,)))[0], **inputs, rates=product.tables()
+    )
+    events = []
+    execute, fetch = plan._executable, jax.device_get
+
+    def dispatch(*arguments):
+        events.append("solve")
+        return execute(*arguments)
+
+    def collect(tree):
+        events.append("fetch")
+        return fetch(tree)
+
+    monkeypatch.setattr(plan, "_executable", dispatch)
+    monkeypatch.setattr(jax, "device_get", collect)
+    out = plan.stream(_chunks(*rows, inputs, (5, 4, 2)), rates=product.tables())
+    monkeypatch.undo()
+    # Batches of 4 + 1, 4 and 2 policies.
+    assert events == ["solve", *["solve", "fetch"] * 3, "fetch"]
+    assert all(isinstance(x, np.ndarray) for x in jax.tree.leaves(out.result))
+    _close(out.result, expected.result)
+
+
 def test_queries_replace_legacy_outputs():
     model, _, inputs, request = _setup()
     with pytest.raises(TypeError, match="Queries replace"):

@@ -474,14 +474,23 @@ class CompiledPlan:
             count += 1
             if self.policy_results:
                 if host:
+                    # Fetch one batch behind: this one runs while the host
+                    # collects the previous result and prepares the next batch.
                     self._to_host += _device_bytes(result)
-                    result = jax.device_get(result)
+                    for leaf in jax.tree.leaves(result):
+                        leaf.copy_to_host_async()
+                    if outputs:
+                        previous, rows = outputs[-1]
+                        outputs[-1] = jax.device_get(previous), rows
                 outputs.append((result, valid))
             sums = (
                 batch_sums if sums is None else jax.tree.map(jnp.add, sums, batch_sums)
             )
         if sums is None:
             raise ValueError("No policies to value.")
+        if host and outputs:
+            last, rows = outputs[-1]
+            outputs[-1] = jax.device_get(last), rows
         flows = _named_flows(sums)
         totals = (
             None
@@ -589,7 +598,8 @@ class CompiledPlan:
         device. Each chunk holds any number of policies on the host; batches
         are sliced from it and transferred one at a time, so device memory
         depends on the batch size, not the portfolio. Per-policy results, if
-        compiled, are gathered on the host in input order.
+        compiled, are gathered on the host in input order, one batch behind
+        the solve.
         """
         self._check(shared)
         roles = dict(self.schema.inputs)

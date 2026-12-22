@@ -666,7 +666,8 @@ Batches are sliced from each chunk on the host and transferred one at a
 time, so device memory depends on the batch and chunk size, not on the
 portfolio. The last batch of each chunk is padded, so chunks that are
 multiples of `batch_size` avoid that work. Per-policy results, if
-compiled, are gathered on the host in input order.
+compiled, are gathered on the host in input order. They are fetched one
+batch behind the solve, so up to two batches of results are on the device.
 
 ```python
 plan = jact.experimental.compile_plan(..., policy_results=False)
