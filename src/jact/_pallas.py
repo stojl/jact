@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
-from functools import partial
-from typing import cast
+from functools import partial, reduce
+from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
@@ -64,6 +64,30 @@ CHUNKED_ELEMENTS = 2
 # Projected rates from which an exposure row pays in a sweep with the
 # cohorts in memory (see ``_projection``).
 PROJECTED_TASKS = 8
+# Hazards per step up to which float32 kernels replace ``expm1`` and a
+# division by the polynomial below, and its coefficients: a relative minimax
+# fit of ``(1 - exp(-x)) / x`` on [0, SMALL_HAZARD] within 2.5e-9. Evaluated in
+# float32 it is within 1.0e-7, two units in the last place.
+SMALL_HAZARD = 1.0
+TRANSFER = (
+    1.0,
+    -0.4999997615814209,
+    0.16666309535503387,
+    -0.04164557904005051,
+    0.008273095823824406,
+    -0.0012986637884750962,
+    0.00012838072143495083,
+)
+# The same for ``exp(-x / 2)``, the survival to the middle of the step.
+MIDPOINT = (
+    1.0,
+    -0.4999992847442627,
+    0.1249920129776001,
+    -0.020800046622753143,
+    0.0025403460022062063,
+    -0.00020236046111676842,
+)
+CHEAP_TRANSFER = True
 # Run every step in one kernel when all stages keep the cohorts in memory.
 ONE_KERNEL = True
 
@@ -71,6 +95,66 @@ ONE_KERNEL = True
 def _where(condition, yes, no):
     # JAX 0.7.2 also includes the one-argument tuple in the return type.
     return cast(jax.Array, jnp.where(condition, yes, no))
+
+
+def _polynomial(coefficients, x):
+    value = jnp.full_like(x, coefficients[-1])
+    for c in coefficients[-2::-1]:
+        value = value * x + c
+    return value
+
+
+def _transfer_factors(
+    totals, survival=False, midpoint=()
+) -> tuple[tuple[Any, ...], ...]:
+    """``_transfer_factor`` of several hazards.
+
+    Each result also holds ``exp(-x)`` with ``survival``, or ``exp(-x / 2)``
+    for the positions in ``midpoint``. ``expm1`` with its range reduction and
+    guards, and the guarded division, are most of the instructions of a
+    transition. Hazards per step are usually small, so evaluate polynomials.
+    One hazard above ``SMALL_HAZARD`` in any lane of any state evaluates the
+    exact expressions for all of them, which can cost more than having no
+    polynomials at all.
+    """
+
+    def exact(k, x):
+        extra = ()
+        if survival:
+            extra = (jnp.exp(-x),)
+        elif k in midpoint:
+            extra = (jnp.exp(-0.5 * x),)
+        return _transfer_factor(x), *extra
+
+    def polynomial(k, x):
+        factor = _polynomial(TRANSFER, x)
+        extra = ()
+        if survival:
+            extra = (1.0 - x * factor,)
+        elif k in midpoint:
+            extra = (_polynomial(MIDPOINT, x),)
+        return factor, *extra
+
+    def every(evaluate):
+        return lambda *xs: tuple(evaluate(k, x) for k, x in enumerate(xs))
+
+    if not totals:
+        return ()
+    if not CHEAP_TRANSFER or jnp.result_type(*totals) != jnp.float32:
+        return every(exact)(*totals)
+    largest = jnp.max(reduce(jnp.maximum, totals))
+    return jax.lax.cond(
+        largest <= SMALL_HAZARD, every(polynomial), every(exact), *totals
+    )
+
+
+def _survive(mass, total, moved):
+    """Survivors after ``moved``, the mass times its transfer factor."""
+    if not CHEAP_TRANSFER or mass.dtype != jnp.float32:
+        return _survive_density(mass, total)
+    # As in ``_survive_density``, subtract the loss from the mass instead of
+    # scaling by a rounded survival factor close to one.
+    return jnp.maximum(mass - total * moved, 0.0)
 
 
 def _event_operands(plan, inputs, points):
@@ -442,7 +526,9 @@ def solve(
             # projection also calls these after the loop.
             tm = sampling.intensity.context.clock(t, dt)
 
-            def sample(t, d, index=0, point=False, fixed=None, left=False):
+            def sample(
+                t, d, index=0, point=False, fixed=None, left=False, outputs=None
+            ):
                 counts = {}  # Threshold counts per shared threshold array.
 
                 def load(kind, refs):
@@ -484,7 +570,16 @@ def solve(
                 operands = tuple(
                     load(kind, refs) for kind, refs in zip(kinds, tables, strict=True)
                 )
-                return evaluate(t, d, operands)
+                return evaluate(t, d, operands, outputs)
+
+            def grid_hazards(index):
+                return sample(tm, grid[index], index, outputs=range(n_hazards))
+
+            def grid_rates(index):
+                # Every other output. Hazard positions are empty.
+                rest = range(n_hazards, len(program.outvars))
+                samples = payment_grid if split else grid
+                return sample(tm, samples[index], index, outputs=rest)
 
             def at_grid(index):
                 values = sample(tm, grid[index], index)
@@ -523,7 +618,14 @@ def solve(
                     values = values[:n_hazards] + payments[n_hazards:]
                 return values
 
-            return sample, at_grid, point_sample, point_values, left_cut
+            return (
+                sample,
+                at_grid,
+                point_sample,
+                point_values,
+                left_cut,
+                (grid_hazards, grid_rates),
+            )
 
         def exposed(row, weight, mass, h, total, factor):
             """Exposure of ``mass`` in one step, with view weight ``weight``."""
@@ -532,7 +634,7 @@ def solve(
                 return (dt * weight) * (mass * jnp.exp(-0.5 * total))
             return weight * (mass * (h[row[1]] * factor))
 
-        def sweep(i, t, sample, at_grid, hazards, raw, first):
+        def sweep(i, t, sample, parts, hazards, raw, first):
             """Advance every grid cohort in memory, one chunk of lanes at a time.
 
             Each lane loads its cohorts, evaluates every callback output once
@@ -540,6 +642,7 @@ def solve(
             to ``raw``. Return the cohort sums of the swept tasks and, on a
             ring, the survivors leaving the tail cell.
             """
+            grid_hazards, grid_rates = parts
             span = min(chunk, width)
             lanes = jnp.arange(span, dtype=jnp.asarray(i).dtype)
             # Without a ring, slots above the step hold no mass yet.
@@ -564,7 +667,7 @@ def solve(
                 j = c * span + lanes
                 ages = ((i - j) & (width - 1)) if compressed else i - j
                 cell = jnp.minimum(ages, cells) if compressed else jnp.maximum(ages, 0)
-                values = jax.vmap(at_grid)(cell)
+                values = jax.vmap(grid_hazards)(cell)
                 lefts = (
                     jax.vmap(lambda q: sample(t, left_grid[q], q))(cell)
                     if scheduled
@@ -578,13 +681,21 @@ def solve(
                 masses = {s: cohort[p, r, j] for r, s in enumerate(moving)}
                 held = [exposure[p, r, index] for r in range(len(exposure_rows))]
                 stores = []
-                for r, s in enumerate(moving):
+                paying = {tasks[k][0] for k in swept_tasks if tasks[k][1] is None}
+                sweep_flows = hazards(
+                    [rows[s] for s in moving],
+                    values,
+                    {r for r, s in enumerate(moving) if s in paying},
+                )
+                mids = {s: flow[3] for s, flow in zip(moving, sweep_flows)}
+                for r, (s, flow) in enumerate(zip(moving, sweep_flows)):
                     mass = masses[s]
-                    h, total, factor = hazards(rows[s], values)
+                    h, total, factor, _ = flow
                     flows[s] = mass, h, total, factor
+                    moved = mass * factor
                     for (target, _), rate in zip(rows[s], h):
-                        acc["raw", target] = acc["raw", target] + mass * (rate * factor)
-                    alive = _survive_density(mass, total)
+                        acc["raw", target] = acc["raw", target] + rate * moved
+                    alive = _survive(mass, total, moved)
                     if compressed:
                         # Survivors at age K join the next oldest cohort.
                         acc["tail", s] = acc["tail", s] + _where(
@@ -601,20 +712,26 @@ def solve(
                         held[r] + exposed(row, weight, *flows[row[0]]),
                         mask=(ages >= 0) & (ages < exposure_size),
                     )
+                # Rates evaluated before the branch in ``hazards`` would stay
+                # in registers across it.
+                if swept_tasks:
+                    values = jax.vmap(grid_rates)(cell)
                 for task in swept_tasks:
                     s, edge, k = tasks[task]
                     mass, h, total, factor = flows[s]
                     kind = event_kinds.get(task)
                     if kind == _KIND_SCHEDULED_EVENT:
-                        term = mass * lefts[k]
+                        earned, amount = mass, lefts[k]
                     elif kind == _KIND_DURATION_EVENT:
                         at = timings[task][0]
                         term = _where((at >= 0) & (ages == at), mass, zero)
+                        acc["task", task] = acc["task", task] + term
+                        continue
                     elif edge is None:
-                        term = dt * (mass * jnp.exp(-0.5 * total)) * values[k]
+                        earned, amount = dt * (mass * mids[s]), values[k]
                     else:
-                        term = mass * (h[edge] * factor) * values[k]
-                    acc["task", task] = acc["task", task] + term
+                        earned, amount = (mass * factor) * h[edge], values[k]
+                    acc["task", task] = acc["task", task] + earned * amount
                 return acc
 
             acc = jax.lax.fori_loop(
@@ -683,7 +800,14 @@ def solve(
             age = ((i - slot) & (width - 1)) if compressed else i - slot
             grid_index = jnp.minimum(age, cells) if compressed else jnp.maximum(age, 0)
 
-            sample, at_grid, point_sample, point_values, left_cut = samplers(i, t)
+            (
+                sample,
+                at_grid,
+                point_sample,
+                point_values,
+                left_cut,
+                parts,
+            ) = samplers(i, t)
 
             grid_values = (
                 jax.vmap(at_grid)(grid_index) if moving and not in_memory else ()
@@ -698,21 +822,36 @@ def solve(
             point_flows = {}
             inflow_flows = {}
 
-            def hazards(row, values):
+            def step_hazards(row, values):
                 h = tuple(jnp.maximum(dt * values[k], 0.0) for _, k in row)
-                total = sum(h, zero)
-                return h, total, _transfer_factor(total)
+                return h, reduce(jnp.add, h) if h else zero
+
+            def hazards(group, values, midpoint=frozenset()):
+                """Hazards, their sum, transfer factor and midpoint survival."""
+                pairs = [step_hazards(row, values) for row in group]
+                busy = [r for r, row in enumerate(group) if row]
+                wanted = {k for k, r in enumerate(busy) if r in midpoint}
+                factors = _transfer_factors(
+                    [pairs[r][1] for r in busy], midpoint=wanted
+                )
+                factors = dict(zip(busy, factors))
+                one = jnp.ones((), inputs.dtype)
+                result = []
+                for r, (h, total) in enumerate(pairs):
+                    factor, *mid = factors.get(r, (one, one))
+                    result.append((h, total, factor, mid[0] if mid else None))
+                return result
 
             swept, tails = {}, {}
             if in_memory:
-                swept, tails = sweep(i, t, sample, at_grid, hazards, raw, first)
+                swept, tails = sweep(i, t, sample, parts, hazards, raw, first)
 
             # Accumulate all raw arrivals before computing any chained exit.
             for s, row in enumerate(rows):
                 if s not in empty and s not in row_of:
                     compact = s in marginal
                     values = first if compact else grid_values
-                    h, total, factor = hazards(row, values)
+                    [(h, total, factor, _)] = hazards([row], values)
                     mass = totals[s][0] + totals[s][1] if compact else cohorts[s]
                     density_flows[s] = mass, values, h, total, factor
                     for (target, _), rate in zip(row, h):
@@ -724,11 +863,11 @@ def solve(
                             else totals[s]
                         )
                     else:
-                        survivors[s] = _survive_density(mass, total)
+                        survivors[s] = _survive(mass, total, mass * factor)
                 if s in seeds:
                     initial_mass, duration = seeds[s]
                     values = point_values(s, duration + tm)
-                    h, total, factor = hazards(row, values)
+                    [(h, total, factor, _)] = hazards([row], values)
                     point = initial_mass * jnp.exp(logs[s])
                     for (target, _), rate in zip(row, h):
                         raw[target] += point * rate * factor
@@ -736,15 +875,14 @@ def solve(
                     point_flows[s] = point, values, h, total, factor
 
             arrivals = {}
-            for s, row in enumerate(rows):
-                if s in empty:
-                    continue
-                h, total, _ = hazards(row, first)
-                half = 0.5 * total
-                factor = _transfer_factor(half)
+            entering = [s for s in range(len(rows)) if s not in empty]
+            entry_rates = [step_hazards(rows[s], first) for s in entering]
+            halves = [0.5 * total for _, total in entry_rates]
+            entry_factors = _transfer_factors(halves, survival=True)
+            for s, (h, _), (factor, alive) in zip(entering, entry_rates, entry_factors):
                 inflow_flows[s] = h, factor
-                arrivals[s] = raw[s] * jnp.exp(-half)
-                for (target, _), rate in zip(row, h):
+                arrivals[s] = raw[s] * alive
+                for (target, _), rate in zip(rows[s], h):
                     chained[target] += raw[s] * (0.5 * rate) * factor
 
             contributions = {}

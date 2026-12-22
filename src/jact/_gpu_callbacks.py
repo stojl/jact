@@ -313,35 +313,55 @@ def _strong(x):
     return jax.lax.convert_element_type(x, aval.dtype)
 
 
-def _evaluate(program, inputs, constants):
+def _live(program, outputs):
+    """Equations that the selected outputs need."""
+    needed = {id(program.outvars[k]) for k in outputs}
+    live = set()
+    for i, eq in reversed(tuple(enumerate(program.eqns))):
+        if any(id(v) in needed for v in eq.outvars):
+            live.add(i)
+            needed.update(id(v) for v in eq.invars)
+    return live
+
+
+def _evaluate(program, inputs, captured, outputs=None):
+    outputs = range(len(program.outvars)) if outputs is None else outputs
+    live = _live(program, outputs)
     env = dict(zip(program.invars, inputs, strict=True))
     for var in program.constvars:
-        env[var] = next(constants)
+        env[var] = next(captured)
 
     def read(v):
         value = compat.literal(v)
         return env[v] if value is None else _scalar(value)
 
-    for eq in program.eqns:
-        args = [read(x) for x in eq.invars]
+    for i, eq in enumerate(program.eqns):
         nested = compat.subprograms(eq)
+        if i not in live:
+            for branch in nested:
+                for _ in constants(branch):
+                    next(captured)
+            continue
+        args = [read(x) for x in eq.invars]
         if not nested:
             env[eq.outvars[0]] = _apply(eq, args)
             continue
         if compat.operation(eq) == "cond":
             # Pure branches can be selected independently per policy and
             # duration, even inside the vectorized cohort expression.
-            values = _evaluate(nested[0].jaxpr, args[1:], constants)
-            for i, branch in enumerate(nested[1:], 1):
-                other = _evaluate(branch.jaxpr, args[1:], constants)
+            values = _evaluate(nested[0].jaxpr, args[1:], captured)
+            for index, branch in enumerate(nested[1:], 1):
+                other = _evaluate(branch.jaxpr, args[1:], captured)
                 values = tuple(
-                    _select(args[0].item() == i, yes, no)
+                    _select(args[0].item() == index, yes, no)
                     for yes, no in zip(other, values, strict=True)
                 )
         else:
-            values = _evaluate(nested[0].jaxpr, args, constants)
+            values = _evaluate(nested[0].jaxpr, args, captured)
         env.update(zip(eq.outvars, values, strict=True))
-    return tuple(read(v) for v in program.outvars)
+    return tuple(
+        read(v) if k in outputs else None for k, v in enumerate(program.outvars)
+    )
 
 
 def bind(program, policy, inputs, constants, whole=()):
@@ -352,9 +372,11 @@ def bind(program, policy, inputs, constants, whole=()):
     )
     shared = tuple(load(ref) for ref in constants)
 
-    def evaluate(t, d, prepared=()):
+    def evaluate(t, d, prepared=(), outputs=None) -> tuple[Any, ...]:
+        """Evaluate the program's outputs, or only those in ``outputs``."""
         operands = tuple(_scalar(x) for x in prepared)
         args = (_scalar(t), _scalar(d).reshape(1, 1), *operands, *covariates)
-        return tuple(v.item() for v in _evaluate(program, args, iter(shared)))
+        values = _evaluate(program, args, iter(shared), outputs)
+        return tuple(None if v is None else v.item() for v in values)
 
     return evaluate

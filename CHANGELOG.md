@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Speed up float32 Pallas solves by evaluating transitions with polynomials
+  while total hazards are at most 1 per step, and payment rates after the
+  transitions. Larger hazards use the exact expressions.
 - Promote queries out of `jact.experimental`. `Model.query` and
   `jact.query` return a `jact.queries.QueryResult` on the JAX reference. The
   query types live in `jact.queries`, and `jact.experimental` re-exports

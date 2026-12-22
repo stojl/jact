@@ -64,7 +64,10 @@ to each destination $j$. The ratio is defined as 1 at zero total hazard.
 Survival and all outgoing transfers sum to the starting mass. Surviving grid
 mass advances one slot, and a surviving point mass proceeds along its own
 duration path. The code evaluates the transfer numerator with `expm1` to
-retain accuracy for small hazards.
+retain accuracy for small hazards. The float32 Pallas kernel instead
+evaluates polynomials, accurate to float32 rounding, while the total hazards
+it advances together are at most 1 per step. Larger hazards use the exact
+expressions and lose that speedup, so prefer steps that keep them below 1.
 [Midpoint hazard and duration advancement](../src/jact/solver.py#L424)
 
 ### Account for a second transition within the step
